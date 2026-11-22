@@ -1,0 +1,13 @@
+target/
+node_modules/
+dist/
+.venv/
+__pycache__/
+*.pyc
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.example.tfvars
+.kin-data/
+.env
