@@ -1,13 +1,24 @@
-# Kith changes for Kin
+# Kith changes for OpenWorkplace
 
-Written 2026-11-22. This is the work plan for the changes Kith needs before and while Kin is built on it. The owner
-asked for this work to be done in Kith first (`requirements.md`, "Kith changes"). Each change is made in a separate
-worktree and branch of `/Users/carter/Code/kith`, never in the main checkout.
+Written 2026-11-22. This is the work plan for the changes Kith needs before and while OpenWorkplace is built on it. The
+owner asked for this work to be done in Kith first (`requirements.md`, "Kith changes"). Each change is made in a
+separate worktree and branch of `/Users/carter/Code/kith`, never in the main checkout.
 
-**Baseline.** Kith v0.3.0 (`ff34a00`) plus the owner's uncommitted work (21 files, +1063 −115, 5 new files), called
-**the in-progress work** here: a one-time code alone no longer signs in (§2.3); CORS on discovery, JWKS, token and
-userinfo (§7.1.1); `agent` devices (§1.3.3); admin AAL2 (§7.10); phone sign-in by QR code (§7.14); IPv6 limits by
-/64; the visitor's address behind CloudFront. Read with `git diff`; nothing was changed.
+**Baseline (as first written).** Kith v0.3.0 (`ff34a00`) plus the owner's then uncommitted work, called **the
+in-progress work** here: a one-time code alone no longer signs in (§2.3); CORS on discovery, JWKS, token and userinfo
+(§7.1.1); `agent` devices (§1.3.3); admin AAL2 (§7.10); phone sign-in by QR code (now §7.15); IPv6 limits by /64; the
+visitor's address behind CloudFront.
+
+**Re-baselined (2026-11-22, later) against branch `openworkplace-phase1` at `ce3a519`**, in the worktree
+`/Users/carter/Code/kith-openworkplace` (273 Rust tests passing). The in-progress work is now commit `40a2b54` on Kith's
+`main`, and the branch merges it with work done since v0.3.0: resource hierarchy, typed values (entity references
+among them) and assumable roles (spec §4.2.1, §4.2.2, §4.3.1, with `authz.json` cases in Rust, JS and Python);
+step-up per permission with RFC 9470 challenges (§4.3.2, §7.3.1); verified domains and names in a verified domain
+(§7.8.3, §7.8.4); profile and whoami (§7.14); email sign-in links (§7.8.5); phone sign-in (§7.15); the account page's
+authenticator setup (§7.11); and an AWS IAM importer. The version is still 0.3.0 and nothing is tagged. Section
+numbers in this plan follow the merged spec: §7.14 is now profile and whoami, §7.15 phone sign-in, §7.16 the "not yet
+implemented" list. Each item below has a **Status** line; the summary table's last column says the same in short.
+Since that re-baseline, K2 is done on the same branch.
 
 **How each change is done** (Kith's `CLAUDE.md`): test first, watched failing for the right reason; then, together,
 the `spec/` section and its "not yet implemented" list, `docs/roadmap.md` ("What works today", "Known gaps",
@@ -24,7 +35,7 @@ the last section.
 shares as grants, and the next one, that each customer runs its own hub certified by the CarterTech root
 (`requirements.md`). The design is `kith-grants.md`, a draft Kith spec chapter (§11). It adds K22 to K25, moves K7,
 the store part of K12, the parents part of K15 and the follower part of K17 into phase 1, and replaces the earlier plan
-of share rows in Kin's database.
+of share rows in OpenWorkplace's database.
 
 **Per-device encryption (revision of 2026-11-22, later).** This follows the owner's decision that sealed data is
 encrypted per device, like Signal, with no account-wide key (`requirements.md`, "Encryption per device, like Signal"),
@@ -33,33 +44,33 @@ which supersedes the account ring of `e2ee.md`. It changes K3, K4, K5, K6, K9, K
 
 ## Summary
 
-| Id | Change | Size | Depends on | Needed by | In-progress work covers it |
+| Id | Change | Size | Depends on | Needed by | Status at `ce3a519` (and after K2) |
 |----|--------|------|------------|-----------|----------------------------|
-| K1 | Release 0.4.0 with the in-progress work | small | none | **M1 start** | fully, except the version and tag |
-| K2 | `kith-core` builds for wasm32 without Cedar, with time passed in | medium | K1 | **M1 start** | no |
-| K3 | Vault format v1: RFC 9180 HPKE, per-recipient wraps, receive keys, binary forms, vendored ratchet | medium–large | K2 | **M1 start** | no |
-| K4 | Signed key shares to device keys | medium | K3 | **M1 start** | no |
-| K5 | Passkey RP ID at the registrable domain; no PRF | small | K1 | **before the first passkey** | no |
-| K6 | Add, remove and rotate a device from an app's origin, with optional history sync | medium | K1, K5 | M1 | partly (CORS layer) |
-| K7 | Resource-server conveniences in `kith-core` | small–medium | K2 | **M1 start** (K22) | no |
-| K8 | Limits and invitation tickets for a public hub | medium | K1 | M1 launch | partly (per-visitor limits) |
-| K9 | Browser recovery, the recovery kit as a device, and device removal on the account page | medium | K6 | M1 launch | no |
-| K10 | A Kith hub container image | small–medium | K1 | first production release | no |
-| K11 | `kith-graphql` for Rust, and GraphQL vectors | medium | K7 | Kin's GraphQL surface | no |
-| K12 | Hub state in Postgres | large | K1 (trait); K8 (the rest) | **M1 start** (store trait and grant tables); M1 launch (the rest) | no |
-| K13 | Runtime client administration | medium | K1 | per-tenant webmail origins | partly (admin AAL2) |
-| K14 | Sign-in ceremony on the app's origin | medium | K5, K13 | installed iOS app | no |
-| K15 | Resource parents, entity references, schemas, partial evaluation | medium–large | K7 | **M1 start** (parents); Drive (M4) (the rest) | no |
-| K16 | Organisation hooks: audit certs and recovery readers as recipients | medium | K3, K4 | M2 orgs | partly (agent devices) |
-| K17 | Delegated administration (spec §10) | large | K12 | delegated chartering, tenant sub-admins | no |
-| K18 | Third-party API clients | large | K13 | third-party apps, agents | no |
-| K19 | RustCrypto generation upgrade | large | K2–K4 | after M1 | no |
-| K20 | Hub page theming and translation | medium | K1 | "skinnable" sign-in | no |
-| K21 | DNS names for hosted domains | medium | K1 | `_kith` as default proof | no |
-| K22 | Object grants: grant log, operations, replica and evaluator (spec §11) | large | K7, K12, K15, K23 | **M1 start** | no |
-| K23 | Hub charters: tenant hubs certified by a root | medium | K1 | **M1 start** | no |
-| K24 | Verifying many hubs in `kith-core`, and a Rust feed follower | medium | K2, K3, K23 | **M1 start** | no |
-| K25 | Many tenant hubs in one hub process | large | K12, K23 | hosted tenant hubs beyond a handful | no |
+| K1 | Release 0.4.0 with the in-progress work | small | none | **M1 start** | partly: the in-progress work is committed (`40a2b54`) and merged; the version bump, `rusqlite` 0.41, the two notes and the tag remain |
+| K2 | `kith-core` builds for wasm32 without Cedar, with time passed in | medium | K1 | **M1 start** | **done** on `openworkplace-phase1` (see K2) |
+| K3 | Vault format v1: RFC 9180 HPKE, per-recipient wraps, receive keys, binary forms, vendored ratchet | medium–large | K2 | **M1 start** | untouched |
+| K4 | Signed key shares to device keys | medium | K3 | **M1 start** | untouched |
+| K5 | Passkey RP ID at the registrable domain; no PRF | small | K1 | **before the first passkey** | untouched |
+| K6 | Add, remove and rotate a device from an app's origin, with optional history sync | medium | K1, K5 | M1 | partly: software joins with an `xkey`, and the CORS layer (exact paths only) to extend |
+| K7 | Resource-server conveniences in `kith-core` | small–medium | K2 | **M1 start** (K22) | untouched |
+| K8 | Limits and invitation tickets for a public hub | medium | K1 | M1 launch | partly: per-visitor limits (IPv6 /64, CloudFront) and limits on login, registration, join and email links |
+| K9 | Browser recovery, the recovery kit as a device, and device removal on the account page | medium | K6 | M1 launch | untouched |
+| K10 | A Kith hub container image | small–medium | K1 | first production release | untouched |
+| K11 | `kith-graphql` for Rust, and GraphQL vectors | medium | K7 | OpenWorkplace's GraphQL surface | untouched |
+| K12 | Hub state in Postgres | large | K1 (trait); K8 (the rest) | **M1 start** (store trait and grant tables); M1 launch (the rest) | untouched |
+| K13 | Runtime client administration | medium | K1 | per-tenant webmail origins | partly: admin AAL2; §7.2.1 is still a draft |
+| K14 | Sign-in ceremony on the app's origin | medium | K5, K13 | installed iOS app | untouched |
+| K15 | Resource parents, entity references, schemas, partial evaluation | medium–large | K7 | **M1 start** (parents); Drive (M4) (the rest) | partly: **parents and entity references done** (§4.2.1, §4.2.2); schemas and partial evaluation remain |
+| K16 | Organisation hooks: audit certs and recovery readers as recipients | medium | K3, K4 | M2 orgs | partly: `agent` devices |
+| K17 | Delegated administration (spec §10) | large | K12 | delegated chartering, tenant sub-admins | untouched |
+| K18 | Third-party API clients | large | K13 | third-party apps, agents | untouched (step-up challenges, §4.3.2, are adjacent, not part of it) |
+| K19 | RustCrypto generation upgrade | large | K2–K4 | after M1 | untouched |
+| K20 | Hub page theming and translation | medium | K1 | "skinnable" sign-in | untouched |
+| K21 | DNS names for hosted domains | medium | K1 | `_kith` as default proof | partly: domain proofs at `_kith-challenge` and WebFinger for names in a verified domain; registration, DNSSEC and the pointer remain |
+| K22 | Object grants: grant log, operations, replica and evaluator (spec §11) | large | K7, K12, K15, K23 | **M1 start** | untouched |
+| K23 | Hub charters: tenant hubs certified by a root | medium | K1 | **M1 start** | untouched (verified domains, §7.8.3, can check a charter's `domains`) |
+| K24 | Verifying many hubs in `kith-core`, and a Rust feed follower | medium | K2, K3, K23 | **M1 start** | untouched |
+| K25 | Many tenant hubs in one hub process | large | K12, K23 | hosted tenant hubs beyond a handful | untouched |
 
 ---
 
@@ -67,8 +78,15 @@ which supersedes the account ring of `e2ee.md`. It changes K3, K4, K5, K6, K9, K
 
 ### K1. Release 0.4.0 with the in-progress work
 
-**Why.** Kin needs a pin it can ship (R9). v0.3.0 lets a one-time code alone start a session on `/oauth/login` and
-`/v1/auth/verify` (`kith.md` §9.1 item 2, §10; decision 2; §9.2 R1; `critique.md` X2).
+**Status at `ce3a519`.** Partly done. The in-progress work is commit `40a2b54` on Kith's `main`, merged into
+`openworkplace-phase1` with the later work (see the re-baseline). Remaining: the version bump to 0.4.0 (still 0.3.0),
+dating the CHANGELOG, `rusqlite` 0.41 (still 0.40.2 with `libsqlite3-sys` 0.38.2, so RUSTSEC-2026-0459 stands), the
+`agent` compatibility note in "Changed", the `rsa` 0.10 note in the roadmap (it still says "No patched version exists"),
+and the tag. The release now carries much more than the in-progress work, so its CHANGELOG is the whole "Unreleased"
+section.
+
+**Why.** OpenWorkplace needs a pin it can ship (R9). v0.3.0 lets a one-time code alone start a session on `/oauth/login`
+and `/v1/auth/verify` (`kith.md` §9.1 item 2, §10; decision 2; §9.2 R1; `critique.md` X2).
 
 **In Kith.**
 - The owner commits the in-progress work. Bump `version` in the workspace `Cargo.toml` to 0.4.0, date the
@@ -87,10 +105,13 @@ which supersedes the account ring of `e2ee.md`. It changes K3, K4, K5, K6, K9, K
 
 **Size** small. **Depends on** nothing.
 
-**Meanwhile.** Pin `rev = ff34a00` with `min_aal: Some(2)` on the `kin-web` client, the `humans-need-aal2` forbid in
-Kin's policies, and the backend-for-frontend sign-in, which needs no CORS (`kith.md` §6.2, §9.1).
+**Meanwhile.** Pin a commit of `openworkplace-phase1` (`ce3a519` or later; `ff34a00` before it) with `min_aal: Some(2)`
+on the `openworkplace-web` client, the `humans-need-aal2` forbid in OpenWorkplace's policies, and the
+backend-for-frontend sign-in, which needs no CORS (`kith.md` §6.2, §9.1).
 
 ### K2. `kith-core` builds for wasm32 without Cedar, with time passed in
+
+**Status at `ce3a519`.** Done on `openworkplace-phase1` (see "Done" at the end of this item).
 
 **Why.** Accounts are sealed by default (owner decision; R14), so the browser's engine worker must unwrap content keys,
 open container rings (the skip ratchet) and verify key logs and receive-key records (K3) to trust other people's device
@@ -108,16 +129,12 @@ the whole crate compiles, but `util::now()` traps with `unreachable` at run time
 - Under `[target.'cfg(target_arch = "wasm32")'.dependencies]`: `getrandom = { version = "0.2", features = ["js"] }`.
   A `js` feature adds `js-sys` for the clock.
 - **Time as an argument.** Each function that reads the clock gets an `_at` variant; the old name calls it with
-  `util::now()`:
-  ```rust
-  pub fn new_inception_at(manage: SignerPolicy, next_rotation: &SignerPolicy, devices: Vec<Device>, now: i64) -> Event;
-  pub fn next_event_at(state: &KeyState, body: EventBody, now: i64) -> Event;
-  impl SessionKey { pub fn create_at(did: &str, device: &Device, signer: DeviceSigner, ttl: i64, now: i64) -> Result<Self>; }
-  // and PrivateAlias::prove_at, revoke::Entry::new_at, beacon::Heartbeat::new_at
-  ```
-  `util::now()` reads `SystemTime` natively and `js_sys::Date::now()` on wasm32 with `js`. On wasm32 without `js` it
-  does not exist, so a missing clock is a compile error, not a trap. The same variants later let the hub inject a
-  clock in tests (roadmap "Tests").
+  `util::now()`: ```rust pub fn new_inception_at(manage: SignerPolicy, next_rotation: &SignerPolicy, devices:
+  Vec<Device>, now: i64) -> Event; pub fn next_event_at(state: &KeyState, body: EventBody, now: i64) -> Event; impl
+  SessionKey { pub fn create_at(did: &str, device: &Device, signer: DeviceSigner, ttl: i64, now: i64) -> Result<Self>; }
+  // and PrivateAlias::prove_at, revoke::Entry::new_at, beacon::Heartbeat::new_at ``` `util::now()` reads `SystemTime`
+  natively and `js_sys::Date::now()` on wasm32 with `js`. On wasm32 without `js` it does not exist, so a missing clock
+  is a compile error, not a trap. The same variants later let the hub inject a clock in tests (roadmap "Tests").
 - Document that keys Kith does not hold (non-extractable WebCrypto keys) sign key-log events through
   `Event::signing_message()` and `Event::add_sig(Sig)`, which exist.
 - No `no_std` requirement (see D2).
@@ -139,10 +156,28 @@ kel_vectors`, which asserts what it writes, as `policy_dag_vectors` does. Run na
 
 **In-progress work.** No. **Size** medium. **Depends on** K1 (branch from the release).
 
-**Meanwhile.** Nothing good. The contingency (`critique.md` X1 c) is a Kin-maintained branch with the same formats.
-Kin's server uses native `kith-core` either way.
+**Meanwhile.** Nothing good. The contingency (`critique.md` X1 c) is an OpenWorkplace-maintained branch with the same
+formats. OpenWorkplace's server uses native `kith-core` either way.
+
+**Done** (commit `7b27da1` on `openworkplace-phase1`). As planned: the four features with `default = ["authz", "dag",
+"beacon", "ots"]`, where `dag` needs `authz` and `beacon` (revocation heartbeats carry beacon values); the `_at` forms,
+also for `session_token_at` and `delegate_at`; `kel.json` (seven logs that verify, with their key state, among them a
+passkey-signed `add_device` and an agent device; twelve that must fail); the key holder profile in `spec/README.md`;
+`scripts/wasm-check.sh` in `test-all.sh` and a CI job, running `kel.json` and `tokens.json` under Node. Differences:
+- No `js` feature for the clock. On wasm32 the clock-reading forms do not exist at all, so the browser passes
+  `Math.floor(Date.now() / 1000)` itself, and the check is one build, not two.
+- `token::AccessClaims::principal` is behind `authz`; the shared `present` deserializer and the hex helpers moved to
+  `util` (`ots::hex` re-exports them).
+- `webauthn::soft_assert` writes clientDataJSON in a fixed member order: Cedar turns on serde_json's
+  `preserve_order`, so the software passkey signed different bytes with features off. Only tests and demos use it.
+- `Cargo.lock` pins `wasm-bindgen` 0.2.127 to match the installed `wasm-bindgen-test-runner`; CI installs the
+  version the lock names.
+- Tests: `cargo test --workspace` 279 passed (273 before); with default features off 77 natively and 4 on wasm32;
+  JS 243 and Python 234 unchanged.
 
 ### K3. Vault format v1: RFC 9180 HPKE, per-recipient wraps, receive keys, binary forms, vendored ratchet
+
+**Status at `ce3a519`.** Untouched. `vault.rs` is still the HPKE-shaped seal over `skip_ratchet` 0.3, with no vectors.
 
 **Why.** R14. The format must be frozen before any account data is stored (`e2ee.md` D27, phase E0). The owner then
 decided that sealed data is encrypted per device, like Signal: each object is encrypted once and its content key is
@@ -170,8 +205,8 @@ K5, K6, K7; risk 7; `kith.md` §4.6, R17).
   which cannot sign in, §1.5: a person's recovery kit, an org recovery reader, an audit cert, K9 and K16); or a
   container epoch's inbound key, which stands for all the ring's readers.
   - Suite DHKEM(X25519, HKDF-SHA256) `0x0020`, HKDF-SHA256 `0x0001`, ChaCha20Poly1305 `0x0003`; every sealed value names
-    its suite. X-Wing (`0x647a`) is reserved, not implemented, until its draft is final (`e2ee.md` D7, risk 8).
-    `info` is `"kith vault v1 "` ‖ purpose ‖ `0x00` ‖ the caller's context (for Kin: container or account, object id,
+    its suite. X-Wing (`0x647a`) is reserved, not implemented, until its draft is final (`e2ee.md` D7, risk 8). `info`
+    is `"kith vault v1 "` ‖ purpose ‖ `0x00` ‖ the caller's context (for OpenWorkplace: container or account, object id,
     key generation), so a wrap moved to another object does not open.
   - A **wrap** is `version(1) ‖ kem(2) ‖ kdf(2) ‖ aead(2) ‖ key_id(8) ‖ enc(32) ‖ ct(48)`: 95 bytes with X25519, 1,183
     with X-Wing, with `key_id = SHA-256(public key)[0..8]` and `ct` the sealed content key. A **recipient list** packs
@@ -188,8 +223,8 @@ K5, K6, K7; risk 7; `kith.md` §4.6, R17).
 - §6.3.1 Signed shares (K4).
 - New §6.3.2 Receive keys and rotation. A device's `xkey` (or its §1.3.2 `keyAgreement` key) is its receive key 0. To
   rotate, the device publishes a **receive-key record** `{v, did, device, n, xkey, nbf, exp, window, prev}` signed by
-  its own signing key (`assertionMethod`), outside the key log, so rotating needs no manage-policy signature. A record is
-  valid while its device is active and `nbf ≤ now < exp`, if `n` is above every `n` the verifier has seen for that
+  its own signing key (`assertionMethod`), outside the key log, so rotating needs no manage-policy signature. A record
+  is valid while its device is active and `nbf ≤ now < exp`, if `n` is above every `n` the verifier has seen for that
   device and `prev` is the digest of record `n − 1`. RECOMMENDED: rotate every 30 days, `exp` 180 days.
   - **Forward secrecy on the device.** A device deletes a receive private key once every object wrapped to it is outside
     its `window` (`all`, or a number of days). A phone set to 90 days then holds about four private keys, and a later
@@ -278,8 +313,8 @@ impl hpke::X25519Secret for ExchangeKey { … }
   work: the engine worker does X25519 through WebCrypto and HKDF and the AEAD in WASM (`e2ee.md` §10.3). The `hpke`
   crate is a dev-dependency used as an oracle only.
 - The "HPKE-shaped" `seal`, `open` and `SealedBox` are removed. This breaks the format (CHANGELOG; owner question 2).
-- `derive` also lets Kin derive a container epoch's inbound key pair rather than wrap a random one (`e2ee.md` §4.3
-  level 3); which of the two Kin uses is for its format review.
+- `derive` also lets OpenWorkplace derive a container epoch's inbound key pair rather than wrap a random one (`e2ee.md`
+  §4.3 level 3); which of the two OpenWorkplace uses is for its format review.
 - `Signer` lives here, not in K4, because receive-key records are signed.
 - Vendor `skip_ratchet` 0.3.0 into `vault/ratchet.rs`, keeping its licence notice in `NOTICE` (check it is
   Apache-2.0 compatible). The vectors pin its output, so the copy cannot drift.
@@ -295,8 +330,8 @@ impl hpke::X25519Secret for ExchangeKey { … }
   receive-key record with a lower `n` after a higher one, the same `n` with another key, expired, signed by a revoked
   device or by another identity's device, or for a receive-only device.
 
-Written by `KITH_WRITE_VECTORS=1 cargo test -p kith-core --test vault_vectors`; run natively and on wasm32 (K2). Kin's
-Python reference runs the same file (`e2ee.md` E0 gate).
+Written by `KITH_WRITE_VECTORS=1 cargo test -p kith-core --test vault_vectors`; run natively and on wasm32 (K2).
+OpenWorkplace's Python reference runs the same file (`e2ee.md` E0 gate).
 
 **Test first.** The RFC 9180 known answers fail against today's seal (its HKDF labels differ), then pass. The
 receive-key rollback case fails to compile (no such type), then passes.
@@ -307,10 +342,12 @@ README crates table; the model picture in `spec/README.md`; `CLAUDE.md` vector t
 **In-progress work.** No. **Size** medium–large (the recipient list and receive keys add about a week). **Depends on**
 K2.
 
-**Meanwhile.** Kin stores no sealed account data. It can write `docs/FORMAT.md` and `kin-seal` against this spec text
-and the RFC 9180 vectors.
+**Meanwhile.** OpenWorkplace stores no sealed account data. It can write `docs/FORMAT.md` and `openworkplace-seal`
+against this spec text and the RFC 9180 vectors.
 
 ### K4. Signed key shares to device keys
+
+**Status at `ce3a519`.** Untouched. `share_with` is still unsigned.
 
 **Why.** R14, R5, R9. `SealedBox` has no sender authentication, so the server or a stranger can plant a key share. That
 is the class of Nextcloud's CVE-2023-28999 (`e2ee.md` §4.2 gap 5, §5.7, §16 K3; roadmap "Smaller protocol points").
@@ -352,8 +389,8 @@ pub struct HistoryGrant { pub did: String, pub device: String, pub scope: Scope,
 impl HistoryGrant { pub fn sign(self, by: &dyn Signer) -> Result<Self>; pub fn verify(&self, owner: &KeyState) -> Result<()>; }
 ```
 The signature input is the canonical JSON of the statement with the digest of the key bytes, by Kith's conventions
-(`spec/README.md`). `Signer` is K3's. The unsigned `share_with` goes (CHANGELOG). Kin's `KeyShare` record (`e2ee.md`
-§5.7) carries these bytes as an opaque field (D5).
+(`spec/README.md`). `Signer` is K3's. The unsigned `share_with` goes (CHANGELOG). OpenWorkplace's `KeyShare` record
+(`e2ee.md` §5.7) carries these bytes as an opaque field (D5).
 
 **Vectors.** A `shares` section in `vault.json`: valid shares to a device and to a recovery kit, and a history grant;
 `must_fail` for unsigned, a key id that is not the recipient's, signer not a device of `by`, revoked device, tampered
@@ -367,18 +404,21 @@ ciphertext, a statement for another group or lineage, and a kit signing a share 
 delivers keys for. Shares are not in the grant log: they change with every device and lineage, so the resource server
 stores them (`kith-grants.md` §11.11).
 
-**Meanwhile.** Nothing for stored data. If the owner wants Kith to supply only primitives (question 3), Kin signs its
-own §5.7 records with device keys and K4 shrinks to fixing `share_with`.
+**Meanwhile.** Nothing for stored data. If the owner wants Kith to supply only primitives (question 3), OpenWorkplace
+signs its own §5.7 records with device keys and K4 shrinks to fixing `share_with`.
 
 ### K5. Passkey RP ID at the registrable domain; no PRF
 
+**Status at `ce3a519`.** Untouched. `Hub::open` does not check `rp_id` against the issuer or the origins, and §2.4 says
+nothing about PRF.
+
 **Why.** R15, the hosted-first decision, and the owner's unlock decision: passkeys only sign in and approve adding a
 device, and nothing is unlocked with PRF, since sealed data is opened by per-device keys (`requirements.md`, "How
-sealed data is unlocked"; K3, K6). Kin's own origin still runs WebAuthn ceremonies with the passkeys the hub
+sealed data is unlocked"; K3, K6). OpenWorkplace's own origin still runs WebAuthn ceremonies with the passkeys the hub
 registered, to approve a new device (K6) and to sign in (K14). An RP ID never changes after the first passkey. Tested:
 a passkey made at `id.example.test` with RP ID `example.test` asserts at `app.example.test` in Chrome and Safari, and
 opaque origins are refused (`gap-2` §0.1 question 5, P2, P3; `critique.md` C11, F5; `offline.md` D7). The same test
-showed equal PRF output on both origins, which Kin no longer uses.
+showed equal PRF output on both origins, which OpenWorkplace no longer uses.
 
 **In Kith.** Configuration already allows it (`HubConfig.rp_id` and `origins` are public; `--rp-id`, `--origin`).
 This change documents and checks it.
@@ -398,19 +438,23 @@ when that origin is listed; `rp_id = other.test` fails `Hub::open`.
 **Docs.** Roadmap "What works" (OpenID Connect); README usage block (`kith hub serve --issuer https://id.example.com
 --rp-id example.com`).
 
-**In-progress work.** No. The phone sign-in (§7.14) runs on the hub's origin and is not affected.
+**In-progress work.** No. The phone sign-in (§7.15) runs on the hub's origin and is not affected.
 
 **Size** small. **Depends on** K1.
 
-**Tenant hubs.** Each tenant hub sets `rp_id` to the tenant's registrable domain, so Kin on the tenant's own domain can
-use the same passkeys to approve devices and sign in. The root hub's existing passkeys are bound to
-`accounts.cartercole.net`; new ones are bound to `cartercole.net` (owner decision) so Kin's hosted origin (`mail.` or
-`apps.cartercole.net`) can use them (`kith-grants.md` §11.16).
+**Tenant hubs.** Each tenant hub sets `rp_id` to the tenant's registrable domain, so OpenWorkplace on the tenant's own
+domain can use the same passkeys to approve devices and sign in. The root hub's existing passkeys are bound to
+`accounts.cartercole.net`; new ones are bound to `cartercole.net` (owner decision) so OpenWorkplace's hosted origin
+(`mail.` or `apps.cartercole.net`) can use them (`kith-grants.md` §11.16).
 
 **Meanwhile.** Set it by hand; the one hard rule is to set `rp_id` before the first real passkey. Until K6, a new
 device is approved on the hub's page.
 
 ### K6. Add, remove and rotate a device from an app's origin, with optional history sync
+
+**Status at `ce3a519`.** Partly done, as before: software joins with an `xkey` (v0.3.0) and the CORS layer of §7.1.1,
+which matches exact paths only. `POST /v1/join` still takes no `did`, there is no revoke request, no receive-key routes,
+and the account page cannot remove a device.
 
 **Why.** R14, R15, R16 and the per-device decision. Each browser profile, and on iOS each installed web app, is its own
 storage container and so its own Kith device, holding a non-extractable Ed25519 key and an X25519 receive key that
@@ -466,21 +510,25 @@ soft-passkey approval whose origin is a listed app origin; the same is refused f
 next sign-in with it fails; a receive-key record is stored and served, one with a lower `n` is refused, and a revoked
 device's records are no longer served; a CORS preflight from a redirect-URI origin gets 204, from any other 403.
 
-**Docs.** Roadmap "Browser accounts" and "Joining devices"; README usage; spec §7.15 list.
+**Docs.** Roadmap "Browser accounts" and "Joining devices"; README usage; spec §7.16 list.
 
 **In-progress work.** Partly: its `cors.rs` is the mechanism to extend. Software joins with an `xkey` are in v0.3.0.
 
 **Size** medium. **Depends on** K1, K5.
 
-**Meanwhile** (works on v0.3.0, costs a page hop). Kin's server opens the join for the browser's WebCrypto key and
-`xkey`, sends the user to the hub's `/join/{id}` page to claim and approve with the passkey, then posts the proof of
-possession signed by the new key. Kin asks for the history scope on both devices, has the new device sign it, runs the
-history sync itself, and stores receive-key records (they are signed, so any store will do). For a lost device, Kin
-refuses tokens whose `dev` names it, deletes its wraps and starts new lineages.
+**Meanwhile** (works on v0.3.0, costs a page hop). OpenWorkplace's server opens the join for the browser's WebCrypto key
+and `xkey`, sends the user to the hub's `/join/{id}` page to claim and approve with the passkey, then posts the proof of
+possession signed by the new key. OpenWorkplace asks for the history scope on both devices, has the new device sign it,
+runs the history sync itself, and stores receive-key records (they are signed, so any store will do). For a lost device,
+OpenWorkplace refuses tokens whose `dev` names it, deletes its wraps and starts new lineages.
 
 ### K7. Resource-server conveniences in `kith-core`
 
-**Why.** R5, R9, R10, R19. Kin evaluates grants (K22) once per container and confirms pages of rows.
+**Status at `ce3a519`.** Untouched. `Engine::new` still parses with positional ids (`policy0`), there is no
+`From<&AccessClaims>` and no `authorize_many`. Assumable roles and step-up (§4.3.1, §4.3.2) changed `Engine` around it,
+so the claims mapping must carry the assumed role and the step-up refusal.
+
+**Why.** R5, R9, R10, R19. OpenWorkplace evaluates grants (K22) once per container and confirms pages of rows.
 `Engine::new` ignores `@id`, so audit reasons are `policy0`, `policy1`; there is no Rust `principalFromClaims`; every
 call rebuilds every group and role entity (about 1.6 µs each); there is no batch call (`kith.md` §2.3, §3.4, decision
 7, R3, R4; `api.md` §2.5, §2.6).
@@ -501,10 +549,14 @@ runs the vectors against the newest `cedar-policy` 4.x, since dependents resolve
 
 **In-progress work.** No. **Size** small–medium. **Depends on** K2 (feature `authz`).
 
-**Meanwhile.** `Engine::with_policy_set` for named reasons, Kin's own claims mapping (`kith.md` §2.3), one decision per
-container.
+**Meanwhile.** `Engine::with_policy_set` for named reasons, OpenWorkplace's own claims mapping (`kith.md` §2.3), one
+decision per container.
 
 ### K8. Limits and invitation tickets for a public hub
+
+**Status at `ce3a519`.** Partly done: per-visitor limits (IPv6 by /64, the CloudFront viewer address) and limits on
+login, registration, join, TOTP and email sign-in links. `PUT /v1/kel`, `PUT /v1/blocks` and `GET /v1/hub` still have
+none, and there are no tickets.
 
 **Why.** The hosted-first decision; R12. `PUT /v1/kel`, `PUT /v1/blocks` and `GET /v1/hub` have no limits and
 re-verify whole logs for anyone; sign-up is open to all or off (`kith.md` §2.6, §5.3, §9.1 items 4 and 9, R9; roadmap
@@ -519,17 +571,20 @@ single-use ticket, stored hashed; `/signup?ticket=…` (spec §7.11, §7.10 tabl
 
 **Size** medium. **Depends on** K1.
 
-**Meanwhile.** A rate-limit and body-size layer in front of the hub; Kin gates accounts, not identities (`kith.md`
-§2.6).
+**Meanwhile.** A rate-limit and body-size layer in front of the hub; OpenWorkplace gates accounts, not identities
+(`kith.md` §2.6).
 
 ### K9. Browser recovery, the recovery kit as a device, and device removal on the account page
 
+**Status at `ce3a519`.** Untouched. Email sign-in links (§7.8.5) give a second way in at AAL1, but not a way to change
+the manage policy, so they are no recovery.
+
 **Why.** The owner's recovery decision; R14. A browser identity's only manage key is one passkey and "there is no
 recovery from a browser" (roadmap; spec §7.11 "Limits"; `kith.md` §9.1 item 9, R10). For a sealed account, Kith's
-recovery key gets the identity back and Kin's recovery kit gets the data back (`e2ee.md` §4.7); both are needed. With
-per-device encryption the kit is a recipient like a device: it receives a wrap of every personal object and a share of
-every container lineage the person reads, so it can rebuild a new device when none is left (`requirements.md`: "the
-recovery kit can do it when no device is left").
+recovery key gets the identity back and OpenWorkplace's recovery kit gets the data back (`e2ee.md` §4.7); both are
+needed. With per-device encryption the kit is a recipient like a device: it receives a wrap of every personal object and
+a share of every container lineage the person reads, so it can rebuild a new device when none is left
+(`requirements.md`: "the recovery kit can do it when no device is left").
 
 **In Kith.**
 - **The kit is a receive-only device** of the identity (`kind: software`, `aal: 1`, `caps: []`; K3), so every writer
@@ -537,8 +592,8 @@ recovery kit can do it when no device is left").
   signing key are derived from the kit's generated 256-bit secret (24 words or a file; `e2ee.md` §4.7) with separate
   HKDF labels, the signing key with an enrolment counter so it can be enrolled again. It cannot sign in. It signs only
   its proof of possession and, during recovery, history grants and shares to its own identity's devices (K4).
-- **The kit's secret never reaches a hub page.** Kin's engine worker makes it, shows it once and enrols the device
-  through K6 from Kin's origin; a hub that saw the secret could read the account.
+- **The kit's secret never reaches a hub page.** OpenWorkplace's engine worker makes it, shows it once and enrols the
+  device through K6 from OpenWorkplace's origin; a hub that saw the secret could read the account.
 - **Recovering.** A `/recover` page: load the recovery key file or words (the §7.11 derivation), make a new passkey,
   sign the `rotate` with the recovery key in the browser, `PUT /v1/kel`. A `rotate` that revokes every device revokes
   the kit too; the recovering app then enrols it again with the same X25519 key (so its key id and wraps still match)
@@ -548,17 +603,19 @@ recovery kit can do it when no device is left").
 - The account page's "Remove" button (K6) is the device removal; a resource server following the key log deletes the
   device's wraps (K24).
 
-Spec new §7.16 Recovering in a browser; §7.15 list. Tests in `tests/signup.rs` with software keys (a receive-only
+Spec new §7.17 Recovering in a browser; §7.16 list. Tests in `tests/signup.rs` with software keys (a receive-only
 device with `caps: []` cannot sign in; a `rotate` that revokes everything, then the kit enrolled again with the same
 `xkey`), and `scripts/signup-demo.sh` in headless Chrome. Docs: roadmap "Browser accounts"; README.
 
 **In-progress work.** No. **Size** medium. **Depends on** K6 (shares its request code).
 
-**Meanwhile.** Kin binds accounts to DIDs by row, so an operator or tenant admin can rebind a mailbox to a new
-identity, and the recovery kit opens the data (`kith.md` §8.2; `e2ee.md` §4.7). Kin enrols the kit as K6's
+**Meanwhile.** OpenWorkplace binds accounts to DIDs by row, so an operator or tenant admin can rebind a mailbox to a new
+identity, and the recovery kit opens the data (`kith.md` §8.2; `e2ee.md` §4.7). OpenWorkplace enrols the kit as K6's
 "Meanwhile" enrols a browser: the hub's join page approves it and sees only its public keys.
 
 ### K10. A Kith hub container image
+
+**Status at `ce3a519`.** Untouched (`packaging/` has archives, Homebrew and .deb packages, no image).
 
 **Why.** R11, R12; `cloud.md` I8 ("before the first production release"); `conventions.md` D17; `critique.md` C1.
 
@@ -568,14 +625,16 @@ for amd64 and arm64, referenced by digest. Spec §7.9; README "Running with Dock
 
 **In-progress work.** No. **Size** small–medium. **Depends on** K1.
 
-**Meanwhile.** Kin's `embedded-hub` feature serves the hub on `id.<domain>` by host routing; deployments are labelled
-preview (`critique.md` C1).
+**Meanwhile.** OpenWorkplace's `embedded-hub` feature serves the hub on `id.<domain>` by host routing; deployments are
+labelled preview (`critique.md` C1).
 
 ### K11. `kith-graphql` for Rust, and GraphQL vectors
 
+**Status at `ce3a519`.** Untouched.
+
 **Why.** R19, R9. A Rust middleware (an async-graphql `Extension` for root fields, guards for `@auth` fields, row
-helpers, a start-up schema check, deny on Cedar errors) exists as Kin's experiment and passes Kith's seven JS GraphQL
-tests; no shared vector pins GraphQL behaviour (`api.md` A5, A6, §2.2–2.4, §2.7).
+helpers, a start-up schema check, deny on Cedar errors) exists as OpenWorkplace's experiment and passes Kith's seven JS
+GraphQL tests; no shared vector pins GraphQL behaviour (`api.md` A5, A6, §2.2–2.4, §2.7).
 
 **In Kith.** `crates/kith-graphql` (async-graphql 7.2.1); `spec/test-vectors/graphql.json` from the seven JS cases plus
 interfaces and unions, subscriptions, and errors as deny; JS and Python fixed to fail closed on evaluation errors
@@ -584,9 +643,11 @@ row; "errors deny" normative); `CLAUDE.md` vector table; README crates table.
 
 **In-progress work.** No. **Size** medium. **Depends on** K7. **Disputed** (D8).
 
-**Meanwhile.** Not needed until Kin builds its GraphQL surface.
+**Meanwhile.** Not needed until OpenWorkplace builds its GraphQL surface.
 
 ### K12. Hub state in Postgres
+
+**Status at `ce3a519`.** Untouched. More in-memory state since (phone handoffs, email-link requests).
 
 **Why.** R20, R21, R12, and the hosted-first decision, which prioritises serverless modes. One SQLite connection
 behind a mutex, every key log in memory and re-verified at start, and in-memory challenges, sign-ups and joins mean
@@ -594,8 +655,9 @@ one hub instance, no failover and no Lambda (`kith.md` §5.1, §9.1 item 3, R11;
 `critique.md` C1, X4).
 
 **In Kith.** `trait HubStore` over everything `Store` holds plus key logs, handles and in-flight flows; `SqliteStore`
-and a `PgStore` behind a `postgres` feature (sqlx, as Kin uses); key logs through a bounded cache; hub keys from files
-or the environment; fallible locks instead of `.unwrap()`. Spec §7.9. The hub's tests run against both stores in CI.
+and a `PgStore` behind a `postgres` feature (sqlx, as OpenWorkplace uses); key logs through a bounded cache; hub keys
+from files or the environment; fallible locks instead of `.unwrap()`. Spec §7.9. The hub's tests run against both stores
+in CI.
 
 **In-progress work.** No; its phone handoffs add one more in-memory map to move.
 
@@ -610,6 +672,9 @@ instance.
 
 ### K13. Runtime client administration
 
+**Status at `ce3a519`.** Partly done: the admin API needs AAL2. §7.2.1 is still a draft; `POST /v1/admin/clients` does
+not exist.
+
 **Why.** Hosted-first decision. Clients are fixed at `Hub::open` (`Store::put_client` is `pub(crate)`), a registered
 client cannot choose its audience, and per-tenant webmail origins each need a redirect URI (`kith.md` §5.1, §4.4 h;
 `critique.md` C11).
@@ -620,12 +685,15 @@ tests in `tests/oidc.rs`.
 
 **In-progress work.** Partly: the admin API now needs AAL2. **Size** medium. **Depends on** K1.
 
-**Tenant hubs.** Kin is an OIDC client of every tenant hub, with redirect URIs on the tenant's own domains; a tenant
-hub registers it when chartered.
+**Tenant hubs.** OpenWorkplace is an OIDC client of every tenant hub, with redirect URIs on the tenant's own domains; a
+tenant hub registers it when chartered.
 
-**Meanwhile.** One Kin client with one callback origin; Kin hands the session on to tenant subdomains itself.
+**Meanwhile.** One OpenWorkplace client with one callback origin; OpenWorkplace hands the session on to tenant
+subdomains itself.
 
 ### K14. Sign-in ceremony on the app's origin
+
+**Status at `ce3a519`.** Untouched.
 
 **Why.** R15, R14. A standalone iOS web app that navigates to `id.<domain>` may open an in-app browser and not come
 back (`offline.md` risk 8; `gap-2` risk 5). There is no PRF to collect in the same gesture any more: data keys are per
@@ -641,6 +709,10 @@ tests in `tests/oidc.rs`.
 **Meanwhile.** Sign in at the hub and come back by redirect.
 
 ### K15. Resource parents, entity references, schemas, partial evaluation
+
+**Status at `ce3a519`.** Partly done. `Resource.parents` and `related` entities, and `__entity` references among typed
+values, are in (§4.2.1, §4.2.2, `authz.json` in Rust, JS and Python), so **the phase 1 part is done**: K22's evaluator
+only has to fill `parents` with the node chain. Schemas (§9) and partial evaluation remain for phase 4.
 
 **Why.** R5 (folders), R9. `Engine::authorize` gives resources no parents, so `resource in Folder::"x"` is never
 true; entity-reference values are unspecified; §9 schemas are a draft; there is no partial evaluation (`kith.md` §3.3,
@@ -661,6 +733,8 @@ K7.
 (`kith.md` §3.5, decisions 5 and 6).
 
 ### K16. Organisation hooks: audit certs and recovery readers as recipients
+
+**Status at `ce3a519`.** Partly done, as before: `agent` devices.
 
 **Why.** R14 (org hooks): `e2ee.md` §5.10, §8.4, §16 K8–K10. Owner: "and then like each audit cert gets a copy too";
 audit certs are visible to members, added only by signed org policy, and get older history only under a higher quorum
@@ -694,9 +768,11 @@ block that lowers the quorum under the everyday one (refused).
 **In-progress work.** Partly: `agent` devices are the kind the org reader agent uses. **Size** medium. **Depends on**
 K3, K4.
 
-**Meanwhile.** Org settings in Kin's database, unsigned. Orgs are M2.
+**Meanwhile.** Org settings in OpenWorkplace's database, unsigned. Orgs are M2.
 
 ### K17. Delegated administration (spec §10)
+
+**Status at `ce3a519`.** Untouched. §10 is still a draft.
 
 **Why.** R9, R2: admins as a signed chain, and a way for a tenant to prove it controls an org DID (`kith.md` §4.4 e,
 §8.3, R12, R19; `dns.md` §4.2 item 4, its owner question 1).
@@ -716,6 +792,9 @@ admin write API), plus the `charters` value of `may` (`kith-grants.md` §11.2.1)
 
 ### K18. Third-party API clients
 
+**Status at `ce3a519`.** Untouched. Step-up per permission (§4.3.2) gives resource servers RFC 9470 challenges, which
+K18's DPoP and audience work should keep.
+
 **Why.** R10, R19, and R9 for agents acting for a user. The hub mints tokens for any audience; tokens carry every
 attribute whatever the scope; refresh tokens roll forward with no cap and no reuse detection; access tokens have no
 `auth_time` and no DPoP; delegations are not bound to an API and only the CLI makes them (`kith.md` §2.4, §2.5,
@@ -731,8 +810,10 @@ flow. Several pull requests.
 
 ### K19. RustCrypto generation upgrade
 
-**Why.** R12, R7. RUSTSEC-2026-0387 (`crypto-bigint` 0.5.5 through `p256`/`k256` 0.13) and RUSTSEC-2023-0071 (`rsa`
-0.9, patched in 0.10.0); one copy of each crypto crate in Kin's WASM bundle (`e2ee.md` §16 K12; `kith.md` R20, §9.1
+**Status at `ce3a519`.** Untouched.
+
+**Why.** R12, R7. RUSTSEC-2026-0387 (`crypto-bigint` 0.5.5 through `p256`/`k256` 0.13) and RUSTSEC-2023-0071 (`rsa` 0.9,
+patched in 0.10.0); one copy of each crypto crate in OpenWorkplace's WASM bundle (`e2ee.md` §16 K12; `kith.md` R20, §9.1
 item 14; roadmap "Dependencies").
 
 **In Kith.** `p256`/`k256` 0.14, `crypto-bigint` 0.7.6+, `rsa` 0.10, `ed25519-dalek`/`x25519-dalek` 3,
@@ -740,10 +821,12 @@ item 14; roadmap "Dependencies").
 
 **In-progress work.** No. **Size** large. **Depends on** K2–K4. **Disputed** (D6).
 
-**Meanwhile.** Kin's crypto crates use Kith's generation, so the bundle holds one copy; `EdDSA` ID tokens keep the hub
-from RSA-signing for Kin.
+**Meanwhile.** OpenWorkplace's crypto crates use Kith's generation, so the bundle holds one copy; `EdDSA` ID tokens keep
+the hub from RSA-signing for OpenWorkplace.
 
 ### K20. Hub page theming and translation
+
+**Status at `ce3a519`.** Untouched.
 
 **Why.** R10 ("skinnable"). Pages are compiled in and only the brand name changes (`kith.md` §5.1, R18).
 **In Kith.** CSS variables and a logo from configuration; strings in locale files (spec §7.4, §7.9). **Size** medium.
@@ -751,13 +834,20 @@ from RSA-signing for Kin.
 
 ### K21. DNS names for hosted domains
 
+**Status at `ce3a519`.** Partly done. Verified domains (§7.8.3) prove a domain with a TXT record at
+`_kith-challenge.<domain>`, a CNAME or a file, and the hub answers WebFinger for names in a verified domain (§7.8.4).
+Remaining: the RFC 8552 registration, DNSSEC validation (still none), and the `_kith` pointer to a WebFinger host; `kith
+resolve` reaches a hub only if the domain redirects its WebFinger.
+
 **Why.** R2. `_kith` is not in IANA's underscore registry; DNS answers are not DNSSEC-validated; a `mailto:` alias
-resolves only through the customer's own WebFinger (`kith.md` §8.2, §8.3, R15; `dns.md` §4.2 and its follow-up).
-**In Kith.** Register `_kith` (RFC 8552) once the name is final; optional DNSSEC validation in the resolver; a pointer
-from `_kith.<domain>` to a WebFinger host or a vouching org (spec §5.1.1). **Size** medium.
-**Meanwhile.** Kin's `_kin-challenge` token by default; the Kith back-link as an alternative proof (`dns.md`).
+resolves only through the customer's own WebFinger (`kith.md` §8.2, §8.3, R15; `dns.md` §4.2 and its follow-up). **In
+Kith.** Register `_kith` (RFC 8552) once the name is final; optional DNSSEC validation in the resolver; a pointer from
+`_kith.<domain>` to a WebFinger host or a vouching org (spec §5.1.1). **Size** medium. **Meanwhile.** OpenWorkplace's
+`_openworkplace-challenge` token by default; the Kith back-link as an alternative proof (`dns.md`).
 
 ### K22. Object grants: grant log, operations, replica and evaluator (spec §11)
+
+**Status at `ce3a519`.** Untouched. Its K15 dependency is met for parents.
 
 **Why.** The owner's decision: Kith is the single source of who may do what on each object (R5, R9). Today
 `Engine::authorize` gives resources no parents, there is no grant store, delegations last at most 24 hours, and §10 is
@@ -767,7 +857,7 @@ a draft (`kith.md` §3.3, §4.1, §4.4).
 `Tenant`, `Account`, `Mailbox`, `Identity`; subjects `did` and `set`; conditions `exp` and `min_aal`; operations
 `node.create`, `node.delete`, `grant.put`, `grant.revoke`, `keys.attach`, `node.rekeyed`, each signed by its actor's
 device or by a chartered submitter; the hash-chained grant log signed by a `sequence` device, with §8.8 heartbeats;
-the rights profile `kith-rights/jmap-1` (Mailbox) plus Kin's `Identity` extension.
+the rights profile `kith-rights/jmap-1` (Mailbox) plus OpenWorkplace's `Identity` extension.
 - `kith-core`, feature `grants`: `SignedOp`, `Entry`, `Replica` (apply, check, effective, reverse index),
   `authorize` and `authorize_many` over two engines (the audience's policies with the `kith:grant` permit, and the
   tenant's forbids), `context.grant` reserved like `context.kith`.
@@ -793,13 +883,16 @@ After one of Ada's devices is revoked, a steward's `node.rekeyed` is accepted an
 
 **Size** large. **Depends on** K7, K12 (store trait), K15 (parents), K23.
 
-**Meanwhile.** Nothing: Kin stores no access rows (the key shares it stores grant nothing). Until K22 lands, Kin's
-sharing is off.
+**Meanwhile.** Nothing: OpenWorkplace stores no access rows (the key shares it stores grant nothing). Until K22 lands,
+OpenWorkplace's sharing is off.
 
 ### K23. Hub charters: tenant hubs certified by a root
 
+**Status at `ce3a519`.** Untouched. Verified domains (§7.8.3) are a ready way to check a charter's `domains` before the
+root signs it.
+
 **Why.** The owner's decision: customers use their own domains and run their own hubs, which the CarterTech account
-signs; Kin trusts any hub the root has signed. Today a resource server trusts one issuer by its JWKS over TLS.
+signs; OpenWorkplace trusts any hub the root has signed. Today a resource server trusts one issuer by its JWKS over TLS.
 
 **In Kith.** `kith-grants.md` §11.2:
 - spec §8.3: a `hubs` root member, issuer to `hub_charter` block (`org`, `domains`, `rp_id`, `audiences`, `may`,
@@ -819,26 +912,28 @@ signs; Kin trusts any hub the root has signed. Today a resource server trusts on
 
 **Size** medium. **Depends on** K1.
 
-**Meanwhile.** None worth building: Kin trusts the root hub alone.
+**Meanwhile.** None worth building: OpenWorkplace trusts the root hub alone.
 
 ### K24. Verifying many hubs in `kith-core`, and a Rust feed follower
 
-**Why.** Kin serves many tenants and must verify tokens and follow revocation chains, policy roots and grant logs from
-hubs it has never seen, with no network call per request (`kith-grants.md` §11.2.3, §11.10). The Rust `HubFeed` was in
-K17.
+**Status at `ce3a519`.** Untouched. With K2 done, `HubSet` can be written to build for wasm32 from the start.
+
+**Why.** OpenWorkplace serves many tenants and must verify tokens and follow revocation chains, policy roots and grant
+logs from hubs it has never seen, with no network call per request (`kith-grants.md` §11.2.3, §11.10). The Rust
+`HubFeed` was in K17.
 
 **In Kith.** `kith_core::hubs::HubSet` without I/O (charters from the root's slice, org key states, one revocation
 follower per org, `verify_access_token` by §11.2.3), and a new `kith-feed` crate on `reqwest`: KEL and block fetching,
 event streams with catch-up and reconnects, one multiplexed stream per many-org hub, all verified before they reach a
 `Follower` or a `Replica`. Builds for wasm32 without `kith-feed` (K2).
 
-**Recipients.** With per-device encryption, Kin's ingest and every writer wrap to each device of each reader, so they
-need current device sets with no network call per message. `kith-feed` also follows the key logs and receive-key
+**Recipients.** With per-device encryption, OpenWorkplace's ingest and every writer wrap to each device of each reader,
+so they need current device sets with no network call per message. `kith-feed` also follows the key logs and receive-key
 records (K6) of the people a deployment serves, on the same streams (one multiplexed stream per many-org hub, K25), and
 `kith-core` keeps a verified cache of `rkey::recipients` (K3) per DID, plus each tenant's audit certs and recovery
-readers from its policy root (K16). A device revocation reaches the cache within the stream's freshness bound (120 s,
-as the owner set for grants); until then a writer may still wrap to the removed device, and the resource server
-deletes those wraps with the rest.
+readers from its policy root (K16). A device revocation reaches the cache within the stream's freshness bound (120 s, as
+the owner set for grants); until then a writer may still wrap to the removed device, and the resource server deletes
+those wraps with the rest.
 
 **Vectors.** `hubs.json`; a feed test against a live hub in `crates/kith-hub/tests/`, including a device revoked and a
 receive key rotated while followed.
@@ -848,6 +943,8 @@ receive key rotated while followed.
 **Meanwhile.** None.
 
 ### K25. Many tenant hubs in one hub process
+
+**Status at `ce3a519`.** Untouched.
 
 **Why.** If CarterTech hosts tenant hubs on the tenants' domains (`kith-grants.md` question 1), one process per tenant
 does not scale past a handful. Today a hub has one issuer, one RP ID and one `policy_org`.
@@ -863,45 +960,56 @@ process; `GET /v1/grants/events?orgs=…` and the revocation equivalent multiple
 
 ## Build order
 
-**Phase 1: Kin's first milestone cannot start without these.** M1 is a hosted, sealed-by-default mail service with
-passkey sign-in, shared mailboxes and send-as delegation, on tenant hubs certified by the CarterTech root. Sealing needs
-the format frozen and running in the browser before the first account stores data; sharing needs Kith's grants, since
-the owner decided Kith stores them and Kin stores no share rows.
+**Phase 1: OpenWorkplace's first milestone cannot start without these.** M1 is a hosted, sealed-by-default mail service
+with passkey sign-in, shared mailboxes and send-as delegation, on tenant hubs certified by the CarterTech root. Sealing
+needs the format frozen and running in the browser before the first account stores data; sharing needs Kith's grants,
+since the owner decided Kith stores them and OpenWorkplace stores no share rows.
 
-1. **K1** release 0.4.0. The owner commits the in-progress work; everything below branches from that commit. The owner
-   also switches the root hub to org mode (K23's prerequisite).
-2. **K5** RP ID rule (and no PRF), in parallel with K2. The RP ID decision must be taken before the first real passkey,
-   because it can never change.
-3. **K2** wasm32 build and key-log vectors.
-4. **K3** vault format v1 with per-recipient wraps and receive keys, then **K4** signed shares to device keys (with the
-   `grant` member) and history grants. The recipient list is part of the frozen format, so both come before any
-   account data.
-5. **K7** batch authorisation and claims mapping, then **K15** parents only.
-6. **K23** charters, in parallel with step 5, then **K24** `HubSet`, `kith-feed` and the recipients cache.
-7. **K12** store trait with grant and charter tables, SQLite and Postgres, in parallel with K23.
-8. **K22** object grants, M1 subset, once K7, K15 (parents), K12 (trait) and K23 are in.
+Status at `ce3a519`, plus K2 (`7b27da1`), marked **done**, **partly** or **untouched**:
 
-Gate for leaving phase 1: `kel.json` and `vault.json` (wraps, receive keys, shares) pass natively and on wasm32, and
-Kin's Python reference agrees on `vault.json`; `grants.json` and `hubs.json` pass in Rust; a test tenant hub chartered
-by a test root serves a shared mailbox and send-as through the evaluator, and a revocation is honoured no longer than
-`max_staleness`.
+1. **K1** release 0.4.0 (**partly**). The in-progress work is committed and merged; left: the version bump, `rusqlite`
+   0.41, the `agent` and `rsa` notes, the dated CHANGELOG and the tag. Tag from `openworkplace-phase1` once it is
+   merged to `main`, so 0.4.0 carries everything listed in the re-baseline, K2 included. The owner also switches the
+   root hub to org mode (K23's prerequisite).
+2. **K5** RP ID rule and no PRF (**untouched**). Still the first thing to settle, because an RP ID can never change
+   after the first real passkey.
+3. **K2** wasm32 build and key-log vectors (**done**). K3, K4, K7 and K24 now start from a crate that builds for the
+   browser and has `kel.json`.
+4. **K3** vault format v1, then **K4** signed shares and history grants (**untouched**). The longest item left on the
+   critical path, and the format must be frozen before any account stores data. `vault.json` runs on wasm32 the way
+   `kel.json` does.
+5. **K7** batch authorisation and claims mapping (**untouched**); **K15** parents (**done**: `Resource.parents`,
+   `related` entities and entity references are in, §4.2.1 and §4.2.2, so K15 leaves phase 1). K7 must now map the
+   assumed role and keep step-up refusals (§4.3.1, §4.3.2).
+6. **K23** charters (**untouched**), then **K24** `HubSet`, `kith-feed` and the recipients cache (**untouched**).
+   Verified domains (§7.8.3) are ready for checking a charter's `domains`.
+7. **K12** store trait with grant and charter tables, SQLite and Postgres (**untouched**), in parallel with K23.
+8. **K22** object grants, M1 subset (**untouched**), once K7, K12 (trait) and K23 are in; its K15 dependency is met.
+
+So phase 1 is now K1 (finish), K5, K3, K4, K7, K23, K24, K12 (trait) and K22. Of the parts that moved in for grants,
+only K15's parents are done.
+
+Gate for leaving phase 1: `kel.json` (passing natively and on wasm32 since K2) and `vault.json` (wraps, receive keys,
+shares) pass natively and on wasm32, and OpenWorkplace's Python reference agrees on `vault.json`; `grants.json` and
+`hubs.json` pass in Rust; a test tenant hub chartered by a test root serves a shared mailbox and send-as through the
+evaluator, and a revocation is honoured no longer than `max_staleness`.
 
 Phase 1 roughly doubles in size with K22 to K24 and the moved parts of K7, K12 and K15.
 
 Per-device encryption (owner's decision, `requirements.md`) enlarges K3, K4 and K24 and moves no item between phases;
-until K6, Kin publishes receive-key records and runs history sync itself.
+until K6, OpenWorkplace publishes receive-key records and runs history sync itself.
 
-**Phase 2: during M1, before public launch.** K6 as Kin's engine worker starts. K8 and K10 before the hosted service is
-open to the public (K10 also before the first external tenant hub), the rest of K12 so hosted hubs run on more than one
-instance, K13 so tenant hubs register Kin's client, and K9 before general availability, since losing a single passkey
-is the main account risk. K25 before more than a handful of hosted tenant hubs.
+**Phase 2: during M1, before public launch.** K6 as OpenWorkplace's engine worker starts. K8 and K10 before the hosted
+service is open to the public (K10 also before the first external tenant hub), the rest of K12 so hosted hubs run on
+more than one instance, K13 so tenant hubs register OpenWorkplace's client, and K9 before general availability, since
+losing a single passkey is the main account risk. K25 before more than a handful of hosted tenant hubs.
 
 **Phase 3: M2 (organisations, cluster).** K16, then K17 (set grants, delegated chartering).
 
-**Phase 4: when an app needs it.** K11 before Kin's GraphQL surface; K14 when installed iOS apps ship; the rest of K15
-(entity references, schemas, partial evaluation) and K22's file parts before Drive (M4); the `home` event (K23) before
-cross-tenant guests; K18 for third-party clients and agents; K19 after phase 1; K20; K21. Dependencies are in the
-summary table.
+**Phase 4: when an app needs it.** K11 before OpenWorkplace's GraphQL surface; K14 when installed iOS apps ship; the
+rest of K15 (entity references, schemas, partial evaluation) and K22's file parts before Drive (M4); the `home` event
+(K23) before cross-tenant guests; K18 for third-party clients and agents; K19 after phase 1; K20; K21. Dependencies are
+in the summary table.
 
 ## Per-device encryption: what changed and what it costs
 
@@ -987,15 +1095,15 @@ recovery readers and audit certs are roots by purpose.
 |---|-------|--------------|----------------|
 | D1 | K2–K4 | `kith.md` §4.6 says "No E2EE in v1"; `e2ee.md` D27 and `critique.md` C13 put sealing in M1 | Settled by the owner: sealed by default. K2–K4 are in phase 1 |
 | D2 | K2 | `e2ee.md` K1 asks for a separate `no_std` crate; `kith.md` R16 asks for cargo features | Cargo features on `kith-core`. Smaller change, same module paths; `wasm32-unknown-unknown` has `std`; `kith.md` §1.4 showed the crate compiles for wasm32 once `getrandom` has `js`, and only the clock traps. Split later if size demands it |
-| D3 | K5, K6 | `e2ee.md` §10.4 and K4 put a PRF-derived `xkey` on the passkey device in the key log; `gap-2` P2 and `offline.md` D7 have PRF wrap a re-entry key that Kin stores, with the account ring sealed to its public half | Settled by the owner: no PRF (`requirements.md`, "How sealed data is unlocked"). Each browser is a software device with its own receive key (K6), and nothing is derived from a passkey |
-| D4 | K5 | `e2ee.md` K11 needs WebAuthn related origins or a separate Kin "vault passkey"; `critique.md` F5 and `gap-2` (tested) need neither when the RP ID is the registrable domain | F5, now for sign-in and device approval only. (Related origins also made offline PRF depend on Chrome's HTTP cache, `gap-2` P3; moot without PRF) |
-| D5 | K4 | `e2ee.md` §5.7 puts key shares inside Kin's CBOR records; `e2ee.md` D19 and R9 say Kith owns sharing; `e2ee.md` risk 1 lets Kin use only Kith's ratchet, key log and policy root | Kith defines the signed share, now addressed to a device's receive key, with its canonical-JSON signature; Kin's record embeds the bytes. Owner question 3 |
-| D6 | K19 | `e2ee.md` puts the RustCrypto upgrade (its K12) in phase E0 | After phase 1. It churns every crypto API; the wasm build only verifies P-256 signatures, and Kin avoids the hub's RSA path with EdDSA ID tokens |
+| D3 | K5, K6 | `e2ee.md` §10.4 and K4 put a PRF-derived `xkey` on the passkey device in the key log; `gap-2` P2 and `offline.md` D7 have PRF wrap a re-entry key that OpenWorkplace stores, with the account ring sealed to its public half | Settled by the owner: no PRF (`requirements.md`, "How sealed data is unlocked"). Each browser is a software device with its own receive key (K6), and nothing is derived from a passkey |
+| D4 | K5 | `e2ee.md` K11 needs WebAuthn related origins or a separate OpenWorkplace "vault passkey"; `critique.md` F5 and `gap-2` (tested) need neither when the RP ID is the registrable domain | F5, now for sign-in and device approval only. (Related origins also made offline PRF depend on Chrome's HTTP cache, `gap-2` P3; moot without PRF) |
+| D5 | K4 | `e2ee.md` §5.7 puts key shares inside OpenWorkplace's CBOR records; `e2ee.md` D19 and R9 say Kith owns sharing; `e2ee.md` risk 1 lets OpenWorkplace use only Kith's ratchet, key log and policy root | Kith defines the signed share, now addressed to a device's receive key, with its canonical-JSON signature; OpenWorkplace's record embeds the bytes. Owner question 3 |
+| D6 | K19 | `e2ee.md` puts the RustCrypto upgrade (its K12) in phase E0 | After phase 1. It churns every crypto API; the wasm build only verifies P-256 signatures, and OpenWorkplace avoids the hub's RSA path with EdDSA ID tokens |
 | D7 | K10 | `kith.md` decision 8 embeds the hub; `cloud.md` and `conventions.md` D17 want its own container | `critique.md` C1: embedded on `id.<domain>` until K10 ships, its own container after |
-| D8 | K11 | `api.md` §2.7 builds `kith-graphql` in Kin first and moves it to Kith before Kin's first public release | Build it in Kith, as the owner asked, but after phase 1 |
+| D8 | K11 | `api.md` §2.7 builds `kith-graphql` in OpenWorkplace first and moves it to Kith before OpenWorkplace's first public release | Build it in Kith, as the owner asked, but after phase 1 |
 | D9 | K12 | `hosting.md` wants serverless and a hub without local state; `critique.md` C16 puts serverless after the box and the cluster | Settled by grants: the store trait and grant tables are phase 1, the rest of the hub's state phase 2 |
 | D10 | K17 | `requirements.md` records §10 as moving into phase 1 with the grant store | Keep §10 in phase 3. Tenants are their own orgs (K23) and managers are object grants (K22), so M1 needs only §10's follower code, now in K24 (`kith-grants.md` question 7) |
-| D11 | K15, K22 | `product.md` §7.2 and `kith.md` §4.4 c make parent folders entity parents supplied by Kin; the owner's decision puts who may do what in Kith | Kith's grant log holds every node and its parent; Kin holds only items and their containers (`kith-grants.md` §11.1) |
+| D11 | K15, K22 | `product.md` §7.2 and `kith.md` §4.4 c make parent folders entity parents supplied by OpenWorkplace; the owner's decision puts who may do what in Kith | Kith's grant log holds every node and its parent; OpenWorkplace holds only items and their containers (`kith-grants.md` §11.1) |
 | D12 | K3, K4 | `e2ee.md` D3, D5 and D15 and `collab.md` D4 seal once per person to an account epoch key and keep MLS out; the owner chose per-device encryption with group keys for shared data | Settled by the owner for content keys. For shared containers: skip-ratchet rings with a leaf per device now, behind a trait; MLS reconsidered for containers above about 2,000 devices and for live document channels (K3, "Group keys") |
 
 ## Questions only the owner can answer
@@ -1003,12 +1111,12 @@ recovery readers and audit certs are roots by purpose.
 1. Tag 0.4.0 right after committing the in-progress work, with one worktree and branch per K item cut from that
    commit?
 2. May the vault break its format and API (RFC 9180 HPKE replaces `SealedBox`; content keys are wrapped per recipient;
-   `share_with` signs and seals to each device's receive key; a revision becomes an epoch)? Does anything besides Kin
-   depend on it? `e2ee.md` D5 says `drive-mind` seals with `share_with`.
-3. Should Kith own the signed share that Kin embeds (recommended), or supply only primitives and let Kin sign its own
-   records?
+   `share_with` signs and seals to each device's receive key; a revision becomes an epoch)? Does anything besides
+   OpenWorkplace depend on it? `e2ee.md` D5 says `drive-mind` seals with `share_with`.
+3. Should Kith own the signed share that OpenWorkplace embeds (recommended), or supply only primitives and let
+   OpenWorkplace sign its own records?
 4. Cargo features on `kith-core` (recommended) or a separate vault crate? Will Kith be published to crates.io (the name
-   `kith` is taken there)? Is the GitHub repository public, so Kin's CI can fetch it by git?
+   `kith` is taken there)? Is the GitHub repository public, so OpenWorkplace's CI can fetch it by git?
 5. Must the new behaviour reach JS and Python too, or may the vault and the batch API stay Rust-only with shared
    vectors, as the vault is today?
 6. Is it acceptable that an app origin listed in `cfg.origins` can approve key-log changes with the user's passkey
@@ -1016,8 +1124,8 @@ recovery readers and audit certs are roots by purpose.
 7. Is serverless hosting wanted at launch? The grant store already puts K12's trait and Postgres tables on M1's
    critical path; serverless would add the rest of K12.
 8. Open, ticket-only or closed sign-up on the hosted hub (K8)?
-9. Will the roadmap's open questions (a did:webvh profile; the name "Kith") be decided before Kin stores DIDs and
-   customers put `_kith` records in their zones?
+9. Will the roadmap's open questions (a did:webvh profile; the name "Kith") be decided before OpenWorkplace stores DIDs
+   and customers put `_kith` records in their zones?
 10. Answered: Kith stores the grants. The questions the grant design raises are `kith-grants.md` §11.19: who runs
     tenant hubs (K25), who signs charters, a `home` event in KELs, submitted operations, the revocation bound,
     cross-tenant sharing, §10's timing (D10), and the hosted origin's name.
