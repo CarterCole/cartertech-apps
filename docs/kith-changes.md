@@ -67,7 +67,7 @@ which supersedes the account ring of `e2ee.md`. It changes K3, K4, K5, K6, K9, K
 | K19 | RustCrypto generation upgrade | large | K2–K4 | after M1 | untouched |
 | K20 | Hub page theming and translation | medium | K1 | "skinnable" sign-in | untouched |
 | K21 | DNS names for hosted domains | medium | K1 | `_kith` as default proof | partly: domain proofs at `_kith-challenge` and WebFinger for names in a verified domain; registration, DNSSEC and the pointer remain |
-| K22 | Object grants: grant log, operations, replica and evaluator (spec §11) | large | K7, K12, K15, K23 | **M1 start** | untouched |
+| K22 | Object grants: grant log, operations, replica and evaluator (spec §11) | large | K7, K12, K15, K23 | **M1 start** | **phase 1 mail subset done** at `80abccb` (hub guardrails, Postgres store, CLI, M4 parts left) |
 | K23 | Hub charters: tenant hubs certified by a root | medium | K1 | **M1 start** | mostly done at `6a47889` (chains, vectors, hub route, CLI); `issue`/`sequence` caps, home rule, JS/Python remain |
 | K24 | Verifying many hubs in `kith-core`, and a Rust feed follower | medium | K2, K3, K23 | **M1 start** | untouched |
 | K25 | Many tenant hubs in one hub process | large | K12, K23 | hosted tenant hubs beyond a handful | untouched |
@@ -917,7 +917,25 @@ Kith.** Register `_kith` (RFC 8552) once the name is final; optional DNSSEC vali
 
 ### K22. Object grants: grant log, operations, replica and evaluator (spec §11)
 
-**Status at `ce3a519`.** Untouched. Its K15 dependency is met for parents.
+**Status at `80abccb`** (worktree `kith-openworkplace`, branch `openworkplace-phase1`). **Phase 1 mail subset done**
+(commits `1cdd442`, `1ce1624`, `89e1ba9`, `80abccb`). `kith_core::grants` (wasm-safe; Cedar decision in
+`grants::decide` behind `authz`): `SignedOp` (`node.create`, `node.delete`, `grant.put`, `grant.revoke`, `keys.attach`,
+`node.rekeyed`; signed by the actor's `session` device, a charter submitter via `via`+`evidence`, or the tenant org's
+manage policy; the org's `sequence` device for removals only), `Entry` and `Heartbeat` (new `sequence` cap,
+`KeyState::may_sequence`), `Replica` (apply/hold/fork, skip invalid ops, `check`, `prepare`, `effective` with roles,
+`nbf`/`exp`/`min_aal`, owner, admin role, `all` rights for items, `device_allows` on node ids, `naming`), `RightsTable`
+(`kith-rights/jmap-1` Mailbox + `Identity` extension), `decide::authorize`/`authorize_many` over the audience
+(`kith:grant`) and tenant (`kith:tenant` permit) engines with `Engine::authorize_each`, refusing `freshness:grants:*`
+(default `fresh_for` 30, `max_staleness` 120), `device:missing`, `device:scope`; `Guardrails` for `Grant.put` forbids
+(cross-tenant on by default). Hub: `GrantStore` (in memory + JSON file per org), sequencer key and
+`POST /v1/hub/sequencer`, `POST /v1/grants/{org}/ops` (idempotent, refusal codes), `GET /v1/grants/{org}`,
+`…/heartbeat`, `…/events`, `…/history` (readers: org, submitters, admin/audit roles), heartbeats on the revocation
+tick. `grants.json`: 7 entries, 9 skipped ops, 5 logs and 16 hub cases, 12 effective cases, 15 decisions (25 checks);
+natively and on wasm32 (no Cedar there). `cargo test --workspace` 323 passed. **Left:** hub-side guardrails (tenant
+engine from the org's policy root), actor sets beyond the hub's policy org, the home rule, per-subject log views,
+device scopes on op signers, fetching remote actors' KELs, the Postgres `GrantStore` (K12), `kith-feed`,
+`kith grants log|show|history`, JS/Python evaluators, and everything §11.18 puts in M4 (moves, boundaries, flags,
+links, checkpoints, slices).
 
 **Why.** The owner's decision: Kith is the single source of who may do what on each object (R5, R9). Today
 `Engine::authorize` gives resources no parents, there is no grant store, delegations last at most 24 hours, and §10 is
