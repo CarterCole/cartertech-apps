@@ -48,7 +48,7 @@ which supersedes the account ring of `e2ee.md`. It changes K3, K4, K5, K6, K9, K
 |----|--------|------|------------|-----------|----------------------------|
 | K1 | Release 0.4.0 with the in-progress work | small | none | **M1 start** | partly: the in-progress work is committed (`40a2b54`) and merged; the version bump, `rusqlite` 0.41, the two notes and the tag remain |
 | K2 | `kith-core` builds for wasm32 without Cedar, with time passed in | medium | K1 | **M1 start** | **done** on `openworkplace-phase1` (see K2) |
-| K3 | Vault format v1: RFC 9180 HPKE, per-recipient wraps, receive keys, binary forms, vendored ratchet | medium–large | K2 | **M1 start** | untouched |
+| K3 | Vault format v1: RFC 9180 HPKE, per-recipient wraps, receive keys, binary forms, vendored ratchet | medium–large | K2 | **M1 start** | mostly done at `e21c024`: binary temporal key and vendored ratchet remain |
 | K4 | Signed key shares to device keys | medium | K3 | **M1 start** | untouched |
 | K5 | Passkey RP ID at the registrable domain; no PRF | small | K1 | **before the first passkey** | untouched |
 | K6 | Add, remove and rotate a device from an app's origin, with optional history sync | medium | K1, K5 | M1 | partly: software joins with an `xkey`, and the CORS layer (exact paths only) to extend |
@@ -177,7 +177,12 @@ passkey-signed `add_device` and an agent device; twelve that must fail); the key
 
 ### K3. Vault format v1: RFC 9180 HPKE, per-recipient wraps, receive keys, binary forms, vendored ratchet
 
-**Status at `ce3a519`.** Untouched. `vault.rs` is still the HPKE-shaped seal over `skip_ratchet` 0.3, with no vectors.
+**Status at `e21c024`.** Mostly done on `openworkplace-phase1` (commits `2ff107f`, `e21c024`): RFC 9180 HPKE
+(own code over `X25519Secret`, `hpke` 0.12 as a native dev-dependency oracle), wraps and recipient lists, sealed objects
+(95-byte `KVLT` header, key commitment, ChaCha20-Poly1305 STREAM chunks, Padmé), receive-key records with
+`rkey::recipients`, `Signer`, `TemporalKey::derive`, ring shares over HPKE, the old seal removed; spec §6.2–§6.10 and
+`vault.json` (Rust only, natively and on wasm32). Not done: signed shares (K4), the binary `TemporalKey` and ring
+vectors, vendoring `skip_ratchet`, epoch inbound keys; `CLAUDE.md`'s vector table not updated.
 
 **Why.** R14. The format must be frozen before any account data is stored (`e2ee.md` D27, phase E0). The owner then
 decided that sealed data is encrypted per device, like Signal: each object is encrypted once and its content key is
