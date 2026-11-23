@@ -20,6 +20,12 @@ change, `CLAUDE.md`'s vector table if a vector file is added, and `CHANGELOG.md`
 **Numbering.** These K numbers replace the K list in `e2ee.md` §16 and the R list in `kith.md` §9.2. The mapping is in
 the last section.
 
+**Grants and tenant hubs (revision of 2026-11-22).** This follows the owner's decision that Kith stores per-object
+shares as grants, and the next one, that each customer runs its own hub certified by the CarterTech root
+(`requirements.md`). The design is `kith-grants.md`, a draft Kith spec chapter (§11). It adds K22 to K25, moves K7,
+the store part of K12, the parents part of K15 and the follower part of K17 into phase 1, and replaces the earlier plan
+of share rows in Kin's database.
+
 ## Summary
 
 | Id | Change | Size | Depends on | Needed by | In-progress work covers it |
@@ -30,21 +36,25 @@ the last section.
 | K4 | Signed key shares | medium | K3 | **M1 start** | no |
 | K5 | Passkey RP ID at the registrable domain; PRF stays with the app | small | K1 | **before the first passkey** | no |
 | K6 | Add and remove a device from an app's origin | medium | K1, K5 | M1 | partly (CORS layer) |
-| K7 | Resource-server conveniences in `kith-core` | small–medium | K2 | M1 | no |
+| K7 | Resource-server conveniences in `kith-core` | small–medium | K2 | **M1 start** (K22) | no |
 | K8 | Limits and invitation tickets for a public hub | medium | K1 | M1 launch | partly (per-visitor limits) |
 | K9 | Browser recovery and device removal on the account page | medium | K6 | M1 launch | no |
 | K10 | A Kith hub container image | small–medium | K1 | first production release | no |
 | K11 | `kith-graphql` for Rust, and GraphQL vectors | medium | K7 | Kin's GraphQL surface | no |
-| K12 | Hub state in Postgres | large | K1, K8 | M2 cluster, serverless | no |
+| K12 | Hub state in Postgres | large | K1 (trait); K8 (the rest) | **M1 start** (store trait and grant tables); M1 launch (the rest) | no |
 | K13 | Runtime client administration | medium | K1 | per-tenant webmail origins | partly (admin AAL2) |
 | K14 | Sign-in ceremony on the app's origin | medium | K5, K13 | installed iOS app | no |
-| K15 | Resource parents, entity references, schemas, partial evaluation | medium–large | K7 | Drive (M4) | no |
+| K15 | Resource parents, entity references, schemas, partial evaluation | medium–large | K7 | **M1 start** (parents); Drive (M4) (the rest) | no |
 | K16 | Organisation hooks for sealed data | medium | K3, K4 | M2 orgs | partly (agent devices) |
-| K17 | Delegated administration and a Rust revocation follower | large | K12 | M2+ tenants as orgs | no |
+| K17 | Delegated administration (spec §10) | large | K12 | delegated chartering, tenant sub-admins | no |
 | K18 | Third-party API clients | large | K13 | third-party apps, agents | no |
 | K19 | RustCrypto generation upgrade | large | K2–K4 | after M1 | no |
 | K20 | Hub page theming and translation | medium | K1 | "skinnable" sign-in | no |
 | K21 | DNS names for hosted domains | medium | K1 | `_kith` as default proof | no |
+| K22 | Object grants: grant log, operations, replica and evaluator (spec §11) | large | K7, K12, K15, K23 | **M1 start** | no |
+| K23 | Hub charters: tenant hubs certified by a root | medium | K1 | **M1 start** | no |
+| K24 | Verifying many hubs in `kith-core`, and a Rust feed follower | medium | K2, K23 | **M1 start** | no |
+| K25 | Many tenant hubs in one hub process | large | K12, K23 | hosted tenant hubs beyond a handful | no |
 
 ---
 
@@ -228,6 +238,9 @@ not a device, revoked device, tampered ciphertext, a statement for another group
 
 **In-progress work.** No. **Size** medium. **Depends on** K3.
 
+**Grants.** `ShareStatement` gains an optional `grant`: the version (operation id) of the object grant the share
+delivers keys for (`kith-grants.md` §11.11).
+
 **Meanwhile.** Nothing for stored data. If the owner wants Kith to supply only primitives (question 3), Kin signs its
 own §5.7 records with device keys and K4 shrinks to fixing `share_with`.
 
@@ -260,6 +273,11 @@ when that origin is listed; `rp_id = other.test` fails `Hub::open`.
 **In-progress work.** No. The phone sign-in (§7.14) runs on the hub's origin and is not affected.
 
 **Size** small. **Depends on** K1.
+
+**Tenant hubs.** Each tenant hub sets `rp_id` to the tenant's registrable domain, so Kin on the tenant's own domain gets
+PRF from the same passkeys. The root hub's existing passkeys are bound to `accounts.cartercole.net`; new ones should be
+bound to `cartercole.net` so Kin's hosted origin (`mail.` or `apps.cartercole.net`) can use them (`kith-grants.md`
+§11.16).
 
 **Meanwhile.** Set it by hand; the one hard rule is to set `rp_id` before the first real passkey. Kin gets PRF with
 its own `credentials.get` after the hub sign-in: two gestures on a new browser (K14 removes one).
@@ -309,7 +327,7 @@ possession signed by the new key. For a lost device, Kin refuses tokens whose `d
 
 ### K7. Resource-server conveniences in `kith-core`
 
-**Why.** R5, R9, R10, R19. Kin evaluates share rows with Kith's engine once per container and confirms pages of rows.
+**Why.** R5, R9, R10, R19. Kin evaluates grants (K22) once per container and confirms pages of rows.
 `Engine::new` ignores `@id`, so audit reasons are `policy0`, `policy1`; there is no Rust `principalFromClaims`; every
 call rebuilds every group and role entity (about 1.6 µs each); there is no batch call (`kith.md` §2.3, §3.4, decision
 7, R3, R4; `api.md` §2.5, §2.6).
@@ -325,6 +343,8 @@ impl Engine {
 construction. Spec §4.2 states the claims-to-principal mapping normatively. `authz.json` gains cases whose expected
 `reasons` are `@id` names and a batch case equal to N single calls; JS and Python report `@id` reasons too. A CI job
 runs the vectors against the newest `cedar-policy` 4.x, since dependents resolve their own (`critique.md` F13).
+
+**Grants.** K22's evaluator is built on `authorize_many` and the claims mapping, so K7 moves into phase 1.
 
 **In-progress work.** No. **Size** small–medium. **Depends on** K2 (feature `authz`).
 
@@ -406,7 +426,12 @@ or the environment; fallible locks instead of `.unwrap()`. Spec §7.9. The hub's
 
 **In-progress work.** No; its phone handoffs add one more in-memory map to move.
 
-**Size** large. **Depends on** K1, K8. **Disputed timing** (D9).
+**Grants.** Grant logs live in the hub's store (K22) at hosted scale, and a tenant's hub is on that tenant's critical
+path. Phase 1: the `HubStore` trait with the grant and charter tables (`GrantStore`, `kith-grants.md` §11.15), on SQLite
+and Postgres. Phase 2, before public launch: the rest of the hub's state, so a hosted hub runs as more than one
+instance.
+
+**Size** large. **Depends on** K1 for the phase 1 part, and K8 for the rest. **Timing** settled by grants (D9).
 
 **Meanwhile.** One hub per deployment, on the box or the edge instance (`hosting.md` §8.6), in every backup.
 
@@ -421,6 +446,9 @@ audience (from a configured list) and `min_aal`; the request queue. Spec §7.2.1
 tests in `tests/oidc.rs`.
 
 **In-progress work.** Partly: the admin API now needs AAL2. **Size** medium. **Depends on** K1.
+
+**Tenant hubs.** Kin is an OIDC client of every tenant hub, with redirect URIs on the tenant's own domains; a tenant
+hub registers it when chartered.
 
 **Meanwhile.** One Kin client with one callback origin; Kin hands the session on to tenant subdomains itself.
 
@@ -449,6 +477,10 @@ true; entity-reference values are unspecified; §9 schemas are a draft; there is
 §4.2 and `cedar-values.json`; `authz.json` cases in Rust, JS and Python; §9.10 updated. Then §9 schemas with `kith
 bundle check` validation, and residual policies through Cedar's `tpe` for SQL pushdown.
 
+**Grants.** The parents part moves into phase 1: K22's evaluator fills `Resource.parents` with the node chain so that
+guardrails can say `resource in Drive::"x"`. Entity references, schemas and partial evaluation stay in phase 4; grants
+need no partial evaluation for listing (`kith-grants.md` §11.12).
+
 **In-progress work.** No. **Size** medium (parents, references), large (schemas, partial evaluation). **Depends on**
 K7.
 
@@ -468,18 +500,23 @@ K3, K4.
 
 **Meanwhile.** Org settings in Kin's database, unsigned. Orgs are M2.
 
-### K17. Delegated administration and a Rust revocation follower
+### K17. Delegated administration (spec §10)
 
-**Why.** Hosted tenants, R9, R2: tenant admins as a signed chain instead of Kin rows, and a way for a tenant to prove
-it controls an org DID so the `_kith` back-link can become the default domain proof (`kith.md` §4.4 e, §8.3, R12, R19;
-`dns.md` §4.2 item 4, its owner question 1).
+**Why.** R9, R2: admins as a signed chain, and a way for a tenant to prove it controls an org DID (`kith.md` §4.4 e,
+§8.3, R12, R19; `dns.md` §4.2 item 4, its owner question 1).
 
-**In Kith.** Milestone 8 (spec §10: grants, delegated roots, `delegation.json` in all three implementations, the admin
-write API); more than one org per hub; `HubFeed` in Rust.
+**Revised for grants.** Tenants are now their own orgs with their own hubs (K23), so a tenant's admins are its own
+`Role::admin`, and drive and mailbox managers are object grants (K22). §10 is then needed only for chartering by a
+delegated registrar and for sub-administrators inside a tenant, so it stays in phase 3. Its other parts moved: the Rust
+`HubFeed` to K24 and more than one org per hub to K25. `requirements.md` records §10 as moving into phase 1; this
+plan recommends otherwise (D10, `kith-grants.md` question 7).
+
+**In Kith.** Milestone 8 (spec §10: set grants, delegated roots, `delegation.json` in all three implementations, the
+admin write API), plus the `charters` value of `may` (`kith-grants.md` §11.2.1).
 
 **In-progress work.** No. **Size** large. **Depends on** K12.
 
-**Meanwhile.** `tenant_member.role = admin` rows passed as `context.caller.adminOf`.
+**Meanwhile.** The root's quorum signs each charter; a tenant's admins are its org's `Role::admin`.
 
 ### K18. Third-party API clients
 
@@ -524,35 +561,127 @@ resolves only through the customer's own WebFinger (`kith.md` §8.2, §8.3, R15;
 from `_kith.<domain>` to a WebFinger host or a vouching org (spec §5.1.1). **Size** medium.
 **Meanwhile.** Kin's `_kin-challenge` token by default; the Kith back-link as an alternative proof (`dns.md`).
 
+### K22. Object grants: grant log, operations, replica and evaluator (spec §11)
+
+**Why.** The owner's decision: Kith is the single source of who may do what on each object (R5, R9). Today
+`Engine::authorize` gives resources no parents, there is no grant store, delegations last at most 24 hours, and §10 is
+a draft (`kith.md` §3.3, §4.1, §4.4).
+
+**In Kith.** `kith-grants.md` becomes `spec/11-object-grants.md`. Phase 1 builds its M1 subset (§11.18): nodes
+`Tenant`, `Account`, `Mailbox`, `Identity`; subjects `did` and `set`; conditions `exp` and `min_aal`; operations
+`node.create`, `node.delete`, `grant.put`, `grant.revoke`, `keys.attach`, `node.rekeyed`, each signed by its actor's
+device or by a chartered submitter; the hash-chained grant log signed by a `sequence` device, with §8.8 heartbeats;
+the rights profile `kith-rights/jmap-1` (Mailbox) plus Kin's `Identity` extension.
+- `kith-core`, feature `grants`: `SignedOp`, `Entry`, `Replica` (apply, check, effective, reverse index),
+  `authorize` and `authorize_many` over two engines (the audience's policies with the `kith:grant` permit, and the
+  tenant's forbids), `context.grant` reserved like `context.kith`.
+- `kith-hub`: `GrantStore` on K12's trait; `POST /v1/grants/{org}/ops`, `GET /v1/grants/{org}`, `…/events`,
+  `…/heartbeat`, `…/history`; the hub runs `Replica::check` before it sequences.
+- CLI: `kith grants log|show|history <org>`, for operators and audits.
+
+Later (M4, files): `node.move`, boundaries, flags, links, checkpoints and slices with proofs, FileNode, Calendar and
+AddressBook rights.
+
+**Vectors.** New `spec/test-vectors/grants.json` (`kith-grants.md` §11.19), Rust first; JS and Python per question 5.
+
+**Test first.** A shared mailbox: Carter grants Ada `editor`; Ada's `Email.get` is allowed, Bob's denied; after
+`grant.revoke` Ada is denied once the entry is applied, and a follower that misses the entry is `behind` and denies.
+
+**Size** large. **Depends on** K7, K12 (store trait), K15 (parents), K23.
+
+**Meanwhile.** Nothing: Kin stores no share rows. Until K22 lands, Kin's sharing is off.
+
+### K23. Hub charters: tenant hubs certified by a root
+
+**Why.** The owner's decision: customers use their own domains and run their own hubs, which the CarterTech account
+signs; Kin trusts any hub the root has signed. Today a resource server trusts one issuer by its JWKS over TLS.
+
+**In Kith.** `kith-grants.md` §11.2:
+- spec §8.3: a `hubs` root member, issuer to `hub_charter` block (`org`, `domains`, `rp_id`, `audiences`, `may`,
+  `admin_role`, `submitters`, `max_aal`, `exp`);
+- spec §1.5: device caps `issue` (sign the hub's tokens) and `sequence` (sign grant logs); a token's `kid` must be the
+  RFC 7638 thumbprint of an `issue` device of the charter's org;
+- spec §8.7: revocation kind `hub {issuer}`, which a revoke device may sign;
+- the home rule (§11.2.4): from the resource server's account records in phase 1; a `home {issuer}` KEL event before
+  cross-tenant guests (an unknown event kind breaks older readers, as `agent` devices do: K1's note);
+- CLI: `kith policy charter <issuer> --org <did> …` (adds a charter and publishes a root) and `kith hub keys --org`
+  (adds the hub's `issue` and `sequence` devices, like `kith policy add-revoker`).
+
+**Prerequisite (owner action).** The root hub runs in org mode (`--policy-org`; `cartertech-root/CEREMONY.md` step
+10), since a bundle-file hub has no org to hold charters or a grant log.
+
+**Vectors.** New `spec/test-vectors/hubs.json` (§11.19).
+
+**Size** medium. **Depends on** K1.
+
+**Meanwhile.** None worth building: Kin trusts the root hub alone.
+
+### K24. Verifying many hubs in `kith-core`, and a Rust feed follower
+
+**Why.** Kin serves many tenants and must verify tokens and follow revocation chains, policy roots and grant logs from
+hubs it has never seen, with no network call per request (`kith-grants.md` §11.2.3, §11.10). The Rust `HubFeed` was in
+K17.
+
+**In Kith.** `kith_core::hubs::HubSet` without I/O (charters from the root's slice, org key states, one revocation
+follower per org, `verify_access_token` by §11.2.3), and a new `kith-feed` crate on `reqwest`: KEL and block fetching,
+event streams with catch-up and reconnects, one multiplexed stream per many-org hub, all verified before they reach a
+`Follower` or a `Replica`. Builds for wasm32 without `kith-feed` (K2).
+
+**Vectors.** `hubs.json`; a feed test against a live hub in `crates/kith-hub/tests/`.
+
+**Size** medium. **Depends on** K2, K23.
+
+**Meanwhile.** None.
+
+### K25. Many tenant hubs in one hub process
+
+**Why.** If CarterTech hosts tenant hubs on the tenants' domains (`kith-grants.md` question 1), one process per tenant
+does not scale past a handful. Today a hub has one issuer, one RP ID and one `policy_org`.
+
+**In Kith.** Virtual hubs: issuer, RP ID, keys, clients and org chosen by `Host`, sharing one Postgres (K12) and one
+process; `GET /v1/grants/events?orgs=…` and the revocation equivalent multiplexed. Spec §7.9.
+
+**Size** large. **Depends on** K12, K23.
+
+**Meanwhile.** One hub container per tenant (K10), each with its own store.
+
 ---
 
 ## Build order
 
 **Phase 1: Kin's first milestone cannot start without these.** M1 is a hosted, sealed-by-default mail service with
-passkey sign-in and per-object sharing. Sealing needs the format frozen and running in the browser before the first
-account stores data.
+passkey sign-in, shared mailboxes and send-as delegation, on tenant hubs certified by the CarterTech root. Sealing needs
+the format frozen and running in the browser before the first account stores data; sharing needs Kith's grants, since
+the owner decided Kith stores them and Kin stores no share rows.
 
-1. **K1** release 0.4.0. The owner commits the in-progress work; everything below branches from that commit.
+1. **K1** release 0.4.0. The owner commits the in-progress work; everything below branches from that commit. The owner
+   also switches the root hub to org mode (K23's prerequisite).
 2. **K5** RP ID and PRF rules, in parallel with K2. The RP ID decision must be taken before the first real passkey,
    because it can never change.
 3. **K2** wasm32 build and key-log vectors.
-4. **K3** vault format v1, then **K4** signed shares.
+4. **K3** vault format v1, then **K4** signed shares (with the `grant` member).
+5. **K7** batch authorisation and claims mapping, then **K15** parents only.
+6. **K23** charters, in parallel with step 5, then **K24** `HubSet` and `kith-feed`.
+7. **K12** store trait with grant and charter tables, SQLite and Postgres, in parallel with K23.
+8. **K22** object grants, M1 subset, once K7, K15 (parents), K12 (trait) and K23 are in.
 
-Gate for leaving phase 1: `kel.json` and `vault.json` pass natively and on wasm32, and Kin's Python reference agrees
-on `vault.json`.
+Gate for leaving phase 1: `kel.json` and `vault.json` pass natively and on wasm32, and Kin's Python reference agrees on
+`vault.json`; `grants.json` and `hubs.json` pass in Rust; a test tenant hub chartered by a test root serves a shared
+mailbox and send-as through the evaluator, and a revocation is honoured no longer than `max_staleness`.
 
-Per-object sharing on the server side needs nothing new: share rows in Kin's Postgres, passed to Kith's engine as
-resource attributes under static policies, already run on v0.3.0 (`kith.md` §4.1, §4.3, 17 cases measured).
+Phase 1 roughly doubles in size with K22 to K24 and the moved parts of K7, K12 and K15.
 
-**Phase 2: during M1, before public launch.** K6 and K7 first, as Kin's engine worker and JMAP services start using
-them. Then K8 and K10 before the hosted service is open to the public, and K9 before general availability, since
-losing a single passkey is the main account risk.
+**Phase 2: during M1, before public launch.** K6 as Kin's engine worker starts. K8 and K10 before the hosted service is
+open to the public (K10 also before the first external tenant hub), the rest of K12 so hosted hubs run on more than one
+instance, K13 so tenant hubs register Kin's client, and K9 before general availability, since losing a single passkey
+is the main account risk. K25 before more than a handful of hosted tenant hubs.
 
-**Phase 3: M2 (organisations, cluster).** K12, K13, K16, then K17.
+**Phase 3: M2 (organisations, cluster).** K16, then K17 (set grants, delegated chartering).
 
-**Phase 4: when an app needs it.** K11 before Kin's GraphQL surface; K14 when installed iOS apps ship; K15 before
-Drive (M4); K18 for third-party clients and agents; K19 after phase 1; K20; K21. Dependencies are in the summary
-table.
+**Phase 4: when an app needs it.** K11 before Kin's GraphQL surface; K14 when installed iOS apps ship; the rest of K15
+(entity references, schemas, partial evaluation) and K22's file parts before Drive (M4); the `home` event (K23) before
+cross-tenant guests; K18 for third-party clients and agents; K19 after phase 1; K20; K21. Dependencies are in the
+summary table.
 
 ## Where the reports disagree
 
@@ -566,7 +695,9 @@ table.
 | D6 | K19 | `e2ee.md` puts the RustCrypto upgrade (its K12) in phase E0 | After phase 1. It churns every crypto API; the wasm build only verifies P-256 signatures, and Kin avoids the hub's RSA path with EdDSA ID tokens |
 | D7 | K10 | `kith.md` decision 8 embeds the hub; `cloud.md` and `conventions.md` D17 want its own container | `critique.md` C1: embedded on `id.<domain>` until K10 ships, its own container after |
 | D8 | K11 | `api.md` §2.7 builds `kith-graphql` in Kin first and moves it to Kith before Kin's first public release | Build it in Kith, as the owner asked, but after phase 1 |
-| D9 | K12 | `hosting.md` wants serverless and a hub without local state; `critique.md` C16 puts serverless after the box and the cluster | Phase 3, unless the owner wants serverless at launch; then K12 joins phase 1 (question 7) |
+| D9 | K12 | `hosting.md` wants serverless and a hub without local state; `critique.md` C16 puts serverless after the box and the cluster | Settled by grants: the store trait and grant tables are phase 1, the rest of the hub's state phase 2 |
+| D10 | K17 | `requirements.md` records §10 as moving into phase 1 with the grant store | Keep §10 in phase 3. Tenants are their own orgs (K23) and managers are object grants (K22), so M1 needs only §10's follower code, now in K24 (`kith-grants.md` question 7) |
+| D11 | K15, K22 | `product.md` §7.2 and `kith.md` §4.4 c make parent folders entity parents supplied by Kin; the owner's decision puts who may do what in Kith | Kith's grant log holds every node and its parent; Kin holds only items and their containers (`kith-grants.md` §11.1) |
 
 ## Questions only the owner can answer
 
@@ -582,12 +713,14 @@ table.
    vectors, as the vault is today?
 6. Is it acceptable that an app origin listed in `cfg.origins` can approve key-log changes with the user's passkey
    (K6)? And which registrable domain is the hosted hub's RP ID? That needs the final product domain.
-7. Is serverless hosting wanted at launch? If yes, the Postgres-backed hub (K12) is on M1's critical path.
+7. Is serverless hosting wanted at launch? The grant store already puts K12's trait and Postgres tables on M1's
+   critical path; serverless would add the rest of K12.
 8. Open, ticket-only or closed sign-up on the hosted hub (K8)?
 9. Will the roadmap's open questions (a did:webvh profile; the name "Kith") be decided before Kin stores DIDs and
    customers put `_kith` records in their zones?
-10. Is it acceptable that per-object shares live in Kin's Postgres and are evaluated by Kith's engine, with Kith storing
-    no grants (`critique.md` §6 question 2)?
+10. Answered: Kith stores the grants. The questions the grant design raises are `kith-grants.md` §11.19: who runs
+    tenant hubs (K25), who signs charters, a `home` event in KELs, submitted operations, the revocation bound,
+    cross-tenant sharing, §10's timing (D10), and the hosted origin's name.
 
 ## Mapping from the research reports' numbering
 
@@ -596,3 +729,4 @@ table.
 | `e2ee.md` §16 | K1→K2; K2→K3; K3→K4; K4→K6 (and D3); K5, K6, K7→K3; K8, K9, K10→K16; K11→K5, K14; K12→K19 |
 | `kith.md` §9.2 | R1→K1; R2, R5, R13→K15; R3, R4→K7; R6→K13, K18; R7, R8, R14→K18; R9→K8; R10→K6, K9; R11→K12; R12, R19→K17; R15→K21; R16→K2; R17→K3, K4, K6; R18→K20; R20→K19 |
 | others | `hosting.md`/`cloud.md` risk K1→K12; `cloud.md` I8→K10; `api.md` A5, A6→K11; `gap-2` P2, P3, question 4→K5, K14 |
+| `kith-grants.md` | §11.1 to §11.15→K22; §11.2→K23; §11.2.3, §11.10 (following many hubs)→K24; hosted tenant hubs→K25; §11.11→K4's `grant` member; §11.16→K5 |
