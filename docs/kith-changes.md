@@ -1150,3 +1150,7 @@ recovery readers and audit certs are roots by purpose.
 | others | `hosting.md`/`cloud.md` risk K1→K12; `cloud.md` I8→K10; `api.md` A5, A6→K11; `gap-2` P2, P3, question 4→K5, K14 |
 | `kith-grants.md` | §11.1 to §11.15→K22; §11.2→K23; §11.2.3, §11.10 (following many hubs)→K24; hosted tenant hubs→K25; §11.11→K4's `grant` member, K22's per-device keys; §11.16→K5 |
 | `requirements.md` | "How sealed data is unlocked"→K5, K6; "Encryption per device, like Signal"→K3, K4, K6, K9, K16, K22, K24 |
+
+## Addendum: CarterTech as a PKI root (owner decision)
+
+K23 (charters) must add, beyond kith-grants.md §11.2: a validity period with renewal before expiry; a path-length limit on how deep chartering may go; sub-delegation, so a chartered org may charter its own sub-orgs within its own name constraints and allowed uses; and verification that walks the chain from a hub's charter up to the CarterTech root, refusing an expired, revoked or over-long chain. See requirements.md, "CarterTech as a PKI root".
