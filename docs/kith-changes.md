@@ -48,8 +48,8 @@ which supersedes the account ring of `e2ee.md`. It changes K3, K4, K5, K6, K9, K
 |----|--------|------|------------|-----------|----------------------------|
 | K1 | Release 0.4.0 with the in-progress work | small | none | **M1 start** | partly: the in-progress work is committed (`40a2b54`) and merged; the version bump, `rusqlite` 0.41, the two notes and the tag remain |
 | K2 | `kith-core` builds for wasm32 without Cedar, with time passed in | medium | K1 | **M1 start** | **done** on `openworkplace-phase1` (see K2) |
-| K3 | Vault format v1: RFC 9180 HPKE, per-recipient wraps, receive keys, binary forms, vendored ratchet | medium–large | K2 | **M1 start** | mostly done at `e21c024`: binary temporal key and vendored ratchet remain |
-| K4 | Signed key shares to device keys | medium | K3 | **M1 start** | untouched |
+| K3 | Vault format v1: RFC 9180 HPKE, per-recipient wraps, receive keys, binary forms, vendored ratchet | medium–large | K2 | **M1 start** | **done** at `085ba01` (rings with a leaf per device, binary temporal key, vendored ratchet, epoch inbound keys) |
+| K4 | Signed key shares to device keys | medium | K3 | **M1 start** | **done** at `085ba01`, with device access scopes (temporary devices too) and history grants; hub storage of them is K6 |
 | K5 | Passkey RP ID at the registrable domain; no PRF | small | K1 | **before the first passkey** | untouched |
 | K6 | Add, remove and rotate a device from an app's origin, with optional history sync | medium | K1, K5 | M1 | partly: software joins with an `xkey`, and the CORS layer (exact paths only) to extend |
 | K7 | Resource-server conveniences in `kith-core` | small–medium | K2 | **M1 start** (K22) | untouched |
@@ -71,6 +71,7 @@ which supersedes the account ring of `e2ee.md`. It changes K3, K4, K5, K6, K9, K
 | K23 | Hub charters: tenant hubs certified by a root | medium | K1 | **M1 start** | untouched (verified domains, §7.8.3, can check a charter's `domains`) |
 | K24 | Verifying many hubs in `kith-core`, and a Rust feed follower | medium | K2, K3, K23 | **M1 start** | untouched |
 | K25 | Many tenant hubs in one hub process | large | K12, K23 | hosted tenant hubs beyond a handful | untouched |
+| K26 | Access tokens bound to the session key with DPoP | medium | K1 | temporary devices (K6), before public launch | untouched (`dev` is already in session grants and access tokens) |
 
 ---
 
@@ -177,12 +178,18 @@ passkey-signed `add_device` and an agent device; twelve that must fail); the key
 
 ### K3. Vault format v1: RFC 9180 HPKE, per-recipient wraps, receive keys, binary forms, vendored ratchet
 
-**Status at `e21c024`.** Mostly done on `openworkplace-phase1` (commits `2ff107f`, `e21c024`): RFC 9180 HPKE
-(own code over `X25519Secret`, `hpke` 0.12 as a native dev-dependency oracle), wraps and recipient lists, sealed objects
-(95-byte `KVLT` header, key commitment, ChaCha20-Poly1305 STREAM chunks, Padmé), receive-key records with
-`rkey::recipients`, `Signer`, `TemporalKey::derive`, ring shares over HPKE, the old seal removed; spec §6.2–§6.10 and
-`vault.json` (Rust only, natively and on wasm32). Not done: signed shares (K4), the binary `TemporalKey` and ring
-vectors, vendoring `skip_ratchet`, epoch inbound keys; `CLAUDE.md`'s vector table not updated.
+**Status at `085ba01`.** Done on `openworkplace-phase1` (commits `2ff107f`, `e21c024`, `ec333b3`, `085ba01`; 300 Rust
+tests): RFC 9180 HPKE (own code over `X25519Secret`, `hpke` 0.12 as an oracle), wraps and recipient lists, sealed
+objects, receive-key records with `rkey::recipients`, `Signer`, `TemporalKey::derive`, the old seal removed. The second
+part landed with K4: rings keep **one leaf per device** (`GroupKeyring::add_readers` gives one signed `join` share per
+device; `new_lineage` removes leaves, starts a lineage and shares it to the rest; no history links, `lineage_start` for
+history shares); the binary `TemporalKey` (§6.6.5) is 145 bytes plus the group, since the ratchet state is 130 bytes
+with its salt, not 98; `skip_ratchet` 0.3.0 is vendored as `vault/ratchet.rs` (Apache-2.0, `NOTICE`, upstream git
+`b5b458c`; `inc_by` is a loop, outputs unchanged, the crate kept as a native test oracle); **epoch inbound keys** are
+in (`TemporalKey::inbound_key`), because the per-device plan still needs them for single-seal ingest into shared
+mailboxes ("Per-device encryption: what changed and what it costs"). Ring vectors (9 revisions, 8 must-fail) are in
+`vault.json`, natively and on wasm32; `CLAUDE.md`'s vector table is updated. Left: publishing an inbound public key
+authentically (application or K24), X-Wing.
 
 **Why.** R14. The format must be frozen before any account data is stored (`e2ee.md` D27, phase E0). The owner then
 decided that sealed data is encrypted per device, like Signal: each object is encrypted once and its content key is
@@ -352,7 +359,28 @@ against this spec text and the RFC 9180 vectors.
 
 ### K4. Signed key shares to device keys
 
-**Status at `ce3a519`.** Untouched. `share_with` is still unsigned.
+**Status at `085ba01`.** Done on `openworkplace-phase1` (`ec333b3` code and vectors, `085ba01` spec §6.3.1, §6.3.4,
+§6.6.6, §6.7.1). `vault::share`: a share carries an object's content key or a container's temporal key from an epoch,
+to one recipient device (its key id inside the signature), signed by the granting device (canonical JSON, Kith's
+signing-message convention), naming `grant`, `purpose` (`join`, `lineage`, `history`) and the history `scope`, then
+sealed with the key over HPKE (about 0.8 KB). `open_share` refuses: unsigned, re-targeted, a revoked signer, a device
+without `session`, a kit sharing outside its identity, another identity that is not a steward or names no grant, a key
+other than the signed one or for another group or lineage, `iat` in the future, a scope wider than the signer's own,
+a key outside either device's access scope, and replays (`ShareLedger`: seen ids, an older lineage offered as
+current). `HistoryGrant` as planned. Added for the owner's "per-device access scope" and "signing in on someone else's
+computer": `DeviceScope {did, device, n, access: "all" | [containers], iat, exp?, by?}`, set by the manage policy, or
+for a temporary device by an approving `session` device within its own access and with an expiry. The unsigned
+`share_with`/`share_to`/`open_share` are gone. Vectors: 8 valid shares, 26 must-fail; 3 device scopes, 8 must-fail;
+2 history grants, 8 must-fail. Left (planned below): storing and serving scopes, temporary devices and history grants
+at the hub (K6), device-aware grant checks (K22), DPoP (K26).
+
+**Device scopes and server-side authorization.** The key half alone does not stop a resource server serving
+ciphertext or accepting writes from a device outside its scope. Sessions are already tied to a device, even an
+ephemeral one (owner: "a session should be tied to a device even if its ephemeral"): the session grant names it in
+`dev` (spec §3.2) and access tokens carry `dev` (§3.5). Spec §6.3.4 now says a resource server checking a grant on a
+container MUST compare the token's `dev` with the device's scope and refuse a token without `dev` for a scoped node.
+That needs: K22's evaluator taking `dev` and the device's verified scope (from K24's cache); K7's claims mapping
+keeping `dev`; and K26, so a stolen access token cannot be replayed from another device.
 
 **Why.** R14, R5, R9. `SealedBox` has no sender authentication, so the server or a stranger can plant a key share. That
 is the class of Nextcloud's CVE-2023-28999 (`e2ee.md` §4.2 gap 5, §5.7, §16 K3; roadmap "Smaller protocol points").
@@ -504,8 +532,24 @@ the request on the hub's origin, approval happens on the hub's page, `/v1/*` ans
 - Security note: an origin in `cfg.origins` can obtain passkey assertions, so listing it trusts it to approve
   key-log changes, and with them which device receives history.
 
+- New §7.13.4 **Temporary devices** (owner: "like i might log in from a random computer"; `requirements.md`,
+  "Signing in on someone else's computer"). The browser makes a throwaway Ed25519 and X25519 key in memory only and
+  starts a phone sign-in (§7.15) asking for a temporary device with an access scope and an expiry (at most, say, 12
+  hours). The phone shows the computer's address, the scope and the expiry, and on approval signs a `DeviceScope`
+  with `by` and `exp` (K4, §6.3.4), within its own access. Hub record: a temporary device is not a key-log event
+  (it would grow every log by one entry per sign-in, and a key log is public); the hub stores `{did, device, key,
+  xkey, scope, exp, approved_by}` signed by the phone, serves it beside the receive keys (`GET /v1/kel/{did}/temp`),
+  and resource servers treat it as an active device of `did` until `exp` or revocation. The session grant's `dev`
+  names it. The phone then seals only the scoped containers' current temporal keys to it (`join` shares), and no
+  history unless asked. Revocation: sign-out, closing the tab (best effort, `pagehide` beacon) or `exp`; sign-out
+  posts `POST /v1/kel/{did}/temp/{id}/revoke` signed by the temporary key or any `session` device, the hub stops
+  serving the record and the resource server deletes its shares. Because its keys never leave memory, the lineages
+  it held need no new lineage on expiry unless the computer is suspected; a revocation for cause does start one.
+  Open question: whether kith-core's `KeyState` gains an overlay of temporary devices or callers pass them
+  separately (the share checks already take the scope separately).
+
 **Code.** `crates/kith-hub/src/join.rs` (request kinds add and revoke; `did` on start; `history` and `window` in the
-proof of possession); a new `rkeys.rs`; `cors.rs` (path prefixes, not only exact paths); the route table in `lib.rs`
+proof of possession); a `temp.rs` for temporary devices and `DeviceScope` records (stored, served, revoked); a new `rkeys.rs`; `cors.rs` (path prefixes, not only exact paths); the route table in `lib.rs`
 and its crate doc table. The account page (`/whoami`) gets a "Remove" button per device on the same request, which
 closes the roadmap gap.
 
@@ -880,6 +924,11 @@ the subject's devices of the time (later devices get theirs by history sync, K6,
 {node, ring?, lineage, reason}` records a new lineage after a revoked grant, a removed device, kit or audit cert, or a
 schedule, and with lineage 0 makes a node a shared container.
 
+**Device scopes.** The evaluator takes the token's `dev` and that device's verified `DeviceScope` (K4, spec §6.3.4):
+a grant on a scoped node allows a request only if the device's scope lists the node's container, and a request
+without `dev` is refused for such a node. `grants.json` gains a case where Ada's work laptop is allowed on the work
+mailbox and refused on her personal one.
+
 **Vectors.** New `spec/test-vectors/grants.json` (`kith-grants.md` §11.19), Rust first; JS and Python per question 5.
 
 **Test first.** A shared mailbox: Carter grants Ada `editor`; Ada's `Email.get` is allowed, Bob's denied; after
@@ -963,6 +1012,27 @@ process; `GET /v1/grants/events?orgs=…` and the revocation equivalent multiple
 
 ---
 
+### K26. Access tokens bound to the session key with DPoP
+
+**Status.** Untouched. Spec §3.5 lists it under "Planned". Session grants and access tokens already carry `dev`.
+
+**Why.** The owner: "a session should be tied to a device even if its ephemeral". `dev` in a bearer token names the
+device but does not prove the request comes from it: a token copied off a temporary device (K6 §7.13.4) or from a log
+works anywhere until it expires, and a device scope (K4, §6.3.4) is only as strong as that binding.
+
+**In Kith.** RFC 9449: the token endpoint accepts a `DPoP` proof signed by the session key and issues access tokens
+with `cnf.jkt`, the RFC 7638 thumbprint of the session key, beside `dev`; `token_type` is `DPoP`. `kith-core` gains
+`dpop::verify(proof, method, url, access_token, jkt, now)` (the `htm`, `htu`, `iat`, `jti` and `ath` checks, with a
+replay cache trait), on wasm32 too, and `AccessClaims` exposes `cnf.jkt`; the JS and Python resource-server packages
+check proofs. A resource server MUST require DPoP for tokens with `cnf.jkt`, and SHOULD require it for any token
+whose `dev` is a temporary device. Hub nonces (`DPoP-Nonce`) for the token endpoint. Refresh tokens are bound the
+same way.
+
+**Vectors.** `tokens.json` gains DPoP proofs: valid, wrong `htm`/`htu`, stale `iat`, replayed `jti`, wrong `ath`, a
+key whose thumbprint is not `cnf.jkt`; Rust, JS and Python.
+
+**Size** medium. **Depends on** K1. **Needed by** temporary devices (K6) and before public launch.
+
 ## Build order
 
 **Phase 1: OpenWorkplace's first milestone cannot start without these.** M1 is a hosted, sealed-by-default mail service
@@ -980,7 +1050,7 @@ Status at `ce3a519`, plus K2 (`7b27da1`), marked **done**, **partly** or **untou
    after the first real passkey.
 3. **K2** wasm32 build and key-log vectors (**done**). K3, K4, K7 and K24 now start from a crate that builds for the
    browser and has `kel.json`.
-4. **K3** vault format v1, then **K4** signed shares and history grants (**untouched**). The longest item left on the
+4. **K3** vault format v1, then **K4** signed shares, device scopes and history grants (**done** at `085ba01`). The longest item left on the
    critical path, and the format must be frozen before any account stores data. `vault.json` runs on wasm32 the way
    `kel.json` does.
 5. **K7** batch authorisation and claims mapping (**untouched**); **K15** parents (**done**: `Resource.parents`,
@@ -1004,7 +1074,8 @@ Phase 1 roughly doubles in size with K22 to K24 and the moved parts of K7, K12 a
 Per-device encryption (owner's decision, `requirements.md`) enlarges K3, K4 and K24 and moves no item between phases;
 until K6, OpenWorkplace publishes receive-key records and runs history sync itself.
 
-**Phase 2: during M1, before public launch.** K6 as OpenWorkplace's engine worker starts. K8 and K10 before the hosted
+**Phase 2: during M1, before public launch.** K6 as OpenWorkplace's engine worker starts, with temporary devices
+and K26 (DPoP) before sign-in on someone else's computer is offered. K8 and K10 before the hosted
 service is open to the public (K10 also before the first external tenant hub), the rest of K12 so hosted hubs run on
 more than one instance, K13 so tenant hubs register OpenWorkplace's client, and K9 before general availability, since
 losing a single passkey is the main account risk. K25 before more than a handful of hosted tenant hubs.
