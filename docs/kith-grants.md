@@ -4,6 +4,8 @@
 > Nothing here is implemented and there are no vectors. It follows two decisions of Kin's owner on 2026-11-22
 > (`requirements.md`): Kith stores per-object shares as grants, and each customer runs its own Kith hub on its own
 > domain, certified by the CarterTech organisation. The Kith work it needs is K22 to K25 in `kith-changes.md`.
+> Revised for the owner's later decision that sealed data is encrypted per device, with no account ring
+> (`requirements.md`, "Encryption per device, like Signal"): §11.6 to §11.8, §11.11, §11.14 to §11.16 and §11.19.
 
 Three things are missing from §4, §8 and §10:
 - **Per-object access.** Nothing says "this folder is shared with Ada as Editor". §9.10 lists per-object grants and
@@ -273,7 +275,7 @@ effective(P, target, t):
   and the tenant's administrators still reach it.
 - Node flags (`no_download`, `no_external`, `no_links`, `editors_share`) inherit downward and cannot be cleared below.
 - Administrators manage sharing and ownership on every node, and read no content through grants (an organisation
-  reads through a compliance hook, `e2ee.md` §8).
+  reads through an audit cert its signed policy lists, `kith-changes.md` K16).
 - `matches` is §11.3. A `link` subject matches only when the resource server verified that link's token on this
   request.
 
@@ -292,7 +294,7 @@ replica (§11.9). With `X` the actor and `E = effective(X, N)`:
 | `node.delete` | the family's `remove` right on the parent, owner or administrator. No child nodes remain |
 | `node.restrict` | owner or administrator. A Manager may add flags, not a boundary |
 | `owner.offer`, `owner.accept` | the owner offers, the named subject accepts. An administrator may set an owner directly |
-| `keys.attach` | the share right is in `E`, or `X` is a steward of the node's ring |
+| `keys.attach`, `node.rekeyed` | the share right is in `E`, or `X` is a steward of the node's ring |
 
 - Grants are independent once made, as in Drive: when Bob loses access, the people he added keep theirs.
 - Delegated administration composes with grants. Give a set the Manager role on a drive with a grant, and let a
@@ -310,7 +312,7 @@ An operation is a signed JSON object:
  "op": "grant.put", "by": "did:kith:carter…",
  "node": {"type": "Mailbox", "id": "mbx_7Q"}, "subject": {"did": "did:kith:ada…"},
  "rights": ["Mailbox.mayAddItems", "Mailbox.mayReadItems", "…"], "role": "editor",
- "cond": {"exp": 1798000000, "min_aal": 2}, "base": null, "shares": [{"/": "baguqeera…"}],
+ "cond": {"exp": 1798000000, "min_aal": 2}, "base": null,
  "sigs": [{"signer": "did:key:z6Mk…", "alg": "Ed25519", "sig": "…"}]}
 ```
 
@@ -327,15 +329,15 @@ An operation is a signed JSON object:
 
 | `op` | members | removes access only |
 |------|---------|---------------------|
-| `node.create` | `node`, `parent`, `owner?`, `ring?` (a sealed node's ring id) | no |
+| `node.create` | `node`, `parent`, `owner?`, `ring?` (a shared container's ring id, §11.11) | no |
 | `node.move` | `node`, `parent`, `base_parent` | no |
 | `node.delete` | `node` | yes |
 | `node.restrict` | `node`, `boundary?`, `flags?` (the new set) | when it only adds |
-| `grant.put` | `node`, `subject`, `rights`, `role?`, `flags?`, `cond?`, `base?`, `shares?` | no |
+| `grant.put` | `node`, `subject`, `rights`, `role?`, `flags?`, `cond?`, `base?` | no |
 | `grant.revoke` | `node`, `subject`, `base?` | yes |
 | `link.put` / `link.revoke` | `link`, `node`, `rights`, `auth`, `pk?`, `cond?` / `link` | no / yes |
-| `keys.attach` | `node`, `subject`, `version`, `shares` | no |
-| `node.rekeyed` | `node`, `lineage` | no (keys only) |
+| `keys.attach` | `node`, `subject`, `version`, `lineage` | no |
+| `node.rekeyed` | `node`, `ring?`, `lineage`, `reason` (`revoked`, `device`, `cert`, `schedule`, `shared`) | no (keys only) |
 | `owner.offer` / `owner.accept` | `node`, `to` / `node` | no |
 
 A removal-only operation MAY be signed by the org's `sequence` device with `by` set to the org. The hub uses this to
@@ -448,23 +450,44 @@ revocation chain, policy root and grant log. All of it is signed, so any transpo
 fanning entries out on its bus (R18), one multiplexed stream from a hub serving many orgs (§11.15), or a webhook into a
 serverless deployment's queue.
 
-## 11.11 Sealed nodes: grants and key shares
+## 11.11 Sealed nodes: grants and per-device keys
 
-A grant on a sealed node lets the resource server serve ciphertext and accept writes. Reading also needs the node's
-ring key, which arrives in a signed key share (§6.3.1, planned as K4). The two are bound, not merged.
-- **The grant authorises, the share delivers.** A share's statement gains a member `grant`: the grant's `version`. A
-  ring's reader entry names the grant as its authority. A client accepts a reader only if that grant exists and was not
-  revoked as of the reader's epoch, and the share was made by a steward of the ring.
-- **Together when possible.** A client holding the ring sends the operation and its shares in one request: the
-  operation links the shares as blocks, and the hub stores both or neither. Shares are HPKE ciphertext to the
-  recipient; only their links enter the log.
-- **Awaiting a key otherwise.** An operation without shares (an administrator's grant, a submitted operation, an
-  offline intent) leaves `keys: "pending"` until a steward's client adds them with `keys.attach`. Submitted operations
-  never carry shares: a submitter is not a steward.
-- **Revocation** removes access at the server within §11.10's bound, and cannot take a key back. The node's `rekey`
-  state becomes `due`; a steward's client starts a new lineage for the remaining readers and appends `node.rekeyed
-  {node, lineage}`, after which the resource server refuses objects sealed under an older lineage. Until then, writes
-  under the old lineage are protected by the server alone.
+A grant on a sealed node lets the resource server serve ciphertext and accept writes. Reading also needs keys, and
+those are wrapped to devices: each object is encrypted once and its content key wrapped separately to every recipient
+key, with no account ring (§6.3, planned as K3; `requirements.md`, "Encryption per device, like Signal"). Grants and
+keys are bound, not merged.
+- **Personal nodes** (an account's own mailboxes, folders, calendars) have no ring. Each object's content key is wrapped
+  to every recipient key of the owner: each active device's current receive key (§6.3.2), the recovery kit, and the
+  org recovery readers and audit certs that the tenant's signed settings name for that account (K16). Nothing about
+  these keys enters the log.
+- **Shared containers.** A node more than one person reads has a ring (§6.2) whose readers are devices: every active
+  device of every subject with a read right, their recovery kits, and the covering org recovery readers and audit
+  certs. Objects' content keys are wrapped under the ring's epoch key, or sealed once to its epoch inbound key by a
+  writer without the ring, such as the ingest server. A node becomes a container when first shared: a steward's client
+  appends `node.rekeyed {node, ring, lineage: 0, reason: "shared"}`, re-wraps the node's objects under the ring and
+  deletes their per-device wraps. A node below a container with no grants of its own uses the container's ring; one
+  shared with more people gets its own ring, wrapped under its parent's (cryptree, `e2ee.md` §4.3).
+- **The grant authorises, the share delivers.** A share (§6.3.1, planned as K4) delivers a ring key to one device or
+  receive-only device, and names in `grant` the `version` of the grant it delivers keys for. A client accepts a ring key
+  only if that grant exists and was not revoked as of the share's epoch, the recipient is a device of the grant's
+  subject (or of a member of its set), and the sharer is a steward: a device of an identity that holds the node's share
+  right, or of its owner.
+- **Keys stay out of the log.** Shares change with every device added or rotated and every lineage, so the resource
+  server stores them, not the hub. The log records authority only: `keys.attach {node, subject, version, lineage}`
+  says a steward sealed that grant's keys to the subject's devices of the time, and turns `keys: "pending"` into
+  `"attached"`. An operation made without keys (an administrator's grant, a submitted operation, an offline intent)
+  stays `pending` until a steward's client delivers them; a submitter is not a steward. The subject's later devices
+  get keys by history sync (K6) or from any steward, with no log entry.
+- **History.** `cond.history_from` bounds the lineages and epochs a steward seals to the subject's devices, and each
+  device gets only those within its own window: a phone added with "recent" history gets the last 90 days' lineages
+  even when the grant allows more.
+- **Removal.** `grant.revoke`, or removing one of a reader's devices, a recovery kit or an audit cert, removes access at
+  the server within §11.10's bound and cannot take keys back. The container's `rekey` state becomes `due`; a steward's
+  client starts a new lineage sealed to the remaining devices and appends `node.rekeyed {node, lineage, reason}`, after
+  which the resource server refuses objects sealed under an older lineage. Until then, writes under the old lineage
+  are protected by the server alone. Each new lineage costs one share per remaining device (7.5 MB at 15,000 devices,
+  estimate), so removals in a large container SHOULD be batched to at most one new lineage per hour. A personal node
+  needs no re-key: the resource server deletes the removed device's wraps and writers stop wrapping to it.
 
 **Who can see a grant.** Node ids are opaque and node names are sealed, but the log shows the graph: who shares which
 kind of node with whom, and when.
@@ -475,6 +498,8 @@ kind of node with whom, and when.
   ancestors ("others with access"). Anyone else with access sees only their own rights.
 - A grant log MUST NOT be published to unauthenticated readers or on public IPFS (§8.12).
 - A cross-tenant grant shows the subject's DID to the hub of the node's tenant.
+- Per-device keys show the resource server something the log does not: which devices hold keys to which node and
+  object, by key id (§6.3).
 
 ## 11.12 Listing
 
@@ -508,15 +533,15 @@ kind of node with whom, and when.
   never merges two permission changes.
 - Removals do not conflict. A `grant.revoke` without `base` always applies, so a revocation made offline beats an
   upgrade made meanwhile. The client shows it as pending until it is sequenced.
-- A sealed share needs the recipient's current epoch record, so a share made offline is queued as an intent; the
-  operation and the share are made at reconnection.
+- A sealed share needs the recipient's current devices and receive keys, so a share made offline is queued as an
+  intent; the operation and the shares are made at reconnection.
 - A device revoked while offline cannot submit its queue: its signatures no longer verify.
 
 ## 11.15 Hub API and library
 
 | endpoint | does |
 |----------|------|
-| `POST /v1/grants/{org}/ops` | `{ops: [...], blocks: {cid: base64url}}`, at most 256 operations. Validates, sequences them in one entry, and answers with that entry, so the submitter's replica applies it at once. The same id with the same digest answers the original entry; with another digest, `409 id_reused` |
+| `POST /v1/grants/{org}/ops` | `{ops: [...]}`, at most 256 operations. Validates, sequences them in one entry, and answers with that entry, so the submitter's replica applies it at once. The same id with the same digest answers the original entry; with another digest, `409 id_reused`. Key shares never travel here (§11.11) |
 | `GET /v1/grants/{org}?after=N&limit=M` | entries |
 | `GET /v1/grants/{org}/events` | server-sent events `entry` and `heartbeat`. A hub serving many orgs also serves `GET /v1/grants/events?orgs=…` |
 | `GET /v1/grants/{org}/heartbeat`, `…/checkpoint` | the newest heartbeat; the newest checkpoint |
@@ -532,8 +557,8 @@ Hub store, part of K12's `HubStore`, and `kith-core`'s feature `grants` (needs `
 
 ```rust
 pub trait GrantStore: Send + Sync {
-    /// Append one entry holding `ops` and store their blocks, atomically. Idempotent by op id.
-    fn append(&self, org: &str, ops: &[SignedOp], blocks: &BTreeMap<String, Vec<u8>>, key: &dyn Signer, now: i64) -> Result<Entry>;
+    /// Append one entry holding `ops`, atomically. Idempotent by op id.
+    fn append(&self, org: &str, ops: &[SignedOp], key: &dyn Signer, now: i64) -> Result<Entry>;
     fn entries_after(&self, org: &str, after: u64, limit: usize) -> Result<Vec<Entry>>;
     fn op(&self, org: &str, id: &str) -> Result<Option<(u64, SignedOp)>>;
     fn history(&self, org: &str, node: Option<&NodeRef>, subject: Option<&Subject>, after: u64, limit: usize) -> Result<Vec<(u64, i64, SignedOp)>>;
@@ -552,7 +577,7 @@ pub mod grants {
                           pub via: Option<String>, pub evidence: Option<Evidence>, pub body: OpBody, pub sigs: Vec<Sig> }
     impl SignedOp {
         pub fn signing_message(&self) -> Result<Vec<u8>>;
-        pub fn sign(&mut self, by: &dyn Signer) -> Result<()>;               // K4's Signer: LocalSigner or a WebCrypto key
+        pub fn sign(&mut self, by: &dyn Signer) -> Result<()>;               // K3's Signer: LocalSigner or a WebCrypto key
         pub fn verify(&self, actor: &KeyState, via: Option<&KeyState>) -> Result<()>;
         pub fn removes_only(&self) -> bool;
     }
@@ -602,17 +627,20 @@ node slice offline.
 
 ## 11.16 Browsers: RP IDs and embedding
 
+- Passkeys unlock nothing. They sign in and approve adding a device; sealed data is opened by per-device keys
+  (§11.11), and no PRF is used (`requirements.md`, "How sealed data is unlocked").
 - Each tenant hub sets `rp_id` to the tenant's registrable domain (`example.com` for `accounts.example.com`), so the
-  tenant's own Kin origin (`mail.example.com`) can use the same passkeys, and their PRF, for sealed accounts (K5).
+  tenant's own Kin origin (`mail.example.com`) can use the same passkeys to sign in and approve devices (K5, K6).
 - Kin's hosted origin (`mail.cartercole.net` or `apps.cartercole.net`) serves personal accounts. Passkeys made so far
-  at the root hub are bound to `accounts.cartercole.net` and give no PRF there; new ones SHOULD be bound to
-  `cartercole.net` (each device records its RP ID). A tenant's passkeys give no PRF on the hosted origin, since related
-  origins allow only a short list, so tenant users use their tenant's origin.
+  at the root hub are bound to `accounts.cartercole.net`: they sign in at the hub, but cannot approve a device on the
+  hosted origin. New ones are bound to `cartercole.net` (owner's decision; each device records its RP ID). A tenant's
+  passkeys do not work on the hosted origin, since related origins allow only a short list, so tenant users use their
+  tenant's origin.
 - Embedding: hub pages send `frame-ancestors 'none'` and a `SameSite=Lax` cookie, so an embedded Kin signs in at the top
   level or in a pop-up. Kin's pages set `frame-ancestors` to the tenant's registered embedders, never `*`. A framed Kin
-  gets storage partitioned by top-level site, so each embedding site is a separate Kith device for sealed data;
-  cookies need `Partitioned`, and WebAuthn needs the embedder's `allow="publickey-credentials-get"` (from the
-  specifications, not tested here).
+  gets storage partitioned by top-level site, so each embedding site is a separate Kith device for sealed data, with
+  its own receive key and its own history sync (K6); cookies need `Partitioned`, and WebAuthn needs the embedder's
+  `allow="publickey-credentials-get"` (from the specifications, not tested here).
 
 ## 11.17 Alternatives considered
 
@@ -663,7 +691,8 @@ Nothing in this chapter is implemented. Vectors to add, written by `KITH_WRITE_V
     clearable below; an email in two mailboxes with an `all` right; a move that changes access; a cycle refused; a
     tenant permit that changes nothing and a tenant forbid that denies;
   - authority: granting more than one holds; `editors_share`; `base` conflicts; a revocation without `base` after an
-    upgrade; resubmission and `id_reused`; a checkpoint root CID; `stale` and `behind` denying;
+    upgrade; resubmission and `id_reused`; a checkpoint root CID; `stale` and `behind` denying; `keys.attach` and
+    `node.rekeyed` from a steward (applied) and from someone without the share right (skipped);
   - the withholding property: removing each entry, or each operation, in turn never allows more.
 - `test-vectors/hubs.json`: a token verified through an `issue` device; an unchartered issuer; a revoked and an expired
   charter; a `kid` with no `issue` device; `aud` outside the charter; `org` mismatch; `aal` above `max_aal`; a subject

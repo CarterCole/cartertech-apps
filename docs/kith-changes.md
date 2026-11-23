@@ -26,26 +26,31 @@ shares as grants, and the next one, that each customer runs its own hub certifie
 the store part of K12, the parents part of K15 and the follower part of K17 into phase 1, and replaces the earlier plan
 of share rows in Kin's database.
 
+**Per-device encryption (revision of 2026-11-22, later).** This follows the owner's decision that sealed data is
+encrypted per device, like Signal, with no account-wide key (`requirements.md`, "Encryption per device, like Signal"),
+which supersedes the account ring of `e2ee.md`. It changes K3, K4, K5, K6, K9, K14, K16, K22 and K24; the costs are in
+"Per-device encryption: what changed and what it costs".
+
 ## Summary
 
 | Id | Change | Size | Depends on | Needed by | In-progress work covers it |
 |----|--------|------|------------|-----------|----------------------------|
 | K1 | Release 0.4.0 with the in-progress work | small | none | **M1 start** | fully, except the version and tag |
 | K2 | `kith-core` builds for wasm32 without Cedar, with time passed in | medium | K1 | **M1 start** | no |
-| K3 | Vault format v1: RFC 9180 HPKE, binary forms, derived keys, vendored ratchet | medium | K2 | **M1 start** | no |
-| K4 | Signed key shares | medium | K3 | **M1 start** | no |
-| K5 | Passkey RP ID at the registrable domain; PRF stays with the app | small | K1 | **before the first passkey** | no |
-| K6 | Add and remove a device from an app's origin | medium | K1, K5 | M1 | partly (CORS layer) |
+| K3 | Vault format v1: RFC 9180 HPKE, per-recipient wraps, receive keys, binary forms, vendored ratchet | medium–large | K2 | **M1 start** | no |
+| K4 | Signed key shares to device keys | medium | K3 | **M1 start** | no |
+| K5 | Passkey RP ID at the registrable domain; no PRF | small | K1 | **before the first passkey** | no |
+| K6 | Add, remove and rotate a device from an app's origin, with optional history sync | medium | K1, K5 | M1 | partly (CORS layer) |
 | K7 | Resource-server conveniences in `kith-core` | small–medium | K2 | **M1 start** (K22) | no |
 | K8 | Limits and invitation tickets for a public hub | medium | K1 | M1 launch | partly (per-visitor limits) |
-| K9 | Browser recovery and device removal on the account page | medium | K6 | M1 launch | no |
+| K9 | Browser recovery, the recovery kit as a device, and device removal on the account page | medium | K6 | M1 launch | no |
 | K10 | A Kith hub container image | small–medium | K1 | first production release | no |
 | K11 | `kith-graphql` for Rust, and GraphQL vectors | medium | K7 | Kin's GraphQL surface | no |
 | K12 | Hub state in Postgres | large | K1 (trait); K8 (the rest) | **M1 start** (store trait and grant tables); M1 launch (the rest) | no |
 | K13 | Runtime client administration | medium | K1 | per-tenant webmail origins | partly (admin AAL2) |
 | K14 | Sign-in ceremony on the app's origin | medium | K5, K13 | installed iOS app | no |
 | K15 | Resource parents, entity references, schemas, partial evaluation | medium–large | K7 | **M1 start** (parents); Drive (M4) (the rest) | no |
-| K16 | Organisation hooks for sealed data | medium | K3, K4 | M2 orgs | partly (agent devices) |
+| K16 | Organisation hooks: audit certs and recovery readers as recipients | medium | K3, K4 | M2 orgs | partly (agent devices) |
 | K17 | Delegated administration (spec §10) | large | K12 | delegated chartering, tenant sub-admins | no |
 | K18 | Third-party API clients | large | K13 | third-party apps, agents | no |
 | K19 | RustCrypto generation upgrade | large | K2–K4 | after M1 | no |
@@ -53,7 +58,7 @@ of share rows in Kin's database.
 | K21 | DNS names for hosted domains | medium | K1 | `_kith` as default proof | no |
 | K22 | Object grants: grant log, operations, replica and evaluator (spec §11) | large | K7, K12, K15, K23 | **M1 start** | no |
 | K23 | Hub charters: tenant hubs certified by a root | medium | K1 | **M1 start** | no |
-| K24 | Verifying many hubs in `kith-core`, and a Rust feed follower | medium | K2, K23 | **M1 start** | no |
+| K24 | Verifying many hubs in `kith-core`, and a Rust feed follower | medium | K2, K3, K23 | **M1 start** | no |
 | K25 | Many tenant hubs in one hub process | large | K12, K23 | hosted tenant hubs beyond a handful | no |
 
 ---
@@ -87,8 +92,9 @@ Kin's policies, and the backend-for-frontend sign-in, which needs no CORS (`kith
 
 ### K2. `kith-core` builds for wasm32 without Cedar, with time passed in
 
-**Why.** Accounts are sealed by default (owner decision; R14), so the browser's engine worker must open rings (the skip
-ratchet) and verify key logs to trust other people's device keys and signatures (R7, R16; `e2ee.md` D19, §4.2 gaps 2
+**Why.** Accounts are sealed by default (owner decision; R14), so the browser's engine worker must unwrap content keys,
+open container rings (the skip ratchet) and verify key logs and receive-key records (K3) to trust other people's device
+keys and signatures (R7, R16; `e2ee.md` D19, §4.2 gaps 2
 and 15, §16 K1; `kith.md` §1.4, R16). Today `getrandom` 0.2 without `js` stops the wasm32 build; once that is fixed
 the whole crate compiles, but `util::now()` traps with `unreachable` at run time; and the crate pulls Cedar, `rsa` and
 `bls12_381` into every build (`kith.md` §1.4, measured).
@@ -136,29 +142,95 @@ kel_vectors`, which asserts what it writes, as `policy_dag_vectors` does. Run na
 **Meanwhile.** Nothing good. The contingency (`critique.md` X1 c) is a Kin-maintained branch with the same formats.
 Kin's server uses native `kith-core` either way.
 
-### K3. Vault format v1: RFC 9180 HPKE, binary forms, derived keys, vendored ratchet
+### K3. Vault format v1: RFC 9180 HPKE, per-recipient wraps, receive keys, binary forms, vendored ratchet
 
-**Why.** R14. The format must be frozen before any account data is stored (`e2ee.md` D27, phase E0). The vault's seal
-is "HPKE-shaped", not RFC 9180, and has no suite id (D7); encodings are JSON and base64url; random 96-bit nonces sit
-directly under the snapshot key, which is fine for one message per revision and not for an epoch of 100,000 objects;
-there is no way to grant history; no vectors; `skip_ratchet` 0.3.0 has had no release since 2023-07-19 (`e2ee.md` §4.2
-gaps 3, 4, 6, 7, 9, 10, 16; §16 K2, K5, K6, K7; risk 7; `kith.md` §4.6, R17).
+**Why.** R14. The format must be frozen before any account data is stored (`e2ee.md` D27, phase E0). The owner then
+decided that sealed data is encrypted per device, like Signal: each object is encrypted once and its content key is
+wrapped separately to every recipient key, with no account-wide root key (`requirements.md`, "Encryption per device,
+like Signal"; it supersedes the account ring of `e2ee.md` D5 and §4.3). Today the vault's seal is "HPKE-shaped", not
+RFC 9180, and has no suite id (D7); encodings are JSON and base64url; random 96-bit nonces sit directly under the
+snapshot key, which is fine for one message per revision and not for an epoch of 100,000 objects; there is no recipient
+list; a device's X25519 key cannot rotate without re-adding the device (§1.3.2: "To change one, add a new device"); no
+vectors; `skip_ratchet` 0.3.0 has had no release since 2023-07-19 (`e2ee.md` §4.2 gaps 3, 4, 6, 7, 9, 10, 16; §16 K2,
+K5, K6, K7; risk 7; `kith.md` §4.6, R17).
 
 **Spec, chapter 6.**
-- §6.2: a revision is an **epoch**. A writer MAY encrypt many objects under one revision but MUST NOT use a snapshot
-  key as an AEAD key for more than one message: per-object keys are derived from it or wrapped under it. Revisions
-  advance when a reader is added "from now on" or on a schedule; every removal starts a new lineage (`e2ee.md` §4.4).
-  "Advance on every write" stays as one allowed policy.
-- §6.3: sealing is RFC 9180 HPKE base mode with suite DHKEM(X25519, HKDF-SHA256) `0x0020`, HKDF-SHA256 `0x0001`,
-  ChaCha20Poly1305 `0x0003`. Every sealed value names its suite. `info` is `"kith vault v1 "` plus a purpose; the AAD
-  binds group, lineage, revision and recipient. X-Wing (`0x647a`) is reserved, not implemented, until its draft is
-  final (`e2ee.md` D7, risk 8).
+- §6.2 Group keyrings, now for **shared containers** only: a mailbox, folder, calendar, address book or document that
+  more than one person reads. A person's own data has no ring (§6.3). A ring's readers are devices, not people (§6.3.1).
+  A revision is an **epoch**. A writer MAY encrypt many objects under one revision but MUST NOT use a snapshot key as an
+  AEAD key for more than one message: per-object keys are derived from it or wrapped under it. Revisions advance when a
+  reader is added "from now on" or on a schedule. Removing any reader (a person, one of their devices, a recovery kit,
+  an audit cert) starts a new lineage, the owner's "new epoch on removal"; so does a schedule (RECOMMENDED 30 days), so
+  that lineages are time slices a device's history window can select (§6.7). "Advance on every write" stays as one
+  allowed policy. An epoch MAY have an inbound key pair derived from `K(l, e)`, so a writer without the ring (the
+  ingest server, a sender in another account) seals a content key to the container once.
+- §6.3 Recipients and wraps (replaces "Sealing to devices"). An object is encrypted once under its own 32-byte content
+  key, which is wrapped with RFC 9180 HPKE base mode separately to each **recipient key**: the current receive key
+  (§6.3.2) of every active device of every person with access; each **receive-only device** (a device with `caps: []`,
+  which cannot sign in, §1.5: a person's recovery kit, an org recovery reader, an audit cert, K9 and K16); or a
+  container epoch's inbound key, which stands for all the ring's readers.
+  - Suite DHKEM(X25519, HKDF-SHA256) `0x0020`, HKDF-SHA256 `0x0001`, ChaCha20Poly1305 `0x0003`; every sealed value names
+    its suite. X-Wing (`0x647a`) is reserved, not implemented, until its draft is final (`e2ee.md` D7, risk 8).
+    `info` is `"kith vault v1 "` ‖ purpose ‖ `0x00` ‖ the caller's context (for Kin: container or account, object id,
+    key generation), so a wrap moved to another object does not open.
+  - A **wrap** is `version(1) ‖ kem(2) ‖ kdf(2) ‖ aead(2) ‖ key_id(8) ‖ enc(32) ‖ ct(48)`: 95 bytes with X25519, 1,183
+    with X-Wing, with `key_id = SHA-256(public key)[0..8]` and `ct` the sealed content key. A **recipient list** packs
+    wraps behind one suite header and a count: 88 bytes per recipient. Each recipient costs one HPKE seal (about 50 µs
+    on a server core, estimate): a person with three devices and a recovery kit is 4 wraps, 380 bytes, per object.
+  - Wraps are not signed. A planted or swapped wrap opens to a wrong key, which the object's key commitment rejects,
+    and the writer signs the object header. A share of a ring key is signed (§6.3.1), because a planted ring key would
+    make its victim *write* to a key someone else holds.
+  - A writer wraps to the newest valid receive key of each active device and never to a revoked one. A reader MUST flag
+    an object with a key id it cannot attribute to an authorised recipient (`e2ee.md` §5.7 rule 2, for wraps).
+  - **What the server sees**: per object, the number of recipients and their key ids, which it can tie to devices
+    through the public key logs and receive-key records; so, which device and which audit cert can open what, and since
+    when. Not content keys or ring keys. Device counts were public already.
+- §6.3.1 Signed shares (K4).
+- New §6.3.2 Receive keys and rotation. A device's `xkey` (or its §1.3.2 `keyAgreement` key) is its receive key 0. To
+  rotate, the device publishes a **receive-key record** `{v, did, device, n, xkey, nbf, exp, window, prev}` signed by
+  its own signing key (`assertionMethod`), outside the key log, so rotating needs no manage-policy signature. A record is
+  valid while its device is active and `nbf ≤ now < exp`, if `n` is above every `n` the verifier has seen for that
+  device and `prev` is the digest of record `n − 1`. RECOMMENDED: rotate every 30 days, `exp` 180 days.
+  - **Forward secrecy on the device.** A device deletes a receive private key once every object wrapped to it is outside
+    its `window` (`all`, or a number of days). A phone set to 90 days then holds about four private keys, and a later
+    thief cannot open older wraps, even from a copy of the database. A device set to `all` keeps its old keys, so
+    rotation protects only what is written after an attacker loses access.
+  - `window` also tells the resource server which of the device's wraps to drop. A device whose record lapsed while it
+    was offline gets no new wraps and is caught up by history sync on its return (K6).
+  - Receive-only devices do not rotate: replacing one is `add_device` and `revoke_device`.
 - New §6.6 Encodings: binary `TemporalKey` (version, lineage, revision, the fixed-length ratchet state that `e2ee.md`
-  §5.7 counts at 98 bytes, the group as length-prefixed UTF-8) and binary `Sealed` (`kem‖kdf‖aead‖enc‖ct`). JSON forms
-  remain for display only.
-- New §6.7 History: a lineage's first temporal key may be sealed under the next lineage's key, so a reader added with
-  history can walk back (`e2ee.md` §4.6).
+  §5.7 counts at 98 bytes, the group as length-prefixed UTF-8), `Wrap` and `RecipientList`. Receive-key records and
+  shares are canonical JSON, signed by Kith's conventions (`spec/README.md`). JSON forms of binary values remain for
+  display only.
+- New §6.7 History. There are no history links under the next lineage's key: each lineage's key is sealed to each
+  reader entitled to it (§6.3.1), so a device's window bounds what it can open. A chain would let a phone holding the
+  newest lineage walk back through all of them. Giving a new device history is re-wrapping (K6).
 - New §6.8 Conformance: `vault.json`.
+
+**Group keys for shared containers: rings with a leaf per device, not MLS yet.** Without a group key, a shared mailbox
+of 50 people with three devices each costs 200 wraps per message (19 KB with kits); with one, a single seal to the
+epoch inbound key ("Per-device encryption: what changed and what it costs"). The two candidates, each with one leaf per
+device:
+
+| | Skip-ratchet ring (Kith `GroupKeyring`) | MLS (RFC 9420) |
+|-|-----------------------------------------|----------------|
+| Add a device or member | one signed share (about 0.5 KB); nobody else touched | a Commit every member device applies, and a Welcome with the whole ratchet tree: about 0.35 KB per leaf, so 5 MB at 15,000 devices (estimates) |
+| Remove a device or member | a new lineage: one share per remaining device, O(n): 75 KB at 150 devices, 7.5 MB at 15,000 | one Commit, O(log n) HPKE: a few KB at either size |
+| A device offline for weeks | opens the newest share addressed to it and derives later epochs; no backlog | applies every Commit since it left, in order; a gap means joining again |
+| History for a later device | lineage keys sealed to it, per its window | none by design: old epoch secrets are deleted, so stored data needs per-epoch storage keys kept and re-shared beside MLS, which is a ring again |
+| "From now on" readers (an audit cert added today) | ratchet forward from an epoch | reads from its join epoch; same |
+| Healing after a compromise | new lineage on a schedule plus device receive-key rotation, at O(n) per rotation | each device's Update, at O(log n) |
+| Status | in Kith and tested; needs this K3 and K4 | `openmls` 0.9.2, `mls-rs` 0.58.0; post-quantum suites in Last Call (`e2ee.md` §3.1) |
+
+What changed since `e2ee.md` D15 and `collab.md` D4 rejected MLS: the leaves are now devices, not a person's epoch key,
+so groups are about three times larger and removals happen per device, where MLS's O(log n) matters; forward secrecy on
+the device is now asked for, which MLS Updates give; and the commit-order objection is weaker, since K22's grant log
+already orders membership per tenant and `collab.md`'s relay orders document records. What did not change: stored data
+needs old keys for years, a new device needs optional history, and an offline device must replay every Commit; MLS
+would still need a ring-like storage key per epoch. **Use rings now**, behind a `GroupKeys` trait; revisit MLS for
+containers above about 2,000 devices, where even batched re-keys cost megabytes a day, and for documents' live channels.
+This is Kith's own §6.3 ("sealed to each active device of each member"), which `share_with` already does unsigned; the
+account ring had moved away from it.
 
 **Code.** `crates/kith-core/src/vault.rs` becomes `vault/`:
 ```rust
@@ -172,6 +244,28 @@ pub mod hpke {
     pub fn seal(suite: Suite, to: &[u8; 32], info: &[u8], aad: &[u8], pt: &[u8]) -> Result<Sealed>;
     pub fn open(key: &dyn X25519Secret, info: &[u8], aad: &[u8], s: &Sealed) -> Result<Vec<u8>>;
 }
+pub trait Signer { fn signer_id(&self) -> String; fn sign(&self, msg: &[u8]) -> Result<Sig>; } // LocalSigner; WebCrypto keys
+pub mod wrap {
+    pub struct KeyId(pub [u8; 8]);                                    // SHA-256(public key)[0..8]
+    pub struct Wrap { pub suite: hpke::Suite, pub key_id: KeyId, pub enc: [u8; 32], pub ct: [u8; 48] } // 95 bytes
+    impl Wrap { pub fn to_bytes(&self) -> Vec<u8>; pub fn from_bytes(b: &[u8]) -> Result<Self>; }
+    pub fn wrap(cek: &[u8; 32], to: &[[u8; 32]], purpose: &str, ctx: &[u8]) -> Result<Vec<Wrap>>;    // one seal each
+    pub fn unwrap(ws: &[Wrap], me: &dyn hpke::X25519Secret, purpose: &str, ctx: &[u8]) -> Result<[u8; 32]>; // by key id
+    pub fn pack(ws: &[Wrap]) -> Vec<u8>;
+    pub fn unpack(b: &[u8]) -> Result<Vec<Wrap>>;
+}
+pub mod rkey {
+    pub enum Window { All, Days(u32) }
+    pub struct ReceiveKey { pub did: String, pub device: String, pub n: u32, pub xkey: String, pub nbf: i64, pub exp: i64,
+                            pub window: Window, pub prev: Option<String>, pub sig: Sig }
+    impl ReceiveKey {
+        pub fn sign(self, by: &dyn Signer) -> Result<Self>;
+        pub fn verify(&self, owner: &KeyState, now: i64) -> Result<()>;
+    }
+    pub struct Recipient { pub did: String, pub device: String, pub key: [u8; 32], pub key_id: wrap::KeyId, pub receive_only: bool }
+    /// The newest valid receive key of each active device, and each receive-only device. Refuses a rollback against `seen`.
+    pub fn recipients(owner: &KeyState, records: &[ReceiveKey], seen: &mut HighWater, now: i64) -> Result<Vec<Recipient>>;
+}
 impl TemporalKey {
     pub fn to_bytes(&self) -> Vec<u8>;
     pub fn from_bytes(b: &[u8]) -> Result<Self>;
@@ -184,73 +278,107 @@ impl hpke::X25519Secret for ExchangeKey { … }
   work: the engine worker does X25519 through WebCrypto and HKDF and the AEAD in WASM (`e2ee.md` §10.3). The `hpke`
   crate is a dev-dependency used as an oracle only.
 - The "HPKE-shaped" `seal`, `open` and `SealedBox` are removed. This breaks the format (CHANGELOG; owner question 2).
-- `derive` also lets Kin derive an epoch's inbound key pair rather than wrap a random one (`e2ee.md` §4.3 level 3);
-  which of the two Kin uses is for its format review.
+- `derive` also lets Kin derive a container epoch's inbound key pair rather than wrap a random one (`e2ee.md` §4.3
+  level 3); which of the two Kin uses is for its format review.
+- `Signer` lives here, not in K4, because receive-key records are signed.
 - Vendor `skip_ratchet` 0.3.0 into `vault/ratchet.rs`, keeping its licence notice in `NOTICE` (check it is
   Apache-2.0 compatible). The vectors pin its output, so the copy cannot drift.
 
-**Vectors.** New `spec/test-vectors/vault.json`: ratchet states and `K(l, e)` for fixed seeds at revisions 0, 1,
-65,535, 65,536 and the 2^26 limit; `derive` outputs; HPKE known answers for the suite (the base-mode cases of RFC 9180
-Appendix A.2 plus Kith's `info` strings, with a fixed ephemeral key); `must_fail` cases: a revision past the gap, wrong
-group, lineage or revision in the AAD, an unknown suite id, a truncated `enc`, a re-targeted recipient. Written by
-`KITH_WRITE_VECTORS=1 cargo test -p kith-core --test vault_vectors`; run natively and on wasm32 (K2). Kin's Python
-reference runs the same file (`e2ee.md` E0 gate).
+**Vectors.** New `spec/test-vectors/vault.json`:
+- ratchet states and `K(l, e)` for fixed seeds at revisions 0, 1, 65,535, 65,536 and the 2^26 limit; `derive` outputs;
+- HPKE known answers for the suite (the base-mode cases of RFC 9180 Appendix A.2 plus Kith's `info` strings, with a
+  fixed ephemeral key); wraps and packed recipient lists with their bytes;
+- receive-key records: a valid chain of three; `recipients` for a key log with three devices (one revoked, one rotated)
+  and a recovery kit, with the expected list;
+- `must_fail`: a revision past the gap; wrong group, lineage or revision in the AAD; an unknown suite id; a truncated
+  `enc`; a re-targeted recipient; a wrap whose key id matches no key held; a wrap moved to another object (context); a
+  receive-key record with a lower `n` after a higher one, the same `n` with another key, expired, signed by a revoked
+  device or by another identity's device, or for a receive-only device.
 
-**Test first.** The RFC 9180 known answers fail against today's seal (its HKDF labels differ), then pass.
+Written by `KITH_WRITE_VECTORS=1 cargo test -p kith-core --test vault_vectors`; run natively and on wasm32 (K2). Kin's
+Python reference runs the same file (`e2ee.md` E0 gate).
+
+**Test first.** The RFC 9180 known answers fail against today's seal (its HKDF labels differ), then pass. The
+receive-key rollback case fails to compile (no such type), then passes.
 
 **Docs.** Roadmap: drop "The vault uses an HPKE-shaped construction" and "vault" from "no shared vectors yet";
 README crates table; the model picture in `spec/README.md`; `CLAUDE.md` vector table.
 
-**In-progress work.** No. **Size** medium. **Depends on** K2.
+**In-progress work.** No. **Size** medium–large (the recipient list and receive keys add about a week). **Depends on**
+K2.
 
 **Meanwhile.** Kin stores no sealed account data. It can write `docs/FORMAT.md` and `kin-seal` against this spec text
 and the RFC 9180 vectors.
 
-### K4. Signed key shares
+### K4. Signed key shares to device keys
 
 **Why.** R14, R5, R9. `SealedBox` has no sender authentication, so the server or a stranger can plant a key share. That
 is the class of Nextcloud's CVE-2023-28999 (`e2ee.md` §4.2 gap 5, §5.7, §16 K3; roadmap "Smaller protocol points").
-R9 says Kith owns sharing (`e2ee.md` D19).
+R9 says Kith owns sharing (`e2ee.md` D19). With per-device encryption a container's ring key goes to every device of
+every reader, and again at every lineage and history sync, so there are many more shares, each a chance to plant a key.
 
-**Spec.** New §6.3.1 Signed shares. A share is a statement `{group, lineage, from_revision, to, by, iat}` plus the
-temporal key, signed (§1.3) by an active device of `by` that holds the `session` cap, then sealed with HPKE to the
-recipient (sign then encrypt). The recipient is named inside the signature, so a share cannot be re-targeted. The
-recipient verifies the signature against `by`'s key log (§1.6) and refuses a device that is revoked in the state it
-holds. `to` may be a device `xkey` from a key log or any X25519 key the caller trusts: Kin seals to a person's epoch
-inbound key, not to each device (`e2ee.md` D5).
+**Spec.** New §6.3.1 Signed shares.
+- A share delivers a ring key to **one recipient key**: a device's current receive key (K3 §6.3.2) or a receive-only
+  device. Never to a person-level key: the per-person epoch inbound key of `e2ee.md` D5 went with the account ring.
+- The statement is `{group, lineage, from_epoch, to: {did, device, key_id}, by, purpose, grant?, iat}`, with `purpose`
+  `join` (a new reader, or a reader's new device, from now on), `lineage` (a new lineage for the remaining readers) or
+  `history` (an older lineage, to a device added with history, K6). With the temporal key it is signed (§1.3) by an
+  active device of `by`, then sealed with HPKE to `to` (sign then encrypt). The recipient is named inside the
+  signature, so a share cannot be re-targeted.
+- The recipient verifies the signature against `by`'s key log (§1.6), refuses a device that is revoked in the state it
+  holds, and refuses a share whose `key_id` is not one of its own receive keys.
+- Signers: a device with the `session` cap; or a receive-only device of the same identity, signing only to that
+  identity's devices (the recovery kit rebuilding a new device, K9).
+- A share is about 0.5 KB (estimate). `share_with` returns one per recipient of a member: each active device's current
+  receive key and each receive-only device. This is the per-device sealing Kith's §6.3 already describes, now signed.
+- **History grants.** When a device is added with history (K6), the approving device (or the kit) signs a statement
+  `{did, device, scope, since?, by, iat}`, `scope` being `none`, `recent` or `all`. The resource server stores it with
+  the re-wraps; the new device checks that what it receives matches; audits show who gave which device which history.
 
 **Code.**
 ```rust
-pub struct ShareStatement { pub group: String, pub lineage: u32, pub from_revision: u64, pub to: String, pub by: String, pub iat: i64 }
-pub trait Signer { fn signer_id(&self) -> String; fn sign(&self, msg: &[u8]) -> Result<Sig>; } // LocalSigner; WebCrypto keys
+pub struct ShareTo { pub did: String, pub device: String, pub key_id: wrap::KeyId }
+pub enum SharePurpose { Join, Lineage, History }
+pub struct ShareStatement { pub group: String, pub lineage: u32, pub from_epoch: u64, pub to: ShareTo, pub by: String,
+                            pub purpose: SharePurpose, pub grant: Option<String>, pub iat: i64 }
 pub fn seal_share(key: &TemporalKey, st: &ShareStatement, by: &dyn Signer, to: &[u8; 32]) -> Result<Vec<u8>>;
 pub fn open_share(bytes: &[u8], me: &dyn hpke::X25519Secret, sharer: &KeyState) -> Result<(ShareStatement, TemporalKey)>;
-impl GroupKeyring { pub fn share_with(&self, member: &KeyState, by: &dyn Signer, now: i64) -> Result<Vec<Vec<u8>>>; }
+impl GroupKeyring {
+    /// One signed share per recipient (from `rkey::recipients`) of one member.
+    pub fn share_with(&self, member: &[rkey::Recipient], from_epoch: u64, purpose: SharePurpose, by: &dyn Signer, now: i64) -> Result<Vec<Vec<u8>>>;
+}
+pub enum Scope { None, Recent, All }
+pub struct HistoryGrant { pub did: String, pub device: String, pub scope: Scope, pub since: Option<i64>, pub by: String, pub iat: i64, pub sig: Sig }
+impl HistoryGrant { pub fn sign(self, by: &dyn Signer) -> Result<Self>; pub fn verify(&self, owner: &KeyState) -> Result<()>; }
 ```
 The signature input is the canonical JSON of the statement with the digest of the key bytes, by Kith's conventions
-(`spec/README.md`). The unsigned `share_with` goes (CHANGELOG). Kin's `KeyShare` record (`e2ee.md` §5.7) carries these
-bytes as an opaque field (D5).
+(`spec/README.md`). `Signer` is K3's. The unsigned `share_with` goes (CHANGELOG). Kin's `KeyShare` record (`e2ee.md`
+§5.7) carries these bytes as an opaque field (D5).
 
-**Vectors.** A `shares` section in `vault.json`: valid shares, and `must_fail` for unsigned, wrong recipient, signer
-not a device, revoked device, tampered ciphertext, a statement for another group or lineage.
+**Vectors.** A `shares` section in `vault.json`: valid shares to a device and to a recovery kit, and a history grant;
+`must_fail` for unsigned, a key id that is not the recipient's, signer not a device of `by`, revoked device, tampered
+ciphertext, a statement for another group or lineage, and a kit signing a share to another identity's device.
 
 **Docs.** Roadmap: drop "the vault's `SealedBox` has no sender authentication"; spec §6.3; CHANGELOG.
 
 **In-progress work.** No. **Size** medium. **Depends on** K3.
 
 **Grants.** `ShareStatement` gains an optional `grant`: the version (operation id) of the object grant the share
-delivers keys for (`kith-grants.md` §11.11).
+delivers keys for. Shares are not in the grant log: they change with every device and lineage, so the resource server
+stores them (`kith-grants.md` §11.11).
 
 **Meanwhile.** Nothing for stored data. If the owner wants Kith to supply only primitives (question 3), Kin signs its
 own §5.7 records with device keys and K4 shrinks to fixing `share_with`.
 
-### K5. Passkey RP ID at the registrable domain; PRF stays with the app
+### K5. Passkey RP ID at the registrable domain; no PRF
 
-**Why.** R14, R15, and the hosted-first decision. To re-enter a sealed account on a new browser or installed app,
-Kin's own origin runs a WebAuthn ceremony with the PRF extension, using the passkey the hub registered. An RP ID never
-changes after the first passkey. Tested: a passkey made at `id.example.test` with RP ID `example.test` gives the same
-PRF output at `app.example.test` in Chrome and Safari, and opaque origins are refused (`gap-2` §0.1 question 5, P2,
-P3; `critique.md` C11, F5; `e2ee.md` §10.4, K11; `offline.md` D7).
+**Why.** R15, the hosted-first decision, and the owner's unlock decision: passkeys only sign in and approve adding a
+device, and nothing is unlocked with PRF, since sealed data is opened by per-device keys (`requirements.md`, "How
+sealed data is unlocked"; K3, K6). Kin's own origin still runs WebAuthn ceremonies with the passkeys the hub
+registered, to approve a new device (K6) and to sign in (K14). An RP ID never changes after the first passkey. Tested:
+a passkey made at `id.example.test` with RP ID `example.test` asserts at `app.example.test` in Chrome and Safari, and
+opaque origins are refused (`gap-2` §0.1 question 5, P2, P3; `critique.md` C11, F5; `offline.md` D7). The same test
+showed equal PRF output on both origins, which Kin no longer uses.
 
 **In Kith.** Configuration already allows it (`HubConfig.rp_id` and `origins` are public; `--rp-id`, `--origin`).
 This change documents and checks it.
@@ -258,8 +386,8 @@ This change documents and checks it.
   can use the same passkeys. List an app origin with `--origin` only when the hub should accept its assertions (K6,
   K14). Every host under the RP id can ask for assertions, so every one must serve only code the operator trusts
   (`gap-2` P3, P4).
-- Spec §2.4: a hub's pages MUST NOT request the `prf` or `hmac-secret` extension. The output is a secret of the app
-  that runs the ceremony; Kin derives a re-entry key from it (`gap-2` §7.2).
+- Spec §2.4: a hub's pages MUST NOT request the `prf` or `hmac-secret` extension, and no Kith key is derived from a
+  passkey. Data keys belong to devices (§6.3).
 - `Hub::open` (`crates/kith-hub/src/lib.rs`) refuses an `rp_id` that is neither the issuer's host nor a parent domain
   of it on a label boundary, and an origin whose host is outside the `rp_id`, naming both in the error.
 
@@ -274,46 +402,69 @@ when that origin is listed; `rp_id = other.test` fails `Hub::open`.
 
 **Size** small. **Depends on** K1.
 
-**Tenant hubs.** Each tenant hub sets `rp_id` to the tenant's registrable domain, so Kin on the tenant's own domain gets
-PRF from the same passkeys. The root hub's existing passkeys are bound to `accounts.cartercole.net`; new ones should be
-bound to `cartercole.net` so Kin's hosted origin (`mail.` or `apps.cartercole.net`) can use them (`kith-grants.md`
-§11.16).
+**Tenant hubs.** Each tenant hub sets `rp_id` to the tenant's registrable domain, so Kin on the tenant's own domain can
+use the same passkeys to approve devices and sign in. The root hub's existing passkeys are bound to
+`accounts.cartercole.net`; new ones are bound to `cartercole.net` (owner decision) so Kin's hosted origin (`mail.` or
+`apps.cartercole.net`) can use them (`kith-grants.md` §11.16).
 
-**Meanwhile.** Set it by hand; the one hard rule is to set `rp_id` before the first real passkey. Kin gets PRF with
-its own `credentials.get` after the hub sign-in: two gestures on a new browser (K14 removes one).
+**Meanwhile.** Set it by hand; the one hard rule is to set `rp_id` before the first real passkey. Until K6, a new
+device is approved on the hub's page.
 
-### K6. Add and remove a device from an app's origin
+### K6. Add, remove and rotate a device from an app's origin, with optional history sync
 
-**Why.** R14, R15, R16. Each browser profile, and on iOS each installed web app, is its own storage container and so
-its own Kith device, holding a non-extractable Ed25519 key and an X25519 `xkey` that the account ring is sealed to
-(`e2ee.md` §10.4; `gap-2` §0.1 question 1, P1; `offline.md` D7). Browser passkey devices get `xkey: None`
-(`hub/signup.rs:225`, `hub/join.rs:362`). A lost browser must be revocable, and the account page cannot remove a device
-(roadmap "Browser accounts"; `e2ee.md` §16 K4; `kith.md` R10).
+**Why.** R14, R15, R16 and the per-device decision. Each browser profile, and on iOS each installed web app, is its own
+storage container and so its own Kith device, holding a non-extractable Ed25519 key and an X25519 receive key that
+content keys and ring keys are wrapped to (K3; `e2ee.md` §10.4; `gap-2` §0.1 question 1, P1; `offline.md` D7). Browser
+passkey devices get `xkey: None` (`hub/signup.rs:225`, `hub/join.rs:362`). Adding a device is now also where it gets its
+history; owner, verbatim: "allow the device adding procedure to sync the old history optionally" (none, recent or all;
+`requirements.md`). A lost browser must be revocable, and the account page cannot remove a device (roadmap "Browser
+accounts"; `e2ee.md` §16 K4; `kith.md` R10). A rotated receive key (K3) needs somewhere to be published.
 
 **Today.** `POST /v1/join {device: {key, xkey, name, kind: "software", aal: 1}}` exists, but a hub session must claim
-the request on the hub's origin, approval happens on the hub's page, `/v1/*` answers no CORS, and there is no request
-for `revoke_device`.
+the request on the hub's origin, approval happens on the hub's page, `/v1/*` answers no CORS, there is no request for
+`revoke_device`, and nowhere to publish a receive-key record.
 
 **Spec §7.13.**
 - `POST /v1/join` takes an optional `did`. With it the hub builds the event at once (`waiting_for_approval`) and no
   claim is needed: the manage signers' approvals are what authorize. Optional `caps`, a subset of `["session",
-  "alias"]`.
+  "alias"]`, or `[]` for a receive-only device (K3, K9).
+- The new device's proof of possession also covers `history: {scope: "none" | "recent" | "all", since?}` and its
+  `window`, so the approver sees exactly what was asked and a server cannot widen it; `GET /v1/join/{id}` returns them.
+  Both devices show a short code derived from the new device's keys, and the approver confirms that they match before
+  approving, since its history will be wrapped to that key.
 - New §7.13.1 Removing a device: `POST /v1/join/revoke {did, device_id, reason?}` opens a request for `revoke_device`,
   approved by the manage policy or signed by the device itself (the key-log rule, `core/kel.rs:417-421`), through the
-  same `GET /v1/join/{id}`, `approve` and `pop` routes.
+  same `GET /v1/join/{id}`, `approve` and `pop` routes. Once it is in the key log, the resource server stops wrapping to
+  the device, deletes its wraps and shares, and marks every container the person reads for a new lineage.
+- New §7.13.2 History sync (normative steps; clients do them, not the hub). Once `add_device` is in the key log:
+  1. the approving device signs a history grant (K4) for the scope asked, or a narrower one;
+  2. it re-wraps to the new device's receive key the content keys of the chosen personal objects (from `since`, or all;
+     one HPKE open and one seal each), and seals the chosen older lineages of each container it reads (`history`
+     shares);
+  3. every container's current epoch is sealed to the new device whatever the scope (`join` shares, by this device or
+     by any steward of the container), so the new device reads what is written from now on;
+  4. the resource server stores only the new wraps and shares, and the grant.
+  When no device is left, the recovery kit does steps 1 to 3 (K9). Cost: "all" for 100,000 messages is about 30 s in a
+  browser worker and 9.5 MB of wraps (estimate; "Per-device encryption: what changed and what it costs").
+- New §7.13.3 Receive keys: `PUT /v1/kel/{did}/rkeys` stores a receive-key record (K3 §6.3.2) after checking its
+  signature, its device and its `n`; `GET /v1/kel/{did}/rkeys` returns the newest record of each active device, to any
+  origin, as the key log is; K24's event stream carries new records. Records live in the hub's store (K12's trait) and
+  in any mirror, since they are signed.
 - §7.1.1: these routes answer CORS for the origins of registered redirect URIs, without credentials; `GET
-  /v1/kel/{did}` answers any origin, as JWKS does (a key log is public).
+  /v1/kel/{did}` and `GET /v1/kel/{did}/rkeys` answer any origin, as JWKS does (a key log is public).
 - Security note: an origin in `cfg.origins` can obtain passkey assertions, so listing it trusts it to approve
-  key-log changes.
+  key-log changes, and with them which device receives history.
 
-**Code.** `crates/kith-hub/src/join.rs` (request kinds add and revoke; `did` on start); `cors.rs` (path prefixes, not
-only exact paths); the route table in `lib.rs` and its crate doc table. The account page (`/whoami`) gets a "Remove"
-button per device on the same request, which closes the roadmap gap.
+**Code.** `crates/kith-hub/src/join.rs` (request kinds add and revoke; `did` on start; `history` and `window` in the
+proof of possession); a new `rkeys.rs`; `cors.rs` (path prefixes, not only exact paths); the route table in `lib.rs`
+and its crate doc table. The account page (`/whoami`) gets a "Remove" button per device on the same request, which
+closes the roadmap gap.
 
 **Tests first** (`crates/kith-hub/tests/join.rs`): a software device with an `xkey` joins with `did` given and one
-soft-passkey approval whose origin is a listed app origin; the same is refused for an unlisted origin; a revoke request
-removes a device and the next sign-in with it fails; a CORS preflight from a redirect-URI origin gets 204, from any
-other 403.
+soft-passkey approval whose origin is a listed app origin; the same is refused for an unlisted origin; a join whose
+`history` was changed after the proof of possession was signed is refused; a revoke request removes a device and the
+next sign-in with it fails; a receive-key record is stored and served, one with a lower `n` is refused, and a revoked
+device's records are no longer served; a CORS preflight from a redirect-URI origin gets 204, from any other 403.
 
 **Docs.** Roadmap "Browser accounts" and "Joining devices"; README usage; spec §7.15 list.
 
@@ -323,7 +474,9 @@ other 403.
 
 **Meanwhile** (works on v0.3.0, costs a page hop). Kin's server opens the join for the browser's WebCrypto key and
 `xkey`, sends the user to the hub's `/join/{id}` page to claim and approve with the passkey, then posts the proof of
-possession signed by the new key. For a lost device, Kin refuses tokens whose `dev` names it and starts a new lineage.
+possession signed by the new key. Kin asks for the history scope on both devices, has the new device sign it, runs the
+history sync itself, and stores receive-key records (they are signed, so any store will do). For a lost device, Kin
+refuses tokens whose `dev` names it, deletes its wraps and starts new lineages.
 
 ### K7. Resource-server conveniences in `kith-core`
 
@@ -369,21 +522,41 @@ single-use ticket, stored hashed; `/signup?ticket=…` (spec §7.11, §7.10 tabl
 **Meanwhile.** A rate-limit and body-size layer in front of the hub; Kin gates accounts, not identities (`kith.md`
 §2.6).
 
-### K9. Browser recovery and device removal on the account page
+### K9. Browser recovery, the recovery kit as a device, and device removal on the account page
 
 **Why.** The owner's recovery decision; R14. A browser identity's only manage key is one passkey and "there is no
 recovery from a browser" (roadmap; spec §7.11 "Limits"; `kith.md` §9.1 item 9, R10). For a sealed account, Kith's
-recovery key gets the identity back and Kin's recovery kit gets the data back (`e2ee.md` §4.7); both are needed.
+recovery key gets the identity back and Kin's recovery kit gets the data back (`e2ee.md` §4.7); both are needed. With
+per-device encryption the kit is a recipient like a device: it receives a wrap of every personal object and a share of
+every container lineage the person reads, so it can rebuild a new device when none is left (`requirements.md`: "the
+recovery kit can do it when no device is left").
 
-**In Kith.** A `/recover` page: load the recovery key file or words (the §7.11 derivation), make a new passkey, sign
-the `rotate` with the recovery key in the browser, `PUT /v1/kel`. After sign-up, offer a second device (§7.13
-invite). Spec new §7.16 Recovering in a browser; §7.15 list. Tests in `tests/signup.rs` with software keys, and
-`scripts/signup-demo.sh` in headless Chrome. Docs: roadmap "Browser accounts"; README.
+**In Kith.**
+- **The kit is a receive-only device** of the identity (`kind: software`, `aal: 1`, `caps: []`; K3), so every writer
+  can verify its key from the public key log and only the manage policy can add or remove it. Its X25519 key and
+  signing key are derived from the kit's generated 256-bit secret (24 words or a file; `e2ee.md` §4.7) with separate
+  HKDF labels, the signing key with an enrolment counter so it can be enrolled again. It cannot sign in. It signs only
+  its proof of possession and, during recovery, history grants and shares to its own identity's devices (K4).
+- **The kit's secret never reaches a hub page.** Kin's engine worker makes it, shows it once and enrols the device
+  through K6 from Kin's origin; a hub that saw the secret could read the account.
+- **Recovering.** A `/recover` page: load the recovery key file or words (the §7.11 derivation), make a new passkey,
+  sign the `rotate` with the recovery key in the browser, `PUT /v1/kel`. A `rotate` that revokes every device revokes
+  the kit too; the recovering app then enrols it again with the same X25519 key (so its key id and wraps still match)
+  and runs history sync from it (K6 §7.13.2). The resource server keeps a revoked receive-only device's wraps for a
+  grace period (RECOMMENDED 30 days) for this reason, then deletes them.
+- After sign-up, offer a second device (§7.13 invite, with the history choice).
+- The account page's "Remove" button (K6) is the device removal; a resource server following the key log deletes the
+  device's wraps (K24).
+
+Spec new §7.16 Recovering in a browser; §7.15 list. Tests in `tests/signup.rs` with software keys (a receive-only
+device with `caps: []` cannot sign in; a `rotate` that revokes everything, then the kit enrolled again with the same
+`xkey`), and `scripts/signup-demo.sh` in headless Chrome. Docs: roadmap "Browser accounts"; README.
 
 **In-progress work.** No. **Size** medium. **Depends on** K6 (shares its request code).
 
 **Meanwhile.** Kin binds accounts to DIDs by row, so an operator or tenant admin can rebind a mailbox to a new
-identity, and the recovery kit opens the data (`kith.md` §8.2; `e2ee.md` §4.7).
+identity, and the recovery kit opens the data (`kith.md` §8.2; `e2ee.md` §4.7). Kin enrols the kit as K6's
+"Meanwhile" enrols a browser: the hub's join page approves it and sees only its public keys.
 
 ### K10. A Kith hub container image
 
@@ -455,8 +628,8 @@ hub registers it when chartered.
 ### K14. Sign-in ceremony on the app's origin
 
 **Why.** R15, R14. A standalone iOS web app that navigates to `id.<domain>` may open an in-app browser and not come
-back (`offline.md` risk 8; `gap-2` risk 5). Signing in at the app's origin also returns PRF in the same gesture
-(`gap-2` P3 variant and its owner question 4).
+back (`offline.md` risk 8; `gap-2` risk 5). There is no PRF to collect in the same gesture any more: data keys are per
+device (K3, K5).
 
 **In Kith.** A username-less `POST /v1/auth/challenge` (no `did`); a token-endpoint grant for confidential clients,
 `urn:kith:params:oauth:grant-type:webauthn` with `{challenge_id, did or handle, webauthn}`, returning ID, access and
@@ -465,7 +638,7 @@ tests in `tests/oidc.rs`.
 
 **In-progress work.** No. **Size** medium. **Depends on** K5, K13.
 
-**Meanwhile.** Sign in at the hub, then one `credentials.get` at Kin's origin for PRF.
+**Meanwhile.** Sign in at the hub and come back by redirect.
 
 ### K15. Resource parents, entity references, schemas, partial evaluation
 
@@ -487,13 +660,36 @@ K7.
 **Meanwhile.** A closure table and flattened string ACLs; hand-written SQL filters confirmed by batch checks
 (`kith.md` §3.5, decisions 5 and 6).
 
-### K16. Organisation hooks for sealed data
+### K16. Organisation hooks: audit certs and recovery readers as recipients
 
-**Why.** R14 (org hooks): `e2ee.md` §5.10, §8.4, §16 K8–K10.
+**Why.** R14 (org hooks): `e2ee.md` §5.10, §8.4, §16 K8–K10. Owner: "and then like each audit cert gets a copy too";
+audit certs are visible to members, added only by signed org policy, and get older history only under a higher quorum
+(`requirements.md`).
 
-**In Kith.** An optional `settings` member in the `policy_root` block, mapping app ids to settings-block CIDs (§8.3,
-§8.6; a `policy-dag.json` case). §6.4: a hub never stewards a ring of a sealed org; steward agents are listed readers
-(`e2ee.md` §4.8). §1.3.3: an `agent` or `hardware` device whose `xkey` lives in an HSM or is split by threshold.
+**In Kith.**
+- An optional `settings` member in the `policy_root` block, mapping app ids to settings-block CIDs (§8.3, §8.6; a
+  `policy-dag.json` case).
+- **Audit certs and org recovery readers are receive-only devices** (K3) of the org or of an org agent identity, an
+  `agent` or `hardware` device whose `xkey` lives in an HSM or is split by threshold (§1.3.3). A settings entry names
+  each: `{id, did, device, purpose: "audit" | "recovery", covers: {sets, apps}, from, history_from?}`. Writers wrap
+  every covered object to it from `from` on (one more 95-byte wrap and HPKE seal per object), and every covered
+  container seals each lineage to it.
+- **Visible.** Members' clients list every cert and reader that can open an object, and show each change of the
+  settings block with the admins who signed it (`e2ee.md` §8.3).
+- **Added only by signed org policy.** Adding one is a new settings block, committed by `policy_root` under the org's
+  manage policy. Removing one is a block without it: writers stop wrapping to it, the resource server deletes its wraps
+  and shares, and covered containers start new lineages.
+- **Older history under a higher quorum.** A `history_from` earlier than `from` counts only with a separate statement
+  signed by admins' devices that meet the block's `audit_history` quorum (M of N). A block that changes that quorum must
+  satisfy the previous block's, so the everyday manage quorum cannot lower it. Then the org recovery reader re-wraps
+  older content keys to the cert for accounts in org custody; in member custody the member's own device does,
+  visibly.
+- An org SHOULD issue a new audit cert each period (a year, say) and keep the old private key offline, since a cert
+  does not rotate like a device.
+- §6.4: a hub never stewards a ring of a sealed org; steward agents are listed readers (`e2ee.md` §4.8).
+
+**Vectors.** `policy-dag.json`: a settings block with a cert; a `history_from` without, and with, the higher quorum; a
+block that lowers the quorum under the everyday one (refused).
 
 **In-progress work.** Partly: `agent` devices are the kind the org reader agent uses. **Size** medium. **Depends on**
 K3, K4.
@@ -582,14 +778,23 @@ the rights profile `kith-rights/jmap-1` (Mailbox) plus Kin's `Identity` extensio
 Later (M4, files): `node.move`, boundaries, flags, links, checkpoints and slices with proofs, FileNode, Calendar and
 AddressBook rights.
 
+**Per-device keys.** Keys stay out of the grant log (`kith-grants.md` §11.11). Shares change with every device added or
+rotated and every lineage, so the resource server stores them. The log holds authority only: `grant.put` carries no
+shares; `keys.attach {node, subject, version, lineage}` is a steward's signed record that it sealed that grant's keys to
+the subject's devices of the time (later devices get theirs by history sync, K6, with no log entry); `node.rekeyed
+{node, ring?, lineage, reason}` records a new lineage after a revoked grant, a removed device, kit or audit cert, or a
+schedule, and with lineage 0 makes a node a shared container.
+
 **Vectors.** New `spec/test-vectors/grants.json` (`kith-grants.md` §11.19), Rust first; JS and Python per question 5.
 
 **Test first.** A shared mailbox: Carter grants Ada `editor`; Ada's `Email.get` is allowed, Bob's denied; after
 `grant.revoke` Ada is denied once the entry is applied, and a follower that misses the entry is `behind` and denies.
+After one of Ada's devices is revoked, a steward's `node.rekeyed` is accepted and a non-steward's is skipped.
 
 **Size** large. **Depends on** K7, K12 (store trait), K15 (parents), K23.
 
-**Meanwhile.** Nothing: Kin stores no share rows. Until K22 lands, Kin's sharing is off.
+**Meanwhile.** Nothing: Kin stores no access rows (the key shares it stores grant nothing). Until K22 lands, Kin's
+sharing is off.
 
 ### K23. Hub charters: tenant hubs certified by a root
 
@@ -627,9 +832,18 @@ follower per org, `verify_access_token` by §11.2.3), and a new `kith-feed` crat
 event streams with catch-up and reconnects, one multiplexed stream per many-org hub, all verified before they reach a
 `Follower` or a `Replica`. Builds for wasm32 without `kith-feed` (K2).
 
-**Vectors.** `hubs.json`; a feed test against a live hub in `crates/kith-hub/tests/`.
+**Recipients.** With per-device encryption, Kin's ingest and every writer wrap to each device of each reader, so they
+need current device sets with no network call per message. `kith-feed` also follows the key logs and receive-key
+records (K6) of the people a deployment serves, on the same streams (one multiplexed stream per many-org hub, K25), and
+`kith-core` keeps a verified cache of `rkey::recipients` (K3) per DID, plus each tenant's audit certs and recovery
+readers from its policy root (K16). A device revocation reaches the cache within the stream's freshness bound (120 s,
+as the owner set for grants); until then a writer may still wrap to the removed device, and the resource server
+deletes those wraps with the rest.
 
-**Size** medium. **Depends on** K2, K23.
+**Vectors.** `hubs.json`; a feed test against a live hub in `crates/kith-hub/tests/`, including a device revoked and a
+receive key rotated while followed.
+
+**Size** medium. **Depends on** K2, K23 (and K3 for the recipients cache).
 
 **Meanwhile.** None.
 
@@ -656,20 +870,26 @@ the owner decided Kith stores them and Kin stores no share rows.
 
 1. **K1** release 0.4.0. The owner commits the in-progress work; everything below branches from that commit. The owner
    also switches the root hub to org mode (K23's prerequisite).
-2. **K5** RP ID and PRF rules, in parallel with K2. The RP ID decision must be taken before the first real passkey,
+2. **K5** RP ID rule (and no PRF), in parallel with K2. The RP ID decision must be taken before the first real passkey,
    because it can never change.
 3. **K2** wasm32 build and key-log vectors.
-4. **K3** vault format v1, then **K4** signed shares (with the `grant` member).
+4. **K3** vault format v1 with per-recipient wraps and receive keys, then **K4** signed shares to device keys (with the
+   `grant` member) and history grants. The recipient list is part of the frozen format, so both come before any
+   account data.
 5. **K7** batch authorisation and claims mapping, then **K15** parents only.
-6. **K23** charters, in parallel with step 5, then **K24** `HubSet` and `kith-feed`.
+6. **K23** charters, in parallel with step 5, then **K24** `HubSet`, `kith-feed` and the recipients cache.
 7. **K12** store trait with grant and charter tables, SQLite and Postgres, in parallel with K23.
 8. **K22** object grants, M1 subset, once K7, K15 (parents), K12 (trait) and K23 are in.
 
-Gate for leaving phase 1: `kel.json` and `vault.json` pass natively and on wasm32, and Kin's Python reference agrees on
-`vault.json`; `grants.json` and `hubs.json` pass in Rust; a test tenant hub chartered by a test root serves a shared
-mailbox and send-as through the evaluator, and a revocation is honoured no longer than `max_staleness`.
+Gate for leaving phase 1: `kel.json` and `vault.json` (wraps, receive keys, shares) pass natively and on wasm32, and
+Kin's Python reference agrees on `vault.json`; `grants.json` and `hubs.json` pass in Rust; a test tenant hub chartered
+by a test root serves a shared mailbox and send-as through the evaluator, and a revocation is honoured no longer than
+`max_staleness`.
 
 Phase 1 roughly doubles in size with K22 to K24 and the moved parts of K7, K12 and K15.
+
+Per-device encryption (owner's decision, `requirements.md`) enlarges K3, K4 and K24 and moves no item between phases;
+until K6, Kin publishes receive-key records and runs history sync itself.
 
 **Phase 2: during M1, before public launch.** K6 as Kin's engine worker starts. K8 and K10 before the hosted service is
 open to the public (K10 also before the first external tenant hub), the rest of K12 so hosted hubs run on more than one
@@ -683,28 +903,108 @@ is the main account risk. K25 before more than a handful of hosted tenant hubs.
 cross-tenant guests; K18 for third-party clients and agents; K19 after phase 1; K20; K21. Dependencies are in the
 summary table.
 
+## Per-device encryption: what changed and what it costs
+
+The owner decided that sealed data is encrypted per device, like Signal (`requirements.md`, "Encryption per device,
+like Signal"). `e2ee.md` (D3, D5, §4.3) sealed once per person: an account ring wrapped to each device, with inbound
+mail and other people's shares sealed to the ring's epoch inbound key. It rejected per-device sealing because a new
+device would need every old key re-sealed and the server would have to track device lists. The owner accepted both:
+the re-sealing is the optional history sync (K6), and device lists come from the public key logs.
+
+| | Account ring (`e2ee.md`) | Per device (now) |
+|-|--------------------------|------------------|
+| A person's own object | content key sealed once, to the account epoch key | content key wrapped to each device, the recovery kit and each covering org recovery reader and audit cert (K3) |
+| Shared container | ring sealed once per person, to their epoch key | ring sealed to each device of each reader (K4) |
+| New device | one seal: the account ring | what is written from now on; older data only by history sync, as chosen |
+| Root keys | the account ring opens everything the person can read | none per account; a container's ring opens that container; a kit, an org reader or an audit cert opens what was wrapped to it |
+
+**Assumptions** (estimates unless stated): a stored wrap is 95 bytes with X25519 (K3; 1,183 with X-Wing); a signed ring
+share is about 0.5 KB; an HPKE seal takes about 50 µs on a server core and about 150 µs in a browser worker; each person
+has three devices and a recovery kit; a message is 50 KB.
+
+**Key material stored per message**
+
+| Case | Account ring | Per device, no group key | Per device, group key |
+|------|--------------|--------------------------|-----------------------|
+| One person, 3 devices | 95 B | 4 wraps, 380 B; 570 B with an org recovery reader and one audit cert | not used |
+| Shared mailbox, 50 people × 3 devices | 95 B, plus 25 KB of shares per lineage | 200 wraps (150 devices, 50 kits), 19 KB: 9.5 MB a day at 500 messages | 95 B, plus 100 KB of shares per lineage |
+| All-staff message to 5,000 people, one stored ciphertext | 5,000 seals, 475 KB | 20,000 wraps, 1.9 MB (1.4 MB with an org recovery reader instead of kits) | a ring for the list: 95 B, but 10 MB of shares per lineage and a new lineage for each of about 40 device removals a day |
+
+- A personal message carries about 1% in keys. A shared-mailbox message without a group key carries 38%, which is why
+  shared containers have rings.
+- For the all-staff message, what matters is storing one ciphertext that 5,000 mailboxes reference: 5,000 copies would
+  be 250 MB. A ring for a mailing list does not pay off; for an org-wide drive with thousands of objects it does.
+- With X-Wing each wrap is 12 times larger: 4.7 KB per personal message, 237 KB per shared-mailbox message without a
+  ring, 24 MB for the all-staff message. A post-quantum suite goes first where wraps are few: ring shares and
+  receive-only devices.
+- An account with 100,000 messages holds 38 to 57 MB of wraps (4 to 6 per message), against 9.5 MB with the ring.
+
+**Ingest cost** (HPKE seals per inbound message). One person: 4 to 6, about 0.3 ms, against 1; small beside DKIM checks
+and spam scanning. Shared mailbox: 1 with a ring (plus one per audit cert that gets per-message wraps), 200 without,
+about 10 ms. All-staff: 20,000, about 1 s of one core, against 5,000. The ingest server reads each recipient's verified
+receive keys from K24's cache, with no network call. A browser sealing to 5,000 people must first fetch and verify about
+15,000 receive-key records, which costs more than the seals.
+
+**History sync** (K6). "All" for an account with 100,000 messages: 100,000 unwraps and 100,000 wraps, about 30 s in a
+browser worker and 9.5 MB uploaded, plus one share per container lineage (20 containers with monthly lineages over five
+years: 1,200 shares, 0.6 MB). "Recent" (90 days, say 10,000 messages): about 3 s and 1 MB.
+
+**What a stolen device exposes**
+
+| | Account ring | Per device |
+|-|--------------|------------|
+| Past personal data | everything: the ring from the start of its lineage, and the history links to older lineages | what was wrapped to it while it still holds the receive key: its window (90 days on a phone set to "recent"), or everything on a device set to "all" |
+| Past shared data | every container ring, as a child of the account ring or sealed to its epoch key | the lineages of its containers that fall within its window |
+| Until it is revoked | everything new | everything new wrapped to it; the same |
+| After revocation | nothing new once every ring has a new lineage (the lazy cascade) | no new wraps, its wraps deleted, new lineages for its containers |
+| With a database copy taken earlier | everything in the copy, opened with the stolen ring | only wraps to receive keys the device still held: rotation (K3) makes older copies useless |
+
+In the ring design every device held a root key. Here only a device set to "all" comes close, and the recovery kit, org
+recovery readers and audit certs are roots by purpose.
+
+**Remaining risks**
+- **Roots remain.** A recovery kit, an org recovery reader or an audit cert opens everything wrapped to it, and a
+  container ring opens its container. Kits stay offline; org readers and certs belong in an HSM or behind a threshold,
+  and an org can issue a new cert each year (K16).
+- **Removal cost grows with devices.** A new lineage for a container read by 15,000 devices is 7.5 to 10 MB of shares.
+  Removals are batched to at most one new lineage per container per hour, the server refuses removed devices meanwhile,
+  and MLS stays the fallback (K3).
+- **Metadata.** Per object the server sees how many recipients and which key ids, and ties them to devices through
+  public key logs and receive-key records: which device can read what, each device's window and enrolment date, and
+  which objects each audit cert can read. Device counts were public already.
+- **A dishonest server** can withhold a device's newest receive-key record, so writers keep wrapping to the older key
+  until it expires (`exp`, 180 days), and can drop wraps (denial of service). It cannot add a reader to an object a
+  client sealed. At ingest it could add a wrap, but it holds that plaintext anyway (`e2ee.md` §6.1); clients flag key
+  ids they cannot attribute (K3).
+- **Deleting wraps is not erasure.** A copy taken before deletion still opens with the device's key; only the device
+  deleting the receive key (rotation) ends that.
+- **Lapsed devices.** A device offline past its record's `exp` misses wraps and needs history sync from another device;
+  a person whose only device lapsed needs the kit.
+
 ## Where the reports disagree
 
 | # | Items | Disagreement | Recommendation |
 |---|-------|--------------|----------------|
 | D1 | K2–K4 | `kith.md` §4.6 says "No E2EE in v1"; `e2ee.md` D27 and `critique.md` C13 put sealing in M1 | Settled by the owner: sealed by default. K2–K4 are in phase 1 |
 | D2 | K2 | `e2ee.md` K1 asks for a separate `no_std` crate; `kith.md` R16 asks for cargo features | Cargo features on `kith-core`. Smaller change, same module paths; `wasm32-unknown-unknown` has `std`; `kith.md` §1.4 showed the crate compiles for wasm32 once `getrandom` has `js`, and only the clock traps. Split later if size demands it |
-| D3 | K5, K6 | `e2ee.md` §10.4 and K4 put a PRF-derived `xkey` on the passkey device in the key log; `gap-2` P2 and `offline.md` D7 have PRF wrap a re-entry key that Kin stores, with the account ring sealed to its public half | `gap-2`. No key-log change: no event updates a device, so adding an `xkey` later would mean revoking and re-adding the passkey; it also works for passkeys whose PRF support is unknown. Kith's part shrinks to K5's rule and K6's software devices |
-| D4 | K5 | `e2ee.md` K11 needs WebAuthn related origins or a separate Kin "vault passkey"; `critique.md` F5 and `gap-2` (tested) need neither when the RP ID is the registrable domain | F5. Related origins also made offline PRF depend on Chrome's HTTP cache (`gap-2` P3) |
-| D5 | K4 | `e2ee.md` §5.7 puts key shares inside Kin's CBOR records; `e2ee.md` D19 and R9 say Kith owns sharing; `e2ee.md` risk 1 lets Kin use only Kith's ratchet, key log and policy root | Kith defines the signed share with its canonical-JSON signature; Kin's record embeds the bytes. Owner question 3 |
+| D3 | K5, K6 | `e2ee.md` §10.4 and K4 put a PRF-derived `xkey` on the passkey device in the key log; `gap-2` P2 and `offline.md` D7 have PRF wrap a re-entry key that Kin stores, with the account ring sealed to its public half | Settled by the owner: no PRF (`requirements.md`, "How sealed data is unlocked"). Each browser is a software device with its own receive key (K6), and nothing is derived from a passkey |
+| D4 | K5 | `e2ee.md` K11 needs WebAuthn related origins or a separate Kin "vault passkey"; `critique.md` F5 and `gap-2` (tested) need neither when the RP ID is the registrable domain | F5, now for sign-in and device approval only. (Related origins also made offline PRF depend on Chrome's HTTP cache, `gap-2` P3; moot without PRF) |
+| D5 | K4 | `e2ee.md` §5.7 puts key shares inside Kin's CBOR records; `e2ee.md` D19 and R9 say Kith owns sharing; `e2ee.md` risk 1 lets Kin use only Kith's ratchet, key log and policy root | Kith defines the signed share, now addressed to a device's receive key, with its canonical-JSON signature; Kin's record embeds the bytes. Owner question 3 |
 | D6 | K19 | `e2ee.md` puts the RustCrypto upgrade (its K12) in phase E0 | After phase 1. It churns every crypto API; the wasm build only verifies P-256 signatures, and Kin avoids the hub's RSA path with EdDSA ID tokens |
 | D7 | K10 | `kith.md` decision 8 embeds the hub; `cloud.md` and `conventions.md` D17 want its own container | `critique.md` C1: embedded on `id.<domain>` until K10 ships, its own container after |
 | D8 | K11 | `api.md` §2.7 builds `kith-graphql` in Kin first and moves it to Kith before Kin's first public release | Build it in Kith, as the owner asked, but after phase 1 |
 | D9 | K12 | `hosting.md` wants serverless and a hub without local state; `critique.md` C16 puts serverless after the box and the cluster | Settled by grants: the store trait and grant tables are phase 1, the rest of the hub's state phase 2 |
 | D10 | K17 | `requirements.md` records §10 as moving into phase 1 with the grant store | Keep §10 in phase 3. Tenants are their own orgs (K23) and managers are object grants (K22), so M1 needs only §10's follower code, now in K24 (`kith-grants.md` question 7) |
 | D11 | K15, K22 | `product.md` §7.2 and `kith.md` §4.4 c make parent folders entity parents supplied by Kin; the owner's decision puts who may do what in Kith | Kith's grant log holds every node and its parent; Kin holds only items and their containers (`kith-grants.md` §11.1) |
+| D12 | K3, K4 | `e2ee.md` D3, D5 and D15 and `collab.md` D4 seal once per person to an account epoch key and keep MLS out; the owner chose per-device encryption with group keys for shared data | Settled by the owner for content keys. For shared containers: skip-ratchet rings with a leaf per device now, behind a trait; MLS reconsidered for containers above about 2,000 devices and for live document channels (K3, "Group keys") |
 
 ## Questions only the owner can answer
 
 1. Tag 0.4.0 right after committing the in-progress work, with one worktree and branch per K item cut from that
    commit?
-2. May the vault break its format and API (RFC 9180 HPKE replaces `SealedBox`; `share_with` signs; a revision becomes
-   an epoch)? Does anything besides Kin depend on it? `e2ee.md` D5 says `drive-mind` seals with `share_with`.
+2. May the vault break its format and API (RFC 9180 HPKE replaces `SealedBox`; content keys are wrapped per recipient;
+   `share_with` signs and seals to each device's receive key; a revision becomes an epoch)? Does anything besides Kin
+   depend on it? `e2ee.md` D5 says `drive-mind` seals with `share_with`.
 3. Should Kith own the signed share that Kin embeds (recommended), or supply only primitives and let Kin sign its own
    records?
 4. Cargo features on `kith-core` (recommended) or a separate vault crate? Will Kith be published to crates.io (the name
@@ -721,6 +1021,12 @@ summary table.
 10. Answered: Kith stores the grants. The questions the grant design raises are `kith-grants.md` §11.19: who runs
     tenant hubs (K25), who signs charters, a `home` event in KELs, submitted operations, the revocation bound,
     cross-tenant sharing, §10's timing (D10), and the hosted origin's name.
+11. Per-device encryption. (a) The default history choice for a new device: "recent" (90 days) on phones and "all" on
+    desktops, shown and changeable (recommended), or always ask? (b) Is the recovery kit a recipient of shared
+    containers too (recommended: yes, so a person who loses every device gets shared history back without a co-member
+    online)? (c) Which quorum may give an audit cert older history: how many admins of how many, and is a notice period
+    to members wanted first? (d) For containers read by thousands of devices (an all-staff drive), accept batched
+    re-keys of about 10 MB of shares each, or adopt MLS there?
 
 ## Mapping from the research reports' numbering
 
@@ -729,4 +1035,5 @@ summary table.
 | `e2ee.md` §16 | K1→K2; K2→K3; K3→K4; K4→K6 (and D3); K5, K6, K7→K3; K8, K9, K10→K16; K11→K5, K14; K12→K19 |
 | `kith.md` §9.2 | R1→K1; R2, R5, R13→K15; R3, R4→K7; R6→K13, K18; R7, R8, R14→K18; R9→K8; R10→K6, K9; R11→K12; R12, R19→K17; R15→K21; R16→K2; R17→K3, K4, K6; R18→K20; R20→K19 |
 | others | `hosting.md`/`cloud.md` risk K1→K12; `cloud.md` I8→K10; `api.md` A5, A6→K11; `gap-2` P2, P3, question 4→K5, K14 |
-| `kith-grants.md` | §11.1 to §11.15→K22; §11.2→K23; §11.2.3, §11.10 (following many hubs)→K24; hosted tenant hubs→K25; §11.11→K4's `grant` member; §11.16→K5 |
+| `kith-grants.md` | §11.1 to §11.15→K22; §11.2→K23; §11.2.3, §11.10 (following many hubs)→K24; hosted tenant hubs→K25; §11.11→K4's `grant` member, K22's per-device keys; §11.16→K5 |
+| `requirements.md` | "How sealed data is unlocked"→K5, K6; "Encryption per device, like Signal"→K3, K4, K6, K9, K16, K22, K24 |
