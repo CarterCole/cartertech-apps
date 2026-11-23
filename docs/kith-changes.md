@@ -68,7 +68,7 @@ which supersedes the account ring of `e2ee.md`. It changes K3, K4, K5, K6, K9, K
 | K20 | Hub page theming and translation | medium | K1 | "skinnable" sign-in | untouched |
 | K21 | DNS names for hosted domains | medium | K1 | `_kith` as default proof | partly: domain proofs at `_kith-challenge` and WebFinger for names in a verified domain; registration, DNSSEC and the pointer remain |
 | K22 | Object grants: grant log, operations, replica and evaluator (spec §11) | large | K7, K12, K15, K23 | **M1 start** | untouched |
-| K23 | Hub charters: tenant hubs certified by a root | medium | K1 | **M1 start** | untouched (verified domains, §7.8.3, can check a charter's `domains`) |
+| K23 | Hub charters: tenant hubs certified by a root | medium | K1 | **M1 start** | mostly done at `6a47889` (chains, vectors, hub route, CLI); `issue`/`sequence` caps, home rule, JS/Python remain |
 | K24 | Verifying many hubs in `kith-core`, and a Rust feed follower | medium | K2, K3, K23 | **M1 start** | untouched |
 | K25 | Many tenant hubs in one hub process | large | K12, K23 | hosted tenant hubs beyond a handful | untouched |
 | K26 | Access tokens bound to the session key with DPoP | medium | K1 | temporary devices (K6), before public launch | untouched (`dev` is already in session grants and access tokens) |
@@ -963,8 +963,20 @@ OpenWorkplace's sharing is off.
 
 ### K23. Hub charters: tenant hubs certified by a root
 
-**Status at `ce3a519`.** Untouched. Verified domains (§7.8.3) are a ready way to check a charter's `domains` before the
-root signs it.
+**Status at `6a47889`** (`openworkplace-phase1`, commits `e3f215a`, `caebeeb`, `6a47889`). Mostly done, with the PKI
+addendum. Charters are standalone signed documents (`kith_core::charter`), not a `hubs` map in the root DAG: a hub
+publishes its chain leaf first like a TLS chain, sub-charters cross orgs, and verification needs no DAG, so it runs on
+wasm32 (spec §11.2.11). A charter has `by`, `org`, `issuer`, `domains`, `rp_id`, `audiences`, `may` (`tokens`, `grants`,
+`charters`), `path_len`, `max_aal`, `nbf`/`exp`, `admin_role`, `submitters`; unknown fields are malformed.
+`verify_chain_at` checks shape, issuer, links, root, signatures (current manage policy of each `by`), each charter against
+its parent (path length, names on label boundaries, no wider uses/audiences/`max_aal`), validity, and revocation
+(`charter {id}`, `hub {issuer}`, from any org on the path; a stale follower refuses). Renewal due at a third of the
+lifetime left. Hub: `--charter`, `GET /.well-known/kith-charter`, checked at start. CLI: `kith charter
+issue|renew|verify|revoke` (issue asks the hub to witness each domain, §7.8.3), `kith revoke charter|hub`. Spec:
+`spec/11-object-grants.md` §11.2 (numbering kept from `kith-grants.md`). Vectors: `charters.json`, 8 verify, 37
+must-fail, 7 token checks. Remaining: `issue`/`sequence` device caps and `kid` checks with `kith hub keys --org`
+(§11.2.2), the home rule (§11.2.4), JS/Python verifiers, the hub following its own chain's revocations, chartering by a
+§10 registrar.
 
 **Why.** The owner's decision: customers use their own domains and run their own hubs, which the CarterTech account
 signs; OpenWorkplace trusts any hub the root has signed. Today a resource server trusts one issuer by its JWKS over TLS.
