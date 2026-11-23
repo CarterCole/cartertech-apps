@@ -1,0 +1,126 @@
+# Owner requirements
+
+The owner's messages, verbatim and in the order received on 2026-11-22. Spelling is
+theirs. Everything under "Reading" is an interpretation, not the owner's words.
+
+## Message 1 (the kickoff)
+
+> ok we are gonna make our own open source google suite of apps from the most important
+> and used to least important https://www.zoho.com/mail/ is another inspiration.
+> https://www.zoho.com/mail/mailsuite-apps.html?src=mpd-menu
+>
+> 1) support your dns (you point at us, dns verification and setup check)
+> 2) use all the latest standards and make it modern https://www.rfc-editor.org/info/rfc8621/
+> 3) be sure we block trackign pixes calling out unles they approve
+> 4) documents like pdfs and folders wth share mechanics
+> 5) calendar, todo, contacts, notes
+>
+> i think we perfer rust compiled to wasm and maybe we have postgres backend storage or
+> s3 bucket? then email is like json and the folder is the address it came into but we
+> probally want some binary format, we also want to use kith for all the permissions tree
+> and delegation and stuff https://github.com/CarterCole/kith
+>
+> fast modern, skinable and extendable open source alternative with a good api
+
+## Message 2
+
+> it should also publish a docker image so its easy for people to startup and run or play with
+
+## Message 3
+
+> it should be easy to deploy to the cloud and be as cheap,easy as possible while stll
+> secure https://docs.digitalocean.com/products/ is a target as well as aws, azure,
+> deploy with terraform
+
+## Message 4
+
+> https://nextcloud.com/ is another thing to crib off of
+
+## Message 5
+
+> more inspo https://www.hey.com/apps/ https://mailcow.email/
+
+## Message 6
+
+> can we use something like google wave for realtime document collaboration? or is there
+> a better more modern solution?
+
+## Message 7
+
+> E2e encryption so server doesnt have anything decoded. (its a setting allow hooks for
+> orgs to turn it on if they want so they can do compliance logging or such)
+
+## Message 8
+
+> Cryptpad can also give inspiration for the end to end
+
+## Message 9
+
+> we also want like app mainfests and offline support that can sync and resolve diff once
+> back online
+
+## Message 10
+
+> verision history tracking perhaps through something like git
+
+## Message 11
+
+> or like aws queues or amqp queues to fan out the messages into websockets
+
+## Message 12
+
+> i also like graphql a lot because api kinda comes for free
+
+## Message 13
+
+> or server sent events? they just extended how long lambdas can run. serverless is an advantage
+
+## Message 14
+
+> or perhaps it has modes / diffrent hosting techniqes
+
+## Reading
+
+| # | Requirement | Notes |
+|---|-------------|-------|
+| R1 | An open-source suite, built app by app from most used to least used | Mail first. Inspirations: Google Workspace, Zoho Mail suite, Nextcloud, HEY, Mailcow |
+| R2 | Custom domains: the customer points DNS at us; we verify ownership and check the setup | Mailcow's DNS check dialog is the nearest existing thing |
+| R3 | Latest standards, modern | JMAP (RFC 8620, RFC 8621) is the primary protocol |
+| R4 | Tracking pixels and remote content never call out unless the user approves | An enforced guarantee, not best effort |
+| R5 | Documents such as PDFs, and folders, with sharing mechanics | |
+| R6 | Calendar, to-do, contacts, notes | |
+| R7 | Rust; the web client is Rust compiled to WASM | |
+| R8 | Storage: Postgres and/or an S3-compatible bucket | An email is a JSON-like document in a binary format; its default folder is the address it came in to |
+| R9 | Kith handles the permissions tree, sharing and delegation | https://github.com/CarterCole/kith, v0.3.0, Apache-2.0 |
+| R10 | Fast, modern, skinnable, extendable, with a good API | |
+| R11 | Publishes a Docker image that is easy to start and play with | |
+| R12 | Easy, cheap and secure cloud deployment with Terraform | Targets: DigitalOcean, AWS, Azure |
+| R13 | Realtime document collaboration | "Something like Google Wave", or a better modern solution |
+| R14 | End-to-end encryption: the server has nothing decoded | A setting. Orgs get hooks to turn access on for compliance logging and the like. Reading: sealed by default; an org can opt in to decoding. Unconfirmed. CryptPad is a named inspiration (AGPL-3.0: ideas, not code) |
+| R15 | App manifests | Reading: installable web-app manifests, one per app, as HEY's apps install. Possibly also a manifest that declares each app or plugin to the suite. Unconfirmed |
+| R16 | Offline support that syncs and resolves differences once back online | With R14 the server cannot merge sealed data, so merging happens on the client |
+| R17 | Version history, "perhaps through something like git" | Reading: content-addressed snapshots with parent links, for files and documents at least. Whether it is git itself, a git-like signed DAG, or CRDT history is open |
+| R18 | Realtime fan-out to WebSockets through a message bus, "like aws queues or amqp queues" | Reading: a pluggable backplane between server instances. The default must need no extra service (R12: cheap and easy); AMQP and AWS SNS/SQS are adapters |
+| R20 | Server-sent events as a realtime transport; serverless hosting is an advantage | SSE is JMAP's standard push channel. The owner says AWS recently extended how long Lambda functions can run: unverified |
+| R21 | Hosting modes: "perhaps it has modes / diffrent hosting techniqes" | Reading: one codebase and one image, several hosting modes (single box, cluster, serverless), with the same handlers behind different adapters |
+| R19 | GraphQL, "because api kinda comes for free" | Reading: a GraphQL surface beside JMAP (R3), both generated from one definition of each data type. Kith's policy actions are already GraphQL-shaped. Sealed data (R14) limits what a server-side resolver can return |
+
+## Decisions the owner confirmed (2026-11-22, answering questions)
+
+| Question | Answer |
+|----------|--------|
+| What new accounts get by default | **Sealed by default.** The server stores only ciphertext. An org can switch on a visible compliance key or a hosted mode to get server-side search, compliance logging and IMAP. |
+| Licence | **Apache-2.0**, as Kith and pvlt. AGPL crates (sieve-rs, Stalwart's crates) are out; Kin writes its own Sieve engine. |
+| Git | **Commit locally as the work progresses. Never push.** |
+| Editors | **JavaScript editor islands are fine**: ProseMirror via Tiptap and PDF.js, sandboxed inside the Rust/WASM app. Everything else stays Rust/WASM, including the CRDT and sync core (yrs). |
+| Hosted service or self-hosted | **Hosted multi-tenant service first.** Customers point their domains at the operator's servers. Prioritise multi-tenancy, the operator's DNS zone (delegated records), Domain Connect, abuse handling and the serverless modes. The Docker image (R11) and Terraform (R12) still ship. |
+| How sealed | **From and Subject are sealed too.** The server sees envelope routing, sizes, dates and flags; search and previews happen on the user's devices. |
+| Recovery | **Data is gone** when every device is lost, there is no recovery kit and the org enabled no org recovery reader. Sign-up pushes a recovery kit; orgs can add a recovery reader. |
+| Kith changes | First answer: Kin carries its own crates. **Superseded minutes later: "actually can you do kith work first".** The Kith changes Kin depends on are made in the Kith repository first, in a separate worktree and branch. Never touch the main Kith checkout, which holds uncommitted work. |
+
+Clarification (the agent who asked the licence question): "Stalwart's crates are out" meant Stalwart's AGPL code. Stalwart Labs' permissively licensed libraries (mail-parser, mail-builder, mail-auth, smtp-proto, calcard; Apache-2.0 OR MIT) are compatible with Apache-2.0 and allowed.
+
+## Decisions taken without asking (the owner can overrule)
+
+- Working name: "Kin" (pairs with Kith). A rename is mechanical.
+- GitHub org CarterCole; identifiers under `com.cartertech`.

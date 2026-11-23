@@ -11,3 +11,4 @@ __pycache__/
 !*.example.tfvars
 .kin-data/
 .env
+docs/research/rfc/
