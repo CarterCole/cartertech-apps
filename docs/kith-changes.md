@@ -50,9 +50,9 @@ which supersedes the account ring of `e2ee.md`. It changes K3, K4, K5, K6, K9, K
 | K2 | `kith-core` builds for wasm32 without Cedar, with time passed in | medium | K1 | **M1 start** | **done** on `openworkplace-phase1` (see K2) |
 | K3 | Vault format v1: RFC 9180 HPKE, per-recipient wraps, receive keys, binary forms, vendored ratchet | medium–large | K2 | **M1 start** | **done** at `085ba01` (rings with a leaf per device, binary temporal key, vendored ratchet, epoch inbound keys) |
 | K4 | Signed key shares to device keys | medium | K3 | **M1 start** | **done** at `085ba01`, with device access scopes (temporary devices too) and history grants; hub storage of them is K6 |
-| K5 | Passkey RP ID at the registrable domain; no PRF | small | K1 | **before the first passkey** | untouched |
+| K5 | Passkey RP ID at the registrable domain; no PRF | small | K1 | **before the first passkey** | **done** at `831d30a` (`--rp-id` checked, `--earlier-rp-id` so existing passkeys keep theirs); live hub not reconfigured |
 | K6 | Add, remove and rotate a device from an app's origin, with optional history sync | medium | K1, K5 | M1 | partly: software joins with an `xkey`, and the CORS layer (exact paths only) to extend |
-| K7 | Resource-server conveniences in `kith-core` | small–medium | K2 | **M1 start** (K22) | untouched |
+| K7 | Resource-server conveniences in `kith-core` | small–medium | K2 | **M1 start** (K22) | **done** at `644e36b` (`@id` reasons in all three, claims mapping, `authorize_many`, newest-Cedar CI job) |
 | K8 | Limits and invitation tickets for a public hub | medium | K1 | M1 launch | partly: per-visitor limits (IPv6 /64, CloudFront) and limits on login, registration, join and email links |
 | K9 | Browser recovery, the recovery kit as a device, and device removal on the account page | medium | K6 | M1 launch | untouched |
 | K10 | A Kith hub container image | small–medium | K1 | first production release | untouched |
@@ -442,8 +442,20 @@ signs its own §5.7 records with device keys and K4 shrinks to fixing `share_wit
 
 ### K5. Passkey RP ID at the registrable domain; no PRF
 
-**Status at `ce3a519`.** Untouched. `Hub::open` does not check `rp_id` against the issuer or the origins, and §2.4 says
-nothing about PRF.
+**Status at `831d30a`.** Done on `openworkplace-phase1` (309 Rust tests, 247 JS, 238 Python). `Hub::open` refuses an
+`rp_id` that is not the issuer's host or a parent of it on a label boundary (or is a top-level name, or a parent of an IP
+address) and an origin outside the `rp_id`, naming both. Passkeys keep the RP id they were made with: login and join
+approvals check each passkey against the RP id its device records (a device that recorded none tries the current one
+and each `--earlier-rp-id`), and the login, account, phone and join pages ask the browser for passkeys of each RP id in
+turn, the one that last worked in that browser first. Assertions are still accepted only from `--origin`s, so a page on
+another host of the domain is refused unless listed. Spec §2.4 forbids `prf` and `hmac-secret`; §7.9 has the RP id
+rules. `kith hub serve` adds `http://localhost` to the default origins only when the RP id is `localhost` (it would
+otherwise refuse every production hub). Tests in `tests/signup.rs`: sign-up and sign-in at `id.example.test` with
+`rp_id = example.test`, an `app.example.test` assertion refused until listed, bad RP ids and origins refused, an old
+passkey still signing in after the RP id moves up, no page mentioning PRF. **For the live hub** (not done here): restart it
+with `--rp-id cartercole.net --earlier-rp-id accounts.cartercole.net` and the origins it serves today; check first that
+its existing passkey devices record `accounts.cartercole.net` (any that record none are covered by `--earlier-rp-id`).
+List `https://mail.cartercole.net` or `https://apps.cartercole.net` with `--origin` only when K6 or K14 needs it.
 
 **Why.** R15, the hosted-first decision, and the owner's unlock decision: passkeys only sign in and approve adding a
 device, and nothing is unlocked with PRF, since sealed data is opened by per-device keys (`requirements.md`, "How
@@ -573,9 +585,18 @@ OpenWorkplace refuses tokens whose `dev` names it, deletes its wraps and starts 
 
 ### K7. Resource-server conveniences in `kith-core`
 
-**Status at `ce3a519`.** Untouched. `Engine::new` still parses with positional ids (`policy0`), there is no
-`From<&AccessClaims>` and no `authorize_many`. Assumable roles and step-up (§4.3.1, §4.3.2) changed `Engine` around it,
-so the claims mapping must carry the assumed role and the step-up refusal.
+**Status at `644e36b`.** Done on `openworkplace-phase1` (309 Rust tests, 247 JS, 238 Python). `Engine::new` names each
+policy by its `@id` (positional when absent; a duplicate id or a template is refused) in Rust, JS and Python, and
+reasons come sorted. `impl From<&AccessClaims> for Principal` maps `sub`, `attrs` plus `aal` and `amr`, `groups`,
+`roles`, `assumed`, `act.sub` and `cap`, as JS `principalFromClaims` and Python `claims.principal()` do; `step_up` works
+from it unchanged. `Engine::authorize_many(&p, &[(action, &resource)], &ctx)` builds the principal and context once on
+group and role entities prebuilt at construction; each result equals a single call, except that a row whose request
+cannot be built is a denial with its error instead of failing the batch. JS `authorizeMany` and Python `authorize_many`
+match. Measured (release, 21 sets, 1,000 rows): 31 µs a single call, 12 µs a row batched. `authz.json` gains `reasons`
+on every top-level decision and a `batch` suite (claims as principals, a positional `policy2`, a capability refusal, an
+`entities:conflict` row), run by all three. Spec §4.1 (ids) and new §4.2.3 (claims mapping and batches, normative); CI
+job `cedar-latest` runs `kith-core`'s tests after `cargo update --recursive cedar-policy`. Not done: `dev` is not
+mapped into the principal (device scope is checked beside the decision, spec §4.6 list).
 
 **Why.** R5, R9, R10, R19. OpenWorkplace evaluates grants (K22) once per container and confirms pages of rows.
 `Engine::new` ignores `@id`, so audit reasons are `policy0`, `policy1`; there is no Rust `principalFromClaims`; every
@@ -1046,14 +1067,14 @@ Status at `ce3a519`, plus K2 (`7b27da1`), marked **done**, **partly** or **untou
    0.41, the `agent` and `rsa` notes, the dated CHANGELOG and the tag. Tag from `openworkplace-phase1` once it is
    merged to `main`, so 0.4.0 carries everything listed in the re-baseline, K2 included. The owner also switches the
    root hub to org mode (K23's prerequisite).
-2. **K5** RP ID rule and no PRF (**untouched**). Still the first thing to settle, because an RP ID can never change
-   after the first real passkey.
+2. **K5** RP ID rule and no PRF (**done** at `831d30a`). The live hub still has to be restarted with
+   `--rp-id cartercole.net --earlier-rp-id accounts.cartercole.net`; until then new passkeys keep the old RP ID.
 3. **K2** wasm32 build and key-log vectors (**done**). K3, K4, K7 and K24 now start from a crate that builds for the
    browser and has `kel.json`.
 4. **K3** vault format v1, then **K4** signed shares, device scopes and history grants (**done** at `085ba01`). The longest item left on the
    critical path, and the format must be frozen before any account stores data. `vault.json` runs on wasm32 the way
    `kel.json` does.
-5. **K7** batch authorisation and claims mapping (**untouched**); **K15** parents (**done**: `Resource.parents`,
+5. **K7** batch authorisation and claims mapping (**done** at `644e36b`); **K15** parents (**done**: `Resource.parents`,
    `related` entities and entity references are in, §4.2.1 and §4.2.2, so K15 leaves phase 1). K7 must now map the
    assumed role and keep step-up refusals (§4.3.1, §4.3.2).
 6. **K23** charters (**untouched**), then **K24** `HubSet`, `kith-feed` and the recipients cache (**untouched**).
