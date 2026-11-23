@@ -131,5 +131,5 @@ Clarification (the agent who asked the licence question): "Stalwart's crates are
 
 ## Decisions taken without asking (the owner can overrule)
 
-- Working name: "Kin" (pairs with Kith). A rename is mechanical.
+- ~~Working name: "Kin"~~. **Name chosen by the owner: "workplace it is"** (after rejecting Kin: "i hate kin"). Product: CarterTech Workplace; technical name `workplace` (crates `workplace-*`, all free on crates.io per docs/research/naming.md). Caveats from that research: Meta held a "Workplace" brand (now end of life) and Zoho sells "Zoho Workplace", so clear the trademark before launch; and a bare `_workplace-challenge` DNS label does not say whose record it is. Earlier docs still say "Kin"; they are renamed as they are next edited.
 - GitHub org CarterCole; identifiers under `com.cartertech`.
