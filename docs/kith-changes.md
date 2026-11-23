@@ -717,7 +717,19 @@ row; "errors deny" normative); `CLAUDE.md` vector table; README crates table.
 
 ### K12. Hub state in Postgres
 
-**Status at `ce3a519`.** Untouched. More in-memory state since (phone handoffs, email-link requests).
+**Status at `346092a`** (worktree `kith-openworkplace`, branch `openworkplace-phase1`). **Phase 1 done**
+(commit `346092a`). `kith_hub::store`: the queries written once over a `Db` trait (`Conn`: `exec`, `rows`, `batch`;
+each call one transaction), with `SqliteDb` (default, `hub.sqlite`) and `PgDb` (feature `postgres`, on by default,
+`postgres` 0.19, MIT/Apache-2.0; `FOR UPDATE` on read-modify-write rows; a scoped thread per transaction from async
+code). Versioned migrations in `meta.schema` (1: the hub's state, 2: `grant_entries`), under an advisory lock on
+Postgres; a newer schema is refused. `SqlGrantStore`: grant logs in the database, keyed `(org, seq)`, old
+`grants/*.json` imported once. Switch: `HubConfig::database_url`, `kith hub serve --database-url` /
+`KITH_DATABASE_URL` (`postgres://…` or `sqlite:<path>`). Tests: Postgres ones `#[ignore]`d without `KITH_TEST_POSTGRES`;
+`KITH_TEST_HUB_POSTGRES` runs every hub (and CLI) test on Postgres, a new database per hub: 336 passed against
+Postgres 17. Spec §7.9. **Left (phase 2):** key logs, hub keys, blocks and revocation chains are still files, and
+challenges, enrollments, sign-ups, joins, handoffs, grant replicas and heartbeats are in memory, so a hub is still one
+instance; no TLS to Postgres, no pool, no bounded KEL cache, locks still `unwrap()` outside the store; CI does not
+run the Postgres suite.
 
 **Why.** R20, R21, R12, and the hosted-first decision, which prioritises serverless modes. One SQLite connection
 behind a mutex, every key log in memory and re-verified at start, and in-memory challenges, sign-ups and joins mean
@@ -1021,7 +1033,19 @@ signs; OpenWorkplace trusts any hub the root has signed. Today a resource server
 
 ### K24. Verifying many hubs in `kith-core`, and a Rust feed follower
 
-**Status at `ce3a519`.** Untouched. With K2 done, `HubSet` can be written to build for wasm32 from the start.
+**Status at `1a5b102`** (worktree `kith-openworkplace`, branch `openworkplace-phase1`). **Hub set and follower done;
+recipients cache not started.** `kith_core::hubs` (feature `dag`, natively): `HubSet::new(HubSetConfig { root,
+audience, revocations_at, grant_policy (120 s), … }, root_log)`; `verify_or_discover` meets a hub from a token's `iss`
+(chain document, a revocation `Follower` per chartering org, JWKS, the tenant's KEL, the grant log with a reader
+token), with a 60 s negative cache; `verify_access_token` and `check` do no I/O and fail closed per hub
+(`charter:revoked|expired|freshness`, `freshness:grants:<level>`, `token:dev`, `token:invalid`, `hub:*`); `poll`
+follows revocations, grant logs and heartbeats and refreshes keys (300 s) and chains (3600 s); `replica`, `feeds` for
+`grants::decide`. `Transport` trait; `hubs::http::HttpTransport` (feature `http`, blocking `reqwest`, per-issuer
+routes, reader tokens). Tests: 4 offline (several hubs, a foreign root, a revoked hub, an expired charter, a stale
+hub alone) and `kith-hub/tests/hubset.rs` against three real hubs over HTTP. Spec §11.2.3.1. **Left:** event
+streams (it polls), K25's multiplexed stream, the recipients cache (device sets, receive keys, audit certs),
+`hubs.json` vectors, wasm32 (the revocation `Follower` needs `dag`), set memberships when following ops (no
+`Directory`), the `issue`-cap `kid` check, and chartered hubs putting `org` in tokens without a policy root.
 
 **Why.** OpenWorkplace serves many tenants and must verify tokens and follow revocation chains, policy roots and grant
 logs from hubs it has never seen, with no network call per request (`kith-grants.md` §11.2.3, §11.10). The Rust
