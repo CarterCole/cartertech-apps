@@ -9,6 +9,23 @@ repository.workspace = true
 [dependencies]
 kith-core.workspace = true
 serde.workspace = true
+thiserror.workspace = true
+serde_bytes = "0.11"
+serde_ipld_dagcbor = "0.7"
+ipld-core = { version = "0.4", features = ["serde"] }
+data-encoding = "2"
+sha2 = "0.10"
+# Pure Rust zstd decoding, so a browser can open compressed documents.
+ruzstd = "0.9"
+zeroize = "1"
+getrandom = "0.2"
+
+# In a browser, randomness comes from `crypto.getRandomValues`.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

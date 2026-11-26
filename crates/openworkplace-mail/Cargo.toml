@@ -6,7 +6,31 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["mail-auth"]
+# SPF, DKIM and DMARC over DNS. Without it only the offline authenticators exist.
+mail-auth = ["dep:mail-auth"]
+
 [dependencies]
+openworkplace-types.workspace = true
+openworkplace-store.workspace = true
+kith-core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+async-trait = "0.1"
+mail-parser = { version = "1", features = ["full_encoding"] }
+mail-auth = { version = "0.16", optional = true, default-features = false, features = ["rust-crypto", "dns-hickory"] }
+serde_bytes = "0.11"
+sha2 = "0.10"
+zeroize = "1"
+zstd = "0.13"
+
+[dev-dependencies]
+data-encoding = "2"
+tokio = { workspace = true, features = ["test-util"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [lints]
 workspace = true
