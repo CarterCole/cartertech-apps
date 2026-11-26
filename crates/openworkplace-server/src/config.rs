@@ -1,0 +1,319 @@
+//! Settings, all from the environment so that a container needs no config file. Secrets
+//! come from files (`*_FILE`, for Docker and Kubernetes secrets). Errors name a variable
+//! and never its value.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use openworkplace_types::address::is_domain;
+use zeroize::Zeroizing;
+
+use crate::error::Error;
+
+const DATABASE_URL: &str = "OPENWORKPLACE_DATABASE_URL";
+
+/// A source of settings: the process environment, or a map in tests.
+pub struct Env(HashMap<String, String>);
+
+fn bad(text: impl Into<String>) -> Error {
+    Error::Config(text.into())
+}
+
+/// Whether a Postgres URL carries a password, in the authority or as a parameter.
+fn url_has_password(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let (location, query) = rest.split_once('?').unwrap_or((rest, ""));
+    // An unescaped `/` or `@` in a password must not hide it, so the user information
+    // is everything before the last `@`.
+    let in_authority = location
+        .rsplit_once('@')
+        .is_some_and(|(user, _)| user.contains(':'));
+    in_authority
+        || query
+            .split('&')
+            .any(|p| p.split('=').next() == Some("password"))
+}
+
+impl Env {
+    /// The process environment.
+    pub fn from_process() -> Self {
+        Env(std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect())
+    }
+
+    /// A fixed set.
+    #[cfg(test)]
+    pub fn from_pairs(pairs: &[(&str, &str)]) -> Self {
+        Env(pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect())
+    }
+
+    /// A setting. An empty value counts as unset.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0
+            .get(name)
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+    }
+
+    /// A boolean: exactly `0`, `false`, `1` or `true`.
+    fn flag(&self, name: &str) -> Result<bool, Error> {
+        match self.get(name) {
+            None | Some("0" | "false") => Ok(false),
+            Some("1" | "true") => Ok(true),
+            Some(_) => Err(bad(format!("{name} must be true or false"))),
+        }
+    }
+
+    fn address(&self, name: &str, default: &str) -> Result<SocketAddr, Error> {
+        self.get(name)
+            .unwrap_or(default)
+            .parse()
+            .map_err(|_| bad(format!("{name} must be an IP address and a port")))
+    }
+
+    /// This server's host name.
+    pub fn hostname(&self) -> Result<String, Error> {
+        let name = self.get("OPENWORKPLACE_HOSTNAME").unwrap_or("localhost");
+        // The name goes into protocol lines and header fields.
+        if !is_domain(name) {
+            return Err(bad("OPENWORKPLACE_HOSTNAME must be a host name"));
+        }
+        Ok(name.to_ascii_lowercase())
+    }
+
+    /// The Postgres URL: from `*_FILE`, or from the variable if it holds no password,
+    /// which would show in the process environment and in `docker inspect`.
+    pub fn database_url(&self) -> Result<Zeroizing<String>, Error> {
+        let file = format!("{DATABASE_URL}_FILE");
+        if let Some(path) = self.get(&file) {
+            let text = Zeroizing::new(
+                std::fs::read_to_string(path)
+                    .map_err(|e| bad(format!("{file}: cannot read the file: {}", e.kind())))?,
+            );
+            let text = Zeroizing::new(text.trim_end_matches(['\n', '\r']).to_owned());
+            if text.is_empty() {
+                return Err(bad(format!("{file}: the file is empty")));
+            }
+            return Ok(text);
+        }
+        match self.get(DATABASE_URL) {
+            None => Err(bad(format!("{file} is required"))),
+            Some(url) if url_has_password(url) => Err(bad(format!(
+                "{DATABASE_URL} holds a password; put the URL in a file and set {file}"
+            ))),
+            Some(url) => Ok(Zeroizing::new(url.to_owned())),
+        }
+    }
+
+    /// The directory of the blob store.
+    pub fn blob_dir(&self) -> Result<PathBuf, Error> {
+        self.get("OPENWORKPLACE_BLOB_DIR")
+            .map(PathBuf::from)
+            .ok_or_else(|| bad("OPENWORKPLACE_BLOB_DIR is required"))
+    }
+}
+
+/// How senders are authenticated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SenderAuth {
+    /// SPF, DKIM and DMARC over DNS.
+    Dns,
+    /// Nothing is checked.
+    None,
+}
+
+/// Everything `serve` needs.
+pub struct ServeConfig {
+    /// The Postgres URL. Holds a password, so it is never printed.
+    pub database_url: Zeroizing<String>,
+    /// The blob directory.
+    pub blob_dir: PathBuf,
+    /// This server's name.
+    pub hostname: String,
+    /// The SMTP listener.
+    pub smtp_listen: SocketAddr,
+    /// The health listener, on loopback.
+    pub http_listen: SocketAddr,
+    /// Sender authentication.
+    pub auth: SenderAuth,
+    /// Between sweeps of abandoned blobs.
+    pub sweep_interval: Duration,
+}
+
+impl fmt::Debug for ServeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServeConfig")
+            .field("hostname", &self.hostname)
+            .field("smtp_listen", &self.smtp_listen)
+            .field("http_listen", &self.http_listen)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether only this machine can reach the address.
+pub fn is_loopback(address: SocketAddr) -> bool {
+    address.ip().to_canonical().is_loopback()
+}
+
+impl ServeConfig {
+    /// Read and check the settings.
+    pub fn read(env: &Env) -> Result<Self, Error> {
+        let smtp_listen = env.address("OPENWORKPLACE_SMTP_LISTEN", "127.0.0.1:2525")?;
+        let public = env.flag("OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC")?;
+        if !is_loopback(smtp_listen) && !public {
+            return Err(bad(
+                "OPENWORKPLACE_SMTP_LISTEN is not a loopback address and SMTP has no STARTTLS \
+                 yet; set OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC=true to accept mail in \
+                 plaintext from the network",
+            ));
+        }
+        let http_listen = env.address("OPENWORKPLACE_HTTP_LISTEN", "127.0.0.1:8080")?;
+        if !is_loopback(http_listen) {
+            return Err(bad("OPENWORKPLACE_HTTP_LISTEN must be a loopback address"));
+        }
+        let auth = match env.get("OPENWORKPLACE_SMTP_AUTH").unwrap_or("dns") {
+            "dns" => SenderAuth::Dns,
+            "none" => SenderAuth::None,
+            _ => return Err(bad("OPENWORKPLACE_SMTP_AUTH must be dns or none")),
+        };
+        let seconds = env
+            .get("OPENWORKPLACE_SWEEP_INTERVAL_SECS")
+            .unwrap_or("3600")
+            .parse::<u64>()
+            .ok()
+            .filter(|s| (1..=31_536_000).contains(s))
+            .ok_or_else(|| {
+                bad("OPENWORKPLACE_SWEEP_INTERVAL_SECS must be a number of seconds, at least 1")
+            })?;
+        Ok(ServeConfig {
+            database_url: env.database_url()?,
+            blob_dir: env.blob_dir()?,
+            hostname: env.hostname()?,
+            smtp_listen,
+            http_listen,
+            auth,
+            sweep_interval: Duration::from_secs(seconds),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: [(&str, &str); 2] = [
+        ("OPENWORKPLACE_DATABASE_URL", "postgres://localhost/ow"),
+        ("OPENWORKPLACE_BLOB_DIR", "/var/lib/ow"),
+    ];
+
+    fn with(extra: &[(&str, &str)]) -> Result<ServeConfig, Error> {
+        ServeConfig::read(&Env::from_pairs(&[&BASE[..], extra].concat()))
+    }
+
+    fn refusal(extra: &[(&str, &str)]) -> String {
+        with(extra).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn the_defaults_listen_on_loopback_and_authenticate_over_dns() {
+        let c = with(&[]).unwrap();
+        assert_eq!(c.smtp_listen.to_string(), "127.0.0.1:2525");
+        assert_eq!(c.http_listen.to_string(), "127.0.0.1:8080");
+        assert_eq!(c.auth, SenderAuth::Dns);
+        assert_eq!(c.hostname, "localhost");
+        assert!(with(&[("OPENWORKPLACE_SMTP_LISTEN", "[::1]:25")]).is_ok());
+    }
+
+    #[test]
+    fn smtp_leaves_loopback_only_when_a_setting_says_so() {
+        for address in ["0.0.0.0:25", "[::]:25", "192.0.2.1:25"] {
+            let listen = ("OPENWORKPLACE_SMTP_LISTEN", address);
+            let text = refusal(&[listen]);
+            assert!(text.contains("OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC"));
+            assert!(
+                refusal(&[
+                    listen,
+                    ("OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC", "false")
+                ])
+                .contains("STARTTLS")
+            );
+            assert!(
+                with(&[
+                    listen,
+                    ("OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC", "true")
+                ])
+                .is_ok()
+            );
+        }
+        assert!(
+            refusal(&[("OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC", "yes")])
+                .contains("true or false")
+        );
+    }
+
+    #[test]
+    fn the_health_endpoint_stays_on_loopback() {
+        let text = refusal(&[
+            ("OPENWORKPLACE_HTTP_LISTEN", "0.0.0.0:8080"),
+            ("OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC", "true"),
+        ]);
+        assert!(text.contains("OPENWORKPLACE_HTTP_LISTEN"));
+    }
+
+    #[test]
+    fn unusable_values_are_refused() {
+        for (name, value) in [
+            ("OPENWORKPLACE_SMTP_LISTEN", "localhost:25"),
+            ("OPENWORKPLACE_SMTP_AUTH", "off"),
+            ("OPENWORKPLACE_SWEEP_INTERVAL_SECS", "0"),
+            ("OPENWORKPLACE_HOSTNAME", "mx\r\nX: y"),
+        ] {
+            assert!(refusal(&[(name, value)]).contains(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_password_comes_only_from_a_file_and_never_shows() {
+        for url in [
+            "postgres://ow:hunter2secret@localhost/ow",
+            "postgres://ow:hunter2/se@cret@localhost/ow",
+            "postgres://localhost/ow?password=hunter2secret",
+        ] {
+            let env = Env::from_pairs(&[("OPENWORKPLACE_DATABASE_URL", url)]);
+            let text = env.database_url().unwrap_err().to_string();
+            assert!(text.contains("OPENWORKPLACE_DATABASE_URL_FILE"), "{url}");
+            assert!(!text.contains("hunter2"));
+        }
+        assert!(!url_has_password("postgres://ow@localhost:5432/ow"));
+
+        let path = std::env::temp_dir().join(format!("ow-url-{}", std::process::id()));
+        std::fs::write(&path, "postgres://ow:hunter2secret@localhost/ow\n").unwrap();
+        let file = path.to_str().unwrap();
+        let c = ServeConfig::read(&Env::from_pairs(&[
+            ("OPENWORKPLACE_DATABASE_URL_FILE", file),
+            ("OPENWORKPLACE_BLOB_DIR", "/var/lib/ow"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            c.database_url.as_str(),
+            "postgres://ow:hunter2secret@localhost/ow"
+        );
+        assert!(!format!("{c:?}").contains("hunter2"));
+        std::fs::write(&path, "\n").unwrap();
+        let env = Env::from_pairs(&[("OPENWORKPLACE_DATABASE_URL_FILE", file)]);
+        assert!(
+            env.database_url()
+                .unwrap_err()
+                .to_string()
+                .contains("empty")
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+}

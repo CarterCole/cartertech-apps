@@ -11,6 +11,24 @@ name = "openworkplace"
 path = "src/main.rs"
 
 [dependencies]
+openworkplace-types.workspace = true
+openworkplace-store.workspace = true
+openworkplace-mail.workspace = true
+openworkplace-dns.workspace = true
+openworkplace-sanitizer.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+clap = { version = "4", features = ["derive"] }
+data-encoding = "2"
+mail-parser = { version = "1", features = ["full_encoding"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = "1"
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

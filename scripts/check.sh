@@ -7,3 +7,9 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo check --target wasm32-unknown-unknown -p openworkplace-types -p openworkplace-sanitizer
+# The end-to-end test needs Docker for its throwaway Postgres.
+if docker info >/dev/null 2>&1; then
+  scripts/smoke.sh
+else
+  echo "skipped scripts/smoke.sh: Docker is not available" >&2
+fi
