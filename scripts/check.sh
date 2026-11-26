@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Everything a change must pass. Database tests run when OPENWORKPLACE_TEST_DATABASE_URL is set
+# (scripts/test-db.sh start, then export OPENWORKPLACE_TEST_DATABASE_URL=$(scripts/test-db.sh url)).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo check --target wasm32-unknown-unknown -p openworkplace-types -p openworkplace-sanitizer

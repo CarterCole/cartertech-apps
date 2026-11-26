@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+repository = "https://github.com/CarterCole/openworkplace"
+
+[workspace.dependencies]
+# Kith's openworkplace-phase1 branch, from the local worktree until it is pushed and tagged
+# (docs/design.md, "Kith dependency").
+kith-core = { path = "../../kith-openworkplace/crates/kith-core", default-features = false }
+openworkplace-types = { path = "crates/openworkplace-types" }
+openworkplace-sanitizer = { path = "crates/openworkplace-sanitizer" }
+openworkplace-dns = { path = "crates/openworkplace-dns" }
+openworkplace-store = { path = "crates/openworkplace-store" }
+openworkplace-mail = { path = "crates/openworkplace-mail" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "signal", "fs", "sync"] }
+tracing = "0.1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+dbg_macro = "deny"
+panic = "deny"
+todo = "deny"
+
+[profile.release]
+overflow-checks = true
