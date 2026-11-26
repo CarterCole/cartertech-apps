@@ -19,7 +19,7 @@ use openworkplace_types::vault::hpke::X25519Secret;
 use openworkplace_types::vault::wrap::KeyId;
 use openworkplace_types::{AccountId, EmailId};
 
-use crate::admin::store;
+use crate::admin::account_store;
 use crate::config::Env;
 use crate::error::Error;
 use crate::{device, terminal};
@@ -66,16 +66,16 @@ pub async fn list(
     out: &mut impl Write,
 ) -> Result<(), Error> {
     let device = device::load(key_file)?;
-    let store = store(env).await?;
+    let (store, scope) = account_store(env, account).await?;
     let query = MessageQuery {
         mailbox: None,
         before,
         limit,
     };
-    let records = store.messages(account, query).await?;
+    let records = store.messages(scope, query).await?;
     let objects: Vec<_> = records.iter().map(|r| r.summary.object_id).collect();
     let wraps = store
-        .wraps(account, &objects, Some(KeyId::of(&device.public())))
+        .wraps(scope, &objects, Some(KeyId::of(&device.public())))
         .await?;
     let mut failed = 0u32;
     for record in &records {
@@ -317,8 +317,8 @@ pub async fn show(
         ));
     }
     let blobs = DirBlobStore::open(blob_dir)?;
-    let store = store(env).await?;
-    let opened = open_message(&store, &blobs, account, id, &device).await?;
+    let (store, scope) = account_store(env, account).await?;
+    let opened = open_message(&store, &blobs, scope, id, &device).await?;
     let view = view(&opened.raw, &opened.record.delivered_to)?;
     out.write_all(render(&opened.record, &view).as_bytes())?;
     if let Some(path) = html {

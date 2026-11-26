@@ -20,6 +20,8 @@ use crate::error::Error;
 use crate::hub;
 
 const DATABASE_URL: &str = "OPENWORKPLACE_DATABASE_URL";
+const OWNER_URL: &str = "OPENWORKPLACE_DATABASE_OWNER_URL";
+const RUNTIME_ROLE: &str = "OPENWORKPLACE_DATABASE_RUNTIME_ROLE";
 const BINDING_KEY_FILE: &str = "OPENWORKPLACE_BINDING_KEY_FILE";
 const HUB_URL: &str = "OPENWORKPLACE_KITH_HUB_URL";
 const MAX_AGE: &str = "OPENWORKPLACE_KEY_LOG_MAX_AGE_SECS";
@@ -100,10 +102,26 @@ impl Env {
         Ok(name.to_ascii_lowercase())
     }
 
-    /// The Postgres URL: from `*_FILE`, or from the variable if it holds no password,
-    /// which would show in the process environment and in `docker inspect`.
+    /// The Postgres URL of the restricted role the application runs as.
     pub fn database_url(&self) -> Result<Zeroizing<String>, Error> {
-        let file = format!("{DATABASE_URL}_FILE");
+        self.postgres_url(DATABASE_URL)
+    }
+
+    /// The Postgres URL of the role that owns the schema, which only `migrate` reads.
+    pub fn database_owner_url(&self) -> Result<Zeroizing<String>, Error> {
+        self.postgres_url(OWNER_URL)
+    }
+
+    /// The runtime role `migrate` grants to, if named; otherwise the one the runtime
+    /// URL connects as.
+    pub fn runtime_role(&self) -> Option<&str> {
+        self.get(RUNTIME_ROLE)
+    }
+
+    /// A Postgres URL: from `*_FILE`, or from the variable if it holds no password,
+    /// which would show in the process environment and in `docker inspect`.
+    fn postgres_url(&self, name: &str) -> Result<Zeroizing<String>, Error> {
+        let file = format!("{name}_FILE");
         if let Some(path) = self.get(&file) {
             let text = Zeroizing::new(
                 std::fs::read_to_string(path)
@@ -115,10 +133,10 @@ impl Env {
             }
             return Ok(text);
         }
-        match self.get(DATABASE_URL) {
+        match self.get(name) {
             None => Err(bad(format!("{file} is required"))),
             Some(url) if url_has_password(url) => Err(bad(format!(
-                "{DATABASE_URL} holds a password; put the URL in a file and set {file}"
+                "{name} holds a password; put the URL in a file and set {file}"
             ))),
             Some(url) => Ok(Zeroizing::new(url.to_owned())),
         }
@@ -506,6 +524,20 @@ mod tests {
         assert!(e.contains("64 lower-case hex"), "{e}");
         assert!(!e.contains("secretmarker"));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_owner_url_is_a_setting_of_its_own_with_the_same_rules() {
+        let env = Env::from_pairs(&BASE);
+        let e = env.database_owner_url().unwrap_err().to_string();
+        assert!(e.contains("OPENWORKPLACE_DATABASE_OWNER_URL_FILE"), "{e}");
+        let env = Env::from_pairs(&[(OWNER_URL, "postgres://ow:hunter2secret@localhost/ow")]);
+        let e = env.database_owner_url().unwrap_err().to_string();
+        assert!(e.contains("OPENWORKPLACE_DATABASE_OWNER_URL_FILE"), "{e}");
+        assert!(!e.contains("hunter2"));
+        let env = Env::from_pairs(&[(OWNER_URL, "postgres://ow@localhost/ow")]);
+        assert!(env.database_owner_url().is_ok());
+        assert!(env.database_url().is_err());
     }
 
     #[test]

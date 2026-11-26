@@ -7,7 +7,7 @@ use serde_bytes::ByteBuf;
 
 use crate::Result;
 use crate::blob::BlobId;
-use crate::ids::{AccountId, EmailId, MailboxId, ObjectId, TenantId, ThreadId};
+use crate::ids::{AccountId, AccountScope, EmailId, MailboxId, ObjectId, TenantId, ThreadId};
 use crate::mail::Verdict;
 use crate::vault::wrap::KeyId;
 
@@ -21,6 +21,16 @@ pub struct Account {
     pub tenant: TenantId,
     /// The change counter: one more for every write to the account.
     pub modseq: u64,
+}
+
+impl Account {
+    /// The account with its tenant.
+    pub fn scope(&self) -> AccountScope {
+        AccountScope {
+            tenant: self.tenant,
+            account: self.id,
+        }
+    }
 }
 
 /// A mailbox's JMAP role.

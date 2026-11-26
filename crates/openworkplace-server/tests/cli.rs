@@ -68,6 +68,9 @@ fn usage_errors_exit_2_and_a_missing_setting_is_named() {
     let missing = run(&["tenant", "create"], &[]);
     assert_eq!(missing.status.code(), Some(1));
     assert!(text(&missing.stderr).contains("OPENWORKPLACE_DATABASE_URL_FILE"));
+    let missing = run(&["migrate"], &[]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(text(&missing.stderr).contains("OPENWORKPLACE_DATABASE_OWNER_URL_FILE"));
 }
 
 #[test]

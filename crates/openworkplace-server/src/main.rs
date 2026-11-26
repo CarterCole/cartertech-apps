@@ -38,8 +38,15 @@ use crate::error::Error;
 /// Settings help shown under `--help`.
 const SETTINGS: &str = "\
 Settings come from the environment:
-  OPENWORKPLACE_DATABASE_URL_FILE   file holding the Postgres URL (OPENWORKPLACE_DATABASE_URL
-                                    is accepted only for a URL without a password)
+  OPENWORKPLACE_DATABASE_URL_FILE   file holding the Postgres URL of the restricted
+                                    runtime role (OPENWORKPLACE_DATABASE_URL is accepted
+                                    only for a URL without a password)
+  OPENWORKPLACE_DATABASE_OWNER_URL_FILE
+                                    file holding the Postgres URL of the schema's owner,
+                                    directly to the database (migrate only)
+  OPENWORKPLACE_DATABASE_RUNTIME_ROLE
+                                    the role migrate grants to (the one the runtime URL
+                                    connects as)
   OPENWORKPLACE_BLOB_DIR            directory of sealed raw messages (serve, mail)
   OPENWORKPLACE_BINDING_KEY_FILE    secret binding accounts to identities and addresses to
                                     accounts (serve, address, identity, device add)
@@ -77,6 +84,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Bring the database schema up to date, as its owner, and give the runtime role
+    /// its privileges. Run this before serve, and again after an upgrade.
+    Migrate,
     /// Run the SMTP receiver and the health endpoint.
     Serve,
     /// Tenants.
@@ -272,6 +282,7 @@ enum DnsCommand {
 async fn run(command: Command, env: &Env) -> Result<ExitCode, Error> {
     let mut out = std::io::stdout().lock();
     match command {
+        Command::Migrate => admin::migrate(env, &mut out).await?,
         Command::Serve => serve::run(env).await?,
         Command::Tenant(TenantCommand::Create) => admin::create_tenant(env, &mut out).await?,
         Command::Account(AccountCommand::Create { tenant }) => {
@@ -357,6 +368,7 @@ mod tests {
         let account = AccountId([3; 16]).to_string();
         let id = EmailId(7).to_string();
         for line in [
+            vec!["migrate"],
             vec!["serve"],
             vec!["tenant", "create"],
             vec!["device", "new", "key"],

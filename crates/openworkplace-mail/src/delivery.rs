@@ -10,7 +10,7 @@ use openworkplace_types::mail::{Arrival, Client, Recipient};
 use openworkplace_types::meta::{RawObject, Role, SealedPart};
 use openworkplace_types::seal::{self, PartKind, Sealed};
 use openworkplace_types::{
-    AccountId, BlobId, EmailAddress, EmailId, MailboxId, ObjectId, TenantId,
+    AccountId, AccountScope, BlobId, EmailAddress, EmailId, MailboxId, ObjectId, TenantId,
 };
 use serde_bytes::ByteBuf;
 use zeroize::Zeroizing;
@@ -82,6 +82,15 @@ struct Target {
     tenant: TenantId,
     /// Its envelope recipients, in order.
     recipients: Vec<(EmailAddress, Resolved)>,
+}
+
+impl Target {
+    fn scope(&self) -> AccountScope {
+        AccountScope {
+            tenant: self.tenant,
+            account: self.account,
+        }
+    }
 }
 
 fn unavailable() -> Reply {
@@ -302,7 +311,7 @@ impl MailService {
     async fn mailboxes(&self, target: &Target, junk: bool) -> Result<Vec<MailboxId>, Reply> {
         let boxes = self
             .store
-            .mailboxes(target.account)
+            .mailboxes(target.scope())
             .await
             .map_err(store_failed)?;
         let role = |role| {
@@ -413,13 +422,15 @@ impl MailService {
             .and_then(|d| i64::try_from(d.as_millis()).ok())
             .ok_or_else(unavailable)?;
 
+        // One tenant for all of them: `targets` refuses a second.
+        let tenant = targets.first().map(|t| t.tenant).ok_or_else(unavailable)?;
         let mut messages = Vec::with_capacity(targets.len());
         let mut used = Vec::with_capacity(targets.len());
         for target in &targets {
             // Verified now, whatever RCPT found.
             let recipients = self
                 .directory
-                .recipients(target.account)
+                .recipients(target.scope())
                 .await
                 .map_err(|e| keys_failed(target.account, &e))?;
             used.push(recipients.clone());
@@ -492,7 +503,7 @@ impl MailService {
             // Intent, then bytes; the references come last, for all accounts at once.
             let object = prepared.message.raw.object_id;
             self.store
-                .reserve_objects(&[(target.account, object)])
+                .reserve_objects(tenant, &[(target.account, object)])
                 .await
                 .map_err(store_failed)?;
             self.blobs
@@ -506,7 +517,7 @@ impl MailService {
         }
         let committed = self
             .store
-            .commit_delivery(&messages)
+            .commit_delivery(tenant, &messages)
             .await
             .map_err(store_failed)?;
         tracing::info!(
@@ -544,7 +555,7 @@ impl Backend for MailService {
                 return Ok(RecipientCheck::Refused(no_key()));
             }
             Ok::<_, openworkplace_store::Error>(
-                match self.directory.recipients(route.account).await {
+                match self.directory.recipients(route.scope()).await {
                     Ok(_) => RecipientCheck::Accepted {
                         group: route.tenant.0,
                     },

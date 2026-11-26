@@ -43,6 +43,7 @@ mailboxes through Kith grants, outbound mail).
 | API | JMAP. Sealed accounts use a vendor capability (`https://apps.cartercole.net/ns/jmap/sealed`) rather than `urn:ietf:params:jmap:mail`. |
 | Remote content | Never loaded by the server or by rendering. Approval and a proxy come with the web client. |
 | Storage | Postgres 17 or later; blobs in a directory by default, S3-compatible as an option. |
+| Tenants | A hosted multi-tenant service: forced row-level security under a restricted runtime role (see "Tenant isolation"). |
 | Naming | Crates `openworkplace-*`, settings `OPENWORKPLACE_*`, DNS labels `_openworkplace-challenge` and `openworkplace-r1`, `-r2`, `-e1`, `-e2` DKIM selectors. |
 | Style | Rust 2024, `unsafe` forbidden, no `unwrap`, `expect`, indexing or `panic` outside tests, errors are enums with stable codes, settings from the environment with `*_FILE` secrets. |
 
@@ -90,6 +91,90 @@ whose keys read an account's mail, so check the DID with its owner.
 
 Addresses made before migration `0002` have no binding and defer mail until `address add`
 is run for them again; keys registered before it are dropped.
+
+## Tenant isolation
+
+Row-level security is the backstop against a query that forgets its tenant (`storage.md`
+sections 7.6 and 8.6). It is not the permission model, which is Kith's.
+
+### In the database (migration `0003`)
+
+- Every table of tenant data has the tenant's number (`tenant` itself is keyed on its id),
+  `ENABLE` and `FORCE ROW LEVEL SECURITY`, and one policy, `tenant_isolation`, for reading
+  and writing.
+- The policy reads the setting `openworkplace.tenant` (the tenant's UUID). Unset or empty
+  names no tenant: nothing is seen, nothing is written. Anything that is not a UUID is an
+  error.
+- The store begins every transaction with `BEGIN; SET LOCAL openworkplace.tenant = '…'`,
+  reads included, so no session state is left for a transaction pooler to give to someone
+  else. Queries still name the tenant themselves.
+- Foreign keys are checked without the policies (Postgres does so); they all include the
+  tenant, except `account.tenant_no`, which the policy covers.
+
+### In the code
+
+`Store` methods take the tenant: a `TenantId`, or an `AccountScope` (tenant and account),
+so a call without one does not compile. An account that is not the named tenant's does not
+exist. The few things done without a tenant are the trait `CrossTenant`:
+
+| Need | Path | Gives out |
+|---|---|---|
+| SMTP: where an address delivers | `openworkplace_route(address)` | for that exact address: tenant, account, address mailbox, whether Inbox too, binding tag |
+| SMTP: whether a domain is hosted | `openworkplace_hosts_domain(domain)` | yes or no |
+| Admin commands, which name an account | `openworkplace_account_tenant(account)` | its tenant |
+| Blob sweep | `openworkplace_claim_abandoned_objects(age, n)` | tenant and object id of abandoned reservations, which it marks; at most 1000 |
+| Creating a tenant | an insert under the new tenant's own name | nothing |
+
+The four functions are `SECURITY DEFINER`, owned by the migrating role, with
+`search_path = pg_catalog, pg_temp`, bodies bound to their tables when created, and no
+`EXECUTE` for `PUBLIC`. `FORCE` binds their owner too, so that role alone has extra
+policies: read `tenant`, `account`, `address` and `object`, and move an object that is not
+live to `deleting`. The sweeper then drops each row in a transaction of that row's tenant.
+
+This replaces the "maintenance role with `BYPASSRLS`" of `storage.md` section 7.6: no
+connection bypasses the policies, and a managed Postgres without superuser or `BYPASSRLS`
+will do.
+
+### Two roles
+
+| Role | Used by | Setting | May |
+|---|---|---|---|
+| Owner | `openworkplace migrate` only | `OPENWORKPLACE_DATABASE_OWNER_URL_FILE` | own the tables; needs neither superuser nor `BYPASSRLS` |
+| Runtime | `serve` and every other command | `OPENWORKPLACE_DATABASE_URL_FILE` | only what the store uses (listed in `openworkplace-store/src/isolation.rs`) |
+
+The operator creates both roles. `migrate` applies the migrations and grants the runtime
+role (named by `OPENWORKPLACE_DATABASE_RUNTIME_ROLE`, else whoever the runtime URL
+connects as) its privileges, revoking others on these tables. It refuses a runtime role
+that is the owner, a member of it or a superuser. Run it before `serve` and after every
+upgrade; `serve` no longer migrates. It holds a session lock, so give it a direct
+connection, not a transaction pooler's.
+
+`serve` and the admin commands refuse to start (`unsafe_database`) if the runtime role is
+or can become a superuser or a role with `BYPASSRLS`, `REPLICATION`, `CREATEROLE` or access
+to the server's files or programs; owns a table or its schema, or is a member of the role
+that does; may `TRUNCATE` a table; has a second permissive policy applying to it; or if a
+table with a `tenant_no` does not force row-level security, or the schema is behind.
+`/readyz` repeats the check: `"isolation": false` and `503`.
+
+### What it does not protect against
+
+The runtime role chooses the setting. A compromised server process, or SQL injection,
+can name any tenant it knows, call the four functions, and so reach every tenant's rows
+within the role's privileges. Unique indexes span tenants, so the role can learn that an
+address is taken. Role attributes and policies are what is checked, not the text of
+`tenant_isolation`.
+
+### For later migrations and operations
+
+- A new table of tenant data needs `tenant_no`, both `ALTER TABLE` statements, the policy,
+  and its privileges in `isolation.rs`. Tests and the start-up check catch a missing one.
+- The owner is bound by the policies: a migration that changes data sees **no rows** unless
+  the owner is a superuser. It must lift `FORCE` for its tables and restore it in the same
+  transaction, or work tenant by tenant.
+- The same holds for backups: `pg_dump` as the owner fails; use a superuser or a dedicated
+  backup role with `BYPASSRLS`, which the application never uses.
+- The definer policies name the owner at the time of `0003`. Moving ownership to another
+  role means moving them too.
 
 ## SMTP listener
 
@@ -157,7 +242,10 @@ it too.
   per-hour limits across sessions.
 - **TLS** is opportunistic only: no MTA-STS or DANE publication is served, no implicit-TLS
   or submission ports, one certificate for every name.
-- S3, tenant row-level security and threading are not built.
+- **Tenant isolation** is not yet tested behind a real transaction pooler (PgBouncer must
+  allow protocol-level prepared statements, `max_prepared_statements`); there are no
+  per-tenant limits or `statement_timeout`.
+- S3 and threading are not built.
 
 ## Status
 

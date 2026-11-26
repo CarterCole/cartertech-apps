@@ -19,8 +19,8 @@ use async_trait::async_trait;
 use common::{Db, Holder, Person, now, public};
 use kith_core::kel::Event;
 use openworkplace_mail::{BindingKey, Directory, DirectoryError, LogSource};
-use openworkplace_store::Store;
-use openworkplace_types::AccountId;
+use openworkplace_store::{CrossTenant, Store};
+use openworkplace_types::AccountScope;
 use openworkplace_types::vault::ExchangeKey;
 use openworkplace_types::vault::rkey::ReceiveKey;
 
@@ -34,14 +34,14 @@ fn directory(db: &Db) -> Directory {
     Directory::new(Arc::new(db.store.clone()), binding())
 }
 
-async fn account(db: &Db) -> AccountId {
+async fn account(db: &Db) -> AccountScope {
     let tenant = db.store.create_tenant().await.unwrap();
-    db.store.create_account(tenant).await.unwrap().id
+    db.store.create_account(tenant).await.unwrap().scope()
 }
 
 /// An account bound to a new identity with one signing device and its record.
 struct Bound {
-    account: AccountId,
+    account: AccountScope,
     person: Person,
     phone: Holder,
     key: ExchangeKey,
@@ -69,7 +69,7 @@ async fn bound(db: &Db, d: &Directory) -> Bound {
     }
 }
 
-async fn keys(d: &Directory, account: AccountId) -> Result<BTreeSet<[u8; 32]>, String> {
+async fn keys(d: &Directory, account: AccountScope) -> Result<BTreeSet<[u8; 32]>, String> {
     d.recipients(account)
         .await
         .map(|r| r.keys.iter().map(|k| k.key).collect())
@@ -80,7 +80,7 @@ fn set(keys: &[&ExchangeKey]) -> BTreeSet<[u8; 32]> {
     keys.iter().map(|k| public(k)).collect()
 }
 
-async fn refused(d: &Directory, account: AccountId, record: ReceiveKey, why: &str) {
+async fn refused(d: &Directory, account: AccountScope, record: ReceiveKey, why: &str) {
     let e = d.register(account, &[record]).await.unwrap_err();
     assert!(matches!(e, DirectoryError::Refused(_)), "{why}: {e}");
     assert!(e.to_string().contains(why), "{why}: {e}");

@@ -1,5 +1,6 @@
-//! `serve`: migrate, receive mail, sweep abandoned blobs, answer health checks, and stop
-//! cleanly.
+//! `serve`: check that the database role cannot cross tenants, receive mail, sweep
+//! abandoned blobs, answer health checks, and stop cleanly. `migrate` prepares the
+//! database; this process never holds its owner's credentials.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use openworkplace_mail::{
     Authenticator, Directory, MailConfig, MailService, NoAuthentication, SmtpConfig, SmtpServer,
     TlsCertificate,
 };
-use openworkplace_store::{BlobStore, DirBlobStore, PENDING_GRACE, PgStore, Store, sweep};
+use openworkplace_store::{BlobStore, CrossTenant, DirBlobStore, PENDING_GRACE, PgStore, sweep};
 use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -44,6 +45,9 @@ struct Health {
 struct Readiness {
     database: bool,
     blobs: bool,
+    /// Whether row-level security still binds the database role. False too when the
+    /// database does not answer.
+    isolation: bool,
     /// Whether SMTP offers STARTTLS. Not a dependency: it does not change the status.
     starttls: bool,
 }
@@ -55,7 +59,17 @@ async fn readyz(State(health): State<Health>) -> (StatusCode, Json<Readiness>) {
     let blobs = tokio::fs::metadata(&health.blob_dir)
         .await
         .is_ok_and(|m| m.is_dir());
-    let status = if database && blobs {
+    let isolation = match tokio::time::timeout(PROBE_TIMEOUT, health.store.verify_isolation()).await
+    {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            // Role and table names, nothing secret.
+            tracing::error!(code = e.code(), "tenant isolation check failed: {e}");
+            false
+        }
+        Err(_) => false,
+    };
+    let status = if database && blobs && isolation {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
@@ -63,6 +77,7 @@ async fn readyz(State(health): State<Health>) -> (StatusCode, Json<Readiness>) {
     let body = Readiness {
         database,
         blobs,
+        isolation,
         starttls: health.starttls,
     };
     (status, Json(body))
@@ -214,7 +229,8 @@ pub async fn run(env: &Env) -> Result<(), Error> {
     let hangups = Hangups::new().map_err(no_signals)?;
 
     let store = PgStore::connect(&config.database_url, CONNECTIONS).await?;
-    store.migrate().await?;
+    // Refuse to receive a byte as a role that could read or write across tenants.
+    store.verify_isolation().await?;
     let blobs = DirBlobStore::open(&config.blob_dir)?;
     if config.hub.is_none() {
         tracing::warn!(

@@ -26,13 +26,15 @@ use openworkplace_mail::{
     MailConfig, MailService, NoAuthentication, OpenError, SmtpConfig, SmtpServer, TlsCertificate,
     open_message, open_summary,
 };
-use openworkplace_store::{BlobStore, DirBlobStore, MessageQuery, PgStore, Store, sweep};
+use openworkplace_store::{
+    BlobStore, CrossTenant, DirBlobStore, MessageQuery, PgStore, Store, sweep,
+};
 use openworkplace_types::mail::{DkimVerdict, Verdict};
 use openworkplace_types::meta::{Account, Role};
 use openworkplace_types::vault::ExchangeKey;
 use openworkplace_types::vault::hpke::X25519Secret;
 use openworkplace_types::vault::wrap::KeyId;
-use openworkplace_types::{MailboxId, ObjectId, TenantId};
+use openworkplace_types::{AccountScope, MailboxId, ObjectId, TenantId};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -108,7 +110,7 @@ impl Stack {
         let a = self.store.create_account(self.tenant).await.unwrap();
         for address in addresses {
             self.directory
-                .add_address(a.id, &address.parse().unwrap(), true)
+                .add_address(a.scope(), &address.parse().unwrap(), true)
                 .await
                 .unwrap();
         }
@@ -121,7 +123,7 @@ impl Stack {
             .collect();
         let did = person.did();
         self.directory
-            .bind(a.id, &did, Some(person.log.clone()))
+            .bind(a.scope(), &did, Some(person.log.clone()))
             .await
             .unwrap();
         let records: Vec<_> = devices
@@ -129,7 +131,7 @@ impl Stack {
             .zip(keys)
             .map(|(d, key)| d.record(&did, None, key, now() - 10, now() + 3600))
             .collect();
-        self.directory.register(a.id, &records).await.unwrap();
+        self.directory.register(a.scope(), &records).await.unwrap();
         (a, person)
     }
 
@@ -393,14 +395,14 @@ async fn mail_is_stored_sealed_and_opens_with_the_device_key() {
     // Stored and listed.
     let listed = s
         .store
-        .messages(account.id, MessageQuery::default())
+        .messages(account.scope(), MessageQuery::default())
         .await
         .unwrap();
     assert_eq!(listed.len(), 1);
     let record = &listed[0];
     assert_eq!(record.delivered_to, "bob@example.com");
     assert_eq!(record.auth.dmarc, Verdict::Pass);
-    let boxes = s.store.mailboxes(account.id).await.unwrap();
+    let boxes = s.store.mailboxes(account.scope()).await.unwrap();
     let id_of = |want: &dyn Fn(&openworkplace_types::meta::Mailbox) -> bool| {
         boxes.iter().find(|m| want(m)).unwrap().id
     };
@@ -415,7 +417,7 @@ async fn mail_is_stored_sealed_and_opens_with_the_device_key() {
     let wraps = s
         .store
         .wraps(
-            account.id,
+            account.scope(),
             &[record.summary.object_id],
             Some(KeyId::of(&phone.public())),
         )
@@ -429,7 +431,7 @@ async fn mail_is_stored_sealed_and_opens_with_the_device_key() {
 
     // Both keys open everything; another key opens nothing.
     for key in [&phone, &kit] {
-        let m = open_message(&s.store, &s.blobs, account.id, record.id, key)
+        let m = open_message(&s.store, &s.blobs, account.scope(), record.id, key)
             .await
             .unwrap();
         assert_eq!(m.raw.len() as u64, m.record.size);
@@ -462,7 +464,7 @@ async fn mail_is_stored_sealed_and_opens_with_the_device_key() {
         let body = &m.raw[parts[1].body_start as usize..parts[1].body_end as usize];
         assert_eq!(body, b"emVicmFxdWFydHo3MzE5Y2FuYXJ5");
     }
-    let refused = open_message(&s.store, &s.blobs, account.id, record.id, &stranger).await;
+    let refused = open_message(&s.store, &s.blobs, account.scope(), record.id, &stranger).await;
     assert!(matches!(
         refused,
         Err(OpenError::Sealed(openworkplace_types::Error::NoWrap))
@@ -558,14 +560,14 @@ async fn several_accounts_plus_addresses_and_large_messages() {
     ] {
         let listed = s
             .store
-            .messages(account.id, MessageQuery::default())
+            .messages(account.scope(), MessageQuery::default())
             .await
             .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].delivered_to, address);
         assert_eq!(listed[0].mailbox_ids.len(), boxes);
         assert!(listed[0].raw.blob_id.to_string().starts_with("bafybei"));
-        let m = open_message(&s.store, &s.blobs, account.id, listed[0].id, key)
+        let m = open_message(&s.store, &s.blobs, account.scope(), listed[0].id, key)
             .await
             .unwrap();
         let raw = std::str::from_utf8(&m.raw).unwrap();
@@ -583,11 +585,11 @@ async fn several_accounts_plus_addresses_and_large_messages() {
     // One account's key does not open the other's mail.
     let amys = s
         .store
-        .messages(amy.id, MessageQuery::default())
+        .messages(amy.scope(), MessageQuery::default())
         .await
         .unwrap();
     assert!(
-        open_message(&s.store, &s.blobs, amy.id, amys[0].id, &bob_key)
+        open_message(&s.store, &s.blobs, amy.scope(), amys[0].id, &bob_key)
             .await
             .is_err()
     );
@@ -626,12 +628,12 @@ async fn dmarc_files_junk_or_refuses() {
     }
     let listed = s
         .store
-        .messages(account.id, MessageQuery::default())
+        .messages(account.scope(), MessageQuery::default())
         .await
         .unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].keywords, ["$junk"]);
-    let boxes = s.store.mailboxes(account.id).await.unwrap();
+    let boxes = s.store.mailboxes(account.scope()).await.unwrap();
     let junk = boxes.iter().find(|m| m.role == Some(Role::Junk)).unwrap();
     assert_eq!(listed[0].mailbox_ids, [junk.id]);
     s.drop().await;
@@ -686,7 +688,7 @@ async fn a_storage_failure_answers_451_and_leaves_only_what_the_sweeper_removes(
 }
 
 /// The key ids anything is wrapped to.
-async fn wrapped_to(s: &Stack, account: openworkplace_types::AccountId) -> Vec<KeyId> {
+async fn wrapped_to(s: &Stack, account: AccountScope) -> Vec<KeyId> {
     let mut out = Vec::new();
     for record in s
         .store
@@ -719,11 +721,11 @@ async fn a_revoked_device_gets_nothing_new_and_then_mail_is_deferred() {
 
     person.revoke("device-0");
     s.directory
-        .update_log(account.id, Some(person.log.clone()))
+        .update_log(account.scope(), Some(person.log.clone()))
         .await
         .unwrap();
     assert_eq!(client.mail(from, &["bob@example.com"], PLAIN).await.0, 250);
-    let ids = wrapped_to(&s, account.id).await;
+    let ids = wrapped_to(&s, account.scope()).await;
     assert_eq!(ids, [KeyId::of(&laptop.public()); 3]);
 
     // Revoked between RCPT and the end of data.
@@ -731,7 +733,7 @@ async fn a_revoked_device_gets_nothing_new_and_then_mail_is_deferred() {
     assert_eq!(client.command("RCPT TO:<bob@example.com>").await, 250);
     person.revoke("device-1");
     s.directory
-        .update_log(account.id, Some(person.log.clone()))
+        .update_log(account.scope(), Some(person.log.clone()))
         .await
         .unwrap();
     assert_eq!(client.command("DATA").await, 354);
@@ -784,7 +786,7 @@ async fn tampering_with_the_database_never_seals_mail_to_an_attacker() {
     assert_eq!(changed, 1);
     assert_eq!(client.command("RCPT TO:<carol@example.com>").await, 451);
     assert_eq!(s.count("message").await, 0);
-    for account in [carol.id, evil.id] {
+    for account in [carol.scope(), evil.scope()] {
         assert!(wrapped_to(&s, account).await.is_empty());
     }
     s.drop().await;
@@ -862,10 +864,10 @@ async fn mail_over_starttls_records_the_tls_session() {
 
     let listed = s
         .store
-        .messages(account.id, MessageQuery::default())
+        .messages(account.scope(), MessageQuery::default())
         .await
         .unwrap();
-    let m = open_message(&s.store, &s.blobs, account.id, listed[0].id, &phone)
+    let m = open_message(&s.store, &s.blobs, account.scope(), listed[0].id, &phone)
         .await
         .unwrap();
     let raw = std::str::from_utf8(&m.raw).unwrap();

@@ -9,56 +9,39 @@
     clippy::panic
 )]
 
+mod support;
+
 use std::time::Duration;
 
 use openworkplace_store::{
-    BlobStore, ChangeKind, ChangeOp, DirBlobStore, Error, MessageQuery, NewMessage, PgStore, Store,
-    StoredReceiveKey, sweep,
+    BlobStore, ChangeKind, ChangeOp, CrossTenant, DirBlobStore, Error, MessageQuery, NewMessage,
+    PgStore, Store, StoredReceiveKey, sweep,
 };
 use openworkplace_types::meta::{Account, AuthVerdicts, RawObject, Role, SealedPart};
 use openworkplace_types::seal::{self, PartKind};
 use openworkplace_types::vault::ExchangeKey;
 use openworkplace_types::vault::hpke::X25519Secret;
 use openworkplace_types::vault::wrap::KeyId;
-use openworkplace_types::{AccountId, BlobId, EmailAddress, MailboxId, ObjectId};
+use openworkplace_types::{AccountId, AccountScope, BlobId, EmailAddress, MailboxId};
 use serde_bytes::ByteBuf;
-use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use support::Scratch;
 
 struct Db {
     store: PgStore,
-    admin: String,
-    name: String,
+    scratch: Scratch,
 }
 
 impl Db {
+    /// Connected as the restricted role, so row-level security is on.
     async fn new() -> Option<Db> {
-        let Ok(admin) = std::env::var("OPENWORKPLACE_TEST_DATABASE_URL") else {
-            eprintln!("skipped: OPENWORKPLACE_TEST_DATABASE_URL is not set");
-            return None;
-        };
-        let name = format!("store_{}", ObjectId::random().unwrap());
-        let mut c = PgConnection::connect(&admin).await.unwrap();
-        sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}")))
-            .execute(&mut c)
-            .await
-            .unwrap();
-        let base = admin.rsplit_once('/').unwrap().0;
-        let store = PgStore::connect(&format!("{base}/{name}"), 8)
-            .await
-            .unwrap();
-        store.migrate().await.unwrap();
-        // Migrating again changes nothing.
-        store.migrate().await.unwrap();
-        Some(Db { store, admin, name })
+        let scratch = Scratch::migrated("store").await?;
+        let store = scratch.store().await;
+        Some(Db { store, scratch })
     }
 
     async fn drop(self) {
         self.store.close().await;
-        let mut c = PgConnection::connect(&self.admin).await.unwrap();
-        sqlx::query(AssertSqlSafe(format!("DROP DATABASE {}", self.name)))
-            .execute(&mut c)
-            .await
-            .unwrap();
+        self.scratch.drop().await;
     }
 
     async fn account(&self) -> Account {
@@ -70,7 +53,7 @@ impl Db {
     async fn bound(&self) -> Account {
         let a = self.account().await;
         self.store
-            .create_identity(a.id, "did:kith:x", "[]", &[0; 32])
+            .create_identity(a.scope(), "did:kith:x", "[]", &[0; 32])
             .await
             .unwrap();
         a
@@ -118,12 +101,12 @@ async fn addresses_and_mailboxes() {
     let s = &db.store;
     let a = db.account().await;
     let b = db.account().await;
-    let boxes = s.mailboxes(a.id).await.unwrap();
+    let boxes = s.mailboxes(a.scope()).await.unwrap();
     assert_eq!(boxes.len(), 6);
     assert!(boxes.iter().any(|m| m.role == Some(Role::Inbox)));
 
     let made = s
-        .add_address(a.id, &addr("Sales@Example.com"), true, &[1; 32])
+        .add_address(a.scope(), &addr("Sales@Example.com"), true, &[1; 32])
         .await
         .unwrap();
     assert_eq!(made.name, "sales@example.com");
@@ -132,13 +115,13 @@ async fn addresses_and_mailboxes() {
     assert_eq!(made.parent_id, Some(parent.id));
 
     // One owner per address, across tenants.
-    for account in [a.id, b.id] {
+    for account in [a.scope(), b.scope()] {
         let again = s
             .add_address(account, &addr("sales@example.COM"), true, &[2; 32])
             .await;
         assert!(matches!(again, Err(Error::AddressTaken)));
     }
-    assert_eq!(s.mailboxes(b.id).await.unwrap().len(), 6);
+    assert_eq!(s.mailboxes(b.scope()).await.unwrap().len(), 6);
 
     let route = s
         .resolve_address(&addr("SALES@example.com"))
@@ -157,7 +140,11 @@ async fn addresses_and_mailboxes() {
     assert!(s.hosts_domain("Example.com").await.unwrap());
     assert!(!s.hosts_domain("example.org").await.unwrap());
     assert!(matches!(
-        s.account(AccountId([0; 16])).await,
+        s.account(AccountScope {
+            tenant: a.tenant,
+            account: AccountId([0; 16])
+        })
+        .await,
         Err(Error::NotFound(_))
     ));
     db.drop().await;
@@ -169,26 +156,32 @@ async fn delivery_listing_wraps_changes_and_key_removal() {
     let s = &db.store;
     let a = db.bound().await;
     let (phone, kit) = (ExchangeKey::generate(), ExchangeKey::generate());
-    let before = s.account(a.id).await.unwrap().modseq;
+    let before = s.account(a.scope()).await.unwrap().modseq;
 
     // Two messages in the same millisecond get different ids.
     let first = message(a.id, &[&phone, &kit], &[MailboxId(1), MailboxId(2)]);
     let second = message(a.id, &[&phone, &kit], &[MailboxId(1)]);
-    s.reserve_objects(&[(a.id, first.raw.object_id), (a.id, second.raw.object_id)])
-        .await
-        .unwrap();
+    s.reserve_objects(
+        a.tenant,
+        &[(a.id, first.raw.object_id), (a.id, second.raw.object_id)],
+    )
+    .await
+    .unwrap();
     let done = s
-        .commit_delivery(&[first.clone(), second.clone()])
+        .commit_delivery(a.tenant, &[first.clone(), second.clone()])
         .await
         .unwrap();
     assert_eq!(done[0].id.0, 1_795_000_000_000_000);
     assert_eq!(done[1].id.0, 1_795_000_000_000_001);
     assert!(done[1].modseq > done[0].modseq && done[0].modseq > before);
 
-    let list = s.messages(a.id, MessageQuery::default()).await.unwrap();
+    let list = s
+        .messages(a.scope(), MessageQuery::default())
+        .await
+        .unwrap();
     assert_eq!(list.len(), 2);
     assert_eq!(list[0].id, done[1].id);
-    let got = s.message(a.id, done[0].id).await.unwrap().unwrap();
+    let got = s.message(a.scope(), done[0].id).await.unwrap().unwrap();
     assert_eq!(got.mailbox_ids, [MailboxId(1), MailboxId(2)]);
     assert_eq!(got.raw, first.raw);
     assert_eq!(got.summary, first.summary);
@@ -197,19 +190,27 @@ async fn delivery_listing_wraps_changes_and_key_removal() {
         mailbox: Some(MailboxId(2)),
         ..Default::default()
     };
-    assert_eq!(s.messages(a.id, junk).await.unwrap().len(), 1);
+    assert_eq!(s.messages(a.scope(), junk).await.unwrap().len(), 1);
     let older = MessageQuery {
         before: Some(done[1].id),
         ..Default::default()
     };
-    assert_eq!(s.messages(a.id, older).await.unwrap()[0].id, done[0].id);
-    let boxes = s.mailboxes(a.id).await.unwrap();
+    assert_eq!(
+        s.messages(a.scope(), older).await.unwrap()[0].id,
+        done[0].id
+    );
+    let boxes = s.mailboxes(a.scope()).await.unwrap();
     assert_eq!((boxes[0].total_emails, boxes[0].unread_emails), (2, 2));
     // Another account sees none of it.
     let other = db.account().await;
-    assert!(s.message(other.id, done[0].id).await.unwrap().is_none());
     assert!(
-        s.wraps(other.id, &[first.raw.object_id], None)
+        s.message(other.scope(), done[0].id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        s.wraps(other.scope(), &[first.raw.object_id], None)
             .await
             .unwrap()
             .is_empty()
@@ -220,20 +221,23 @@ async fn delivery_listing_wraps_changes_and_key_removal() {
         got.summary.object_id,
         got.document.object_id,
     ];
-    assert_eq!(s.wraps(a.id, &objects, None).await.unwrap().len(), 6);
+    assert_eq!(s.wraps(a.scope(), &objects, None).await.unwrap().len(), 6);
     let key = openworkplace_types::vault::wrap::KeyId::of(&phone.public());
-    assert_eq!(s.wraps(a.id, &objects, Some(key)).await.unwrap().len(), 3);
+    assert_eq!(
+        s.wraps(a.scope(), &objects, Some(key)).await.unwrap().len(),
+        3
+    );
 
-    let changes = s.changes(a.id, before, 1000).await.unwrap();
+    let changes = s.changes(a.scope(), before, 1000).await.unwrap();
     assert!(changes.iter().any(|c| c.kind == ChangeKind::Email
         && c.op == ChangeOp::Created
         && c.object == done[0].id.0));
     // A page keeps each write whole.
-    let page = s.changes(a.id, before, 1).await.unwrap();
+    let page = s.changes(a.scope(), before, 1).await.unwrap();
     assert_eq!(page.len(), 3);
     assert!(page.iter().all(|c| c.modseq == done[0].modseq));
     assert!(
-        s.changes(a.id, done[1].modseq, 10)
+        s.changes(a.scope(), done[1].modseq, 10)
             .await
             .unwrap()
             .is_empty()
@@ -251,16 +255,19 @@ async fn a_refused_commit_leaves_nothing() {
 
     // No identity yet.
     let m = message(a.id, &[&key], &[MailboxId(1)]);
-    s.reserve_objects(&[(a.id, m.raw.object_id)]).await.unwrap();
-    assert!(matches!(
-        s.commit_delivery(std::slice::from_ref(&m)).await,
-        Err(Error::NoRecipientKey)
-    ));
-    s.create_identity(a.id, "did:kith:x", "[]", &[0; 32])
+    s.reserve_objects(a.tenant, &[(a.id, m.raw.object_id)])
         .await
         .unwrap();
     assert!(matches!(
-        s.create_identity(a.id, "did:kith:y", "[]", &[0; 32]).await,
+        s.commit_delivery(a.tenant, std::slice::from_ref(&m)).await,
+        Err(Error::NoRecipientKey)
+    ));
+    s.create_identity(a.scope(), "did:kith:x", "[]", &[0; 32])
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.create_identity(a.scope(), "did:kith:y", "[]", &[0; 32])
+            .await,
         Err(Error::IdentityBound)
     ));
     // No recipient.
@@ -268,35 +275,35 @@ async fn a_refused_commit_leaves_nothing() {
     nobody.recipients.clear();
     nobody.wraps.clear();
     assert!(matches!(
-        s.commit_delivery(&[nobody]).await,
+        s.commit_delivery(a.tenant, &[nobody]).await,
         Err(Error::NoRecipientKey)
     ));
     // Not reserved.
     let loose = message(a.id, &[&key], &[MailboxId(1)]);
     assert!(matches!(
-        s.commit_delivery(&[m.clone(), loose]).await,
+        s.commit_delivery(a.tenant, &[m.clone(), loose]).await,
         Err(Error::ObjectGone)
     ));
-    // Across tenants.
+    // Another tenant's account.
     let far = message(b.id, &[&key], &[MailboxId(1)]);
     assert!(matches!(
-        s.commit_delivery(&[m.clone(), far]).await,
-        Err(Error::CrossTenant)
+        s.commit_delivery(a.tenant, &[m.clone(), far]).await,
+        Err(Error::NotFound("account"))
     ));
     // No such mailbox.
     let mut lost = m.clone();
     lost.mailbox_ids = vec![MailboxId(999)];
-    assert!(s.commit_delivery(&[lost]).await.is_err());
+    assert!(s.commit_delivery(a.tenant, &[lost]).await.is_err());
     // A missing wrap, and keys that changed after sealing.
     let mut short = m.clone();
     short.wraps.pop();
     assert!(matches!(
-        s.commit_delivery(&[short]).await,
+        s.commit_delivery(a.tenant, &[short]).await,
         Err(Error::Invalid(_))
     ));
-    assert_eq!(s.replace_key_log(a.id, 1, "[1]").await.unwrap(), 2);
+    assert_eq!(s.replace_key_log(a.scope(), 1, "[1]").await.unwrap(), 2);
     assert!(matches!(
-        s.replace_key_log(a.id, 1, "[2]").await,
+        s.replace_key_log(a.scope(), 1, "[2]").await,
         Err(Error::RecipientsChanged)
     ));
     let record = StoredReceiveKey {
@@ -305,21 +312,24 @@ async fn a_refused_commit_leaves_nothing() {
         record: "{}".into(),
     };
     assert!(matches!(
-        s.add_receive_keys(a.id, 1, std::slice::from_ref(&record))
+        s.add_receive_keys(a.scope(), 1, std::slice::from_ref(&record))
             .await,
         Err(Error::RecipientsChanged)
     ));
-    assert!(s.receive_keys(a.id).await.unwrap().is_empty());
-    assert_eq!(s.add_receive_keys(a.id, 2, &[record]).await.unwrap(), 3);
-    assert_eq!(s.receive_keys(a.id).await.unwrap(), ["{}"]);
-    let identity = s.identity(a.id).await.unwrap().unwrap();
+    assert!(s.receive_keys(a.scope()).await.unwrap().is_empty());
+    assert_eq!(
+        s.add_receive_keys(a.scope(), 2, &[record]).await.unwrap(),
+        3
+    );
+    assert_eq!(s.receive_keys(a.scope()).await.unwrap(), ["{}"]);
+    let identity = s.identity(a.scope()).await.unwrap().unwrap();
     assert_eq!((identity.log.as_str(), identity.revision), ("[1]", 3));
     assert!(matches!(
-        s.commit_delivery(std::slice::from_ref(&m)).await,
+        s.commit_delivery(a.tenant, std::slice::from_ref(&m)).await,
         Err(Error::RecipientsChanged)
     ));
     assert!(
-        s.messages(a.id, MessageQuery::default())
+        s.messages(a.scope(), MessageQuery::default())
             .await
             .unwrap()
             .is_empty()
@@ -333,19 +343,21 @@ async fn the_sweeper_takes_only_abandoned_objects() {
     let s = &db.store;
     let a = db.bound().await;
     let key = ExchangeKey::generate();
-    let root = std::env::temp_dir().join(format!("openworkplace-sweep-{}", db.name));
+    let root = std::env::temp_dir().join(format!("openworkplace-sweep-{}", db.scratch.name));
     let blobs = DirBlobStore::open(&root).unwrap();
 
     let kept = message(a.id, &[&key], &[MailboxId(1)]);
     let lost = message(a.id, &[&key], &[MailboxId(1)]);
     for m in [&kept, &lost] {
-        s.reserve_objects(&[(a.id, m.raw.object_id)]).await.unwrap();
+        s.reserve_objects(a.tenant, &[(a.id, m.raw.object_id)])
+            .await
+            .unwrap();
         blobs
             .put(a.tenant, m.raw.object_id, b"sealed".to_vec())
             .await
             .unwrap();
     }
-    s.commit_delivery(std::slice::from_ref(&kept))
+    s.commit_delivery(a.tenant, std::slice::from_ref(&kept))
         .await
         .unwrap();
 
@@ -359,7 +371,8 @@ async fn the_sweeper_takes_only_abandoned_objects() {
         [(a.tenant, lost.raw.object_id)]
     );
     assert!(matches!(
-        s.commit_delivery(std::slice::from_ref(&lost)).await,
+        s.commit_delivery(a.tenant, std::slice::from_ref(&lost))
+            .await,
         Err(Error::ObjectGone)
     ));
     assert_eq!(

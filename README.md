@@ -17,6 +17,8 @@ notes follow.
   mail is deferred (`451`).
 - A device decrypts a message locally; the sanitizer shows it with every remote reference
   (including tracking pixels) blocked and listed.
+- Multi-tenant: Postgres row-level security limits every transaction to one tenant, and
+  the server refuses to run as a database role that could get around it.
 - A setup check for a domain's mail DNS records, with a fix for each failure.
 - A Docker image (about 22 MB).
 
@@ -35,6 +37,10 @@ docker compose up --build -d
 ```bash
 docker compose exec openworkplace openworkplace --help
 ```
+
+Compose starts Postgres, creates the restricted database role the server runs as, migrates
+the schema as its owner (the `migrate` service), then starts the server, which is given no
+owner credential. A volume from an earlier version is upgraded in place by the same steps.
 
 SMTP listens on `127.0.0.1:2525` and offers STARTTLS with a self-signed certificate made
 at each start (`OPENWORKPLACE_TLS_SELF_SIGNED=true`, for trials: a client can encrypt but
@@ -80,6 +86,28 @@ A key log file is the JSON array `kith kel` prints. Set `OPENWORKPLACE_KITH_HUB_
 fetch logs from a Kith hub; mail is then deferred when a log has not been fetched within
 `OPENWORKPLACE_KEY_LOG_MAX_AGE_SECS` (120). **Without a hub, a revocation has no effect
 until you import the newer log.** The Kith CLI cannot make receive-key records yet.
+
+## Database
+
+Use two Postgres roles. The server must not run as the one that owns the tables.
+
+```sql
+CREATE ROLE ow_owner LOGIN;      -- then set both passwords, for example with \password
+CREATE ROLE ow_app LOGIN;        -- no SUPERUSER, BYPASSRLS, CREATEROLE or membership in ow_owner
+CREATE DATABASE openworkplace OWNER ow_owner;
+```
+
+| Setting | Meaning |
+|---|---|
+| `OPENWORKPLACE_DATABASE_URL_FILE` | URL of the runtime role (`serve` and every admin command). |
+| `OPENWORKPLACE_DATABASE_OWNER_URL_FILE` | URL of the owner (`migrate` only), direct to the database, not through a transaction pooler. |
+| `OPENWORKPLACE_DATABASE_RUNTIME_ROLE` | The role `migrate` grants to. Unset: whoever the runtime URL connects as. |
+
+Run `openworkplace migrate` before the first `serve` and after every upgrade. `serve` and
+the other commands stop with `unsafe_database` if the schema is behind or the role could
+cross tenants, and `/readyz` answers `503` with `"isolation": false` if that changes while
+running. Before backing up or writing data migrations, read
+[docs/design.md](docs/design.md#tenant-isolation).
 
 ## TLS and limits
 

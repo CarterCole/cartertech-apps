@@ -7,6 +7,12 @@
 //! ([`BlobStore::put`]), then one transaction creates the references
 //! ([`Store::commit_delivery`]). A crash anywhere leaves at most an unreferenced object
 //! that is named in the database, which [`sweep`] removes.
+//!
+//! Tenants are kept apart twice (`docs/design.md`, "Tenant isolation"): every method of
+//! [`Store`] names the tenant it acts for, and row-level security holds the database
+//! role the store connects as to that tenant's rows. [`migrate`] runs as the schema's
+//! owner; [`PgStore`] runs as a restricted role, which [`PgStore::verify_isolation`]
+//! checks. What cannot name a tenant beforehand is in [`CrossTenant`].
 
 #![cfg_attr(
     test,
@@ -20,6 +26,7 @@
 
 mod blob;
 mod error;
+mod isolation;
 mod postgres;
 
 use std::time::Duration;
@@ -29,11 +36,14 @@ use openworkplace_types::meta::{
     Account, AuthVerdicts, Mailbox, MessageRecord, ObjectWrap, RawObject, SealedPart,
 };
 use openworkplace_types::vault::wrap::KeyId;
-use openworkplace_types::{AccountId, EmailAddress, EmailId, MailboxId, ObjectId, TenantId};
+use openworkplace_types::{
+    AccountId, AccountScope, EmailAddress, EmailId, MailboxId, ObjectId, TenantId,
+};
 use serde::{Deserialize, Serialize};
 
 pub use blob::{BlobStore, DirBlobStore};
 pub use error::{Error, Result};
+pub use isolation::migrate;
 pub use postgres::PgStore;
 
 /// Where mail for an address goes.
@@ -50,6 +60,16 @@ pub struct Route {
     /// The server's tag over the address and the account, as stored. The store does
     /// not check it.
     pub binding: Option<Vec<u8>>,
+}
+
+impl Route {
+    /// The account with its tenant.
+    pub fn scope(&self) -> AccountScope {
+        AccountScope {
+            tenant: self.tenant,
+            account: self.account,
+        }
+    }
 }
 
 /// An account's identity as stored. None of it is trusted: the caller checks the
@@ -80,7 +100,7 @@ pub struct StoredReceiveKey {
 /// A message to commit, already sealed, with its raw object already stored.
 #[derive(Debug, Clone)]
 pub struct NewMessage {
-    /// The account.
+    /// The account, of the tenant the commit names.
     pub account: AccountId,
     /// Unix milliseconds.
     pub received_at: i64,
@@ -177,29 +197,17 @@ pub struct Change {
     pub op: ChangeOp,
 }
 
-/// The rows of tenants, accounts and mail. Callers authorize; the store does not.
+/// Everything that is done before a tenant is known, or across tenants. There is
+/// nothing else: each method answers one narrow question, through a database function
+/// that returns only what is named here.
 #[async_trait]
-pub trait Store: Send + Sync + 'static {
+pub trait CrossTenant: Send + Sync + 'static {
     /// Create a tenant.
     async fn create_tenant(&self) -> Result<TenantId>;
 
-    /// Create an account with its Inbox, Junk, Trash, Sent, Drafts and the parent
-    /// mailbox `Addresses`.
-    async fn create_account(&self, tenant: TenantId) -> Result<Account>;
-
-    /// An account.
-    async fn account(&self, account: AccountId) -> Result<Account>;
-
-    /// Give an account a delivery address and create the address's mailbox. An address
-    /// has one owner across all tenants. `binding` is kept with it; adding an address
-    /// the account already holds without one sets it.
-    async fn add_address(
-        &self,
-        account: AccountId,
-        address: &EmailAddress,
-        also_inbox: bool,
-        binding: &[u8],
-    ) -> Result<Mailbox>;
+    /// Whose an account is, for an administrator who names only the account. Not for a
+    /// request of a user: its tenant comes from who is signed in.
+    async fn account_scope(&self, account: AccountId) -> Result<AccountScope>;
 
     /// Where mail for exactly this address goes.
     async fn resolve_address(&self, address: &EmailAddress) -> Result<Option<Route>>;
@@ -207,43 +215,80 @@ pub trait Store: Send + Sync + 'static {
     /// Whether any address of this domain exists.
     async fn hosts_domain(&self, domain: &str) -> Result<bool>;
 
+    /// Mark as being deleted the reserved objects older than `older_than` that no commit
+    /// took, and return them with those marked earlier, at most 1000. A commit can no
+    /// longer take them.
+    async fn claim_abandoned_objects(
+        &self,
+        older_than: Duration,
+        limit: u32,
+    ) -> Result<Vec<(TenantId, ObjectId)>>;
+}
+
+/// The rows of accounts and mail. Every method acts for one tenant, which it is given:
+/// another tenant's accounts do not exist for it ([`Error::NotFound`]). Callers
+/// authorize; the store does not.
+#[async_trait]
+pub trait Store: CrossTenant {
+    /// Create an account with its Inbox, Junk, Trash, Sent, Drafts and the parent
+    /// mailbox `Addresses`.
+    async fn create_account(&self, tenant: TenantId) -> Result<Account>;
+
+    /// An account.
+    async fn account(&self, scope: AccountScope) -> Result<Account>;
+
+    /// Give an account a delivery address and create the address's mailbox. An address
+    /// has one owner across all tenants. `binding` is kept with it; adding an address
+    /// the account already holds without one sets it.
+    async fn add_address(
+        &self,
+        scope: AccountScope,
+        address: &EmailAddress,
+        also_inbox: bool,
+        binding: &[u8],
+    ) -> Result<Mailbox>;
+
     /// Give an account its identity. It has one for good: a second call fails with
     /// [`Error::IdentityBound`].
     async fn create_identity(
         &self,
-        account: AccountId,
+        scope: AccountScope,
         did: &str,
         log: &str,
         binding: &[u8],
     ) -> Result<()>;
 
     /// An account's identity.
-    async fn identity(&self, account: AccountId) -> Result<Option<StoredIdentity>>;
+    async fn identity(&self, scope: AccountScope) -> Result<Option<StoredIdentity>>;
 
     /// Replace the stored key log, if the revision is still `revision`
     /// ([`Error::RecipientsChanged`] otherwise). Returns the new revision. The caller
     /// has checked that the new log extends the old one.
-    async fn replace_key_log(&self, account: AccountId, revision: u64, log: &str) -> Result<u64>;
+    async fn replace_key_log(&self, scope: AccountScope, revision: u64, log: &str) -> Result<u64>;
 
     /// Every stored receive-key record of an account, by device and number.
-    async fn receive_keys(&self, account: AccountId) -> Result<Vec<String>>;
+    async fn receive_keys(&self, scope: AccountScope) -> Result<Vec<String>>;
 
     /// Add verified receive-key records, if the revision is still `revision`
     /// ([`Error::RecipientsChanged`] otherwise). Returns the new revision.
     async fn add_receive_keys(
         &self,
-        account: AccountId,
+        scope: AccountScope,
         revision: u64,
         records: &[StoredReceiveKey],
     ) -> Result<u64>;
 
     /// An account's mailboxes, by id.
-    async fn mailboxes(&self, account: AccountId) -> Result<Vec<Mailbox>>;
+    async fn mailboxes(&self, scope: AccountScope) -> Result<Vec<Mailbox>>;
 
     /// Record, durably, the objects about to be written to the blob store.
-    async fn reserve_objects(&self, objects: &[(AccountId, ObjectId)]) -> Result<()>;
+    async fn reserve_objects(
+        &self,
+        tenant: TenantId,
+        objects: &[(AccountId, ObjectId)],
+    ) -> Result<()>;
 
-    /// In one transaction, create these messages (all of one tenant), their wraps and
+    /// In one transaction, create these messages of one tenant, their wraps and
     /// memberships, mark their raw objects live and advance the change counters. Either
     /// all exist afterwards or none.
     ///
@@ -252,34 +297,33 @@ pub trait Store: Send + Sync + 'static {
     /// [`NewMessage::keys_revision`], with [`Error::Invalid`] if the wraps are not
     /// exactly for its recipients, and with [`Error::ObjectGone`] if a raw object is
     /// not reserved.
-    async fn commit_delivery(&self, messages: &[NewMessage]) -> Result<Vec<Committed>>;
+    async fn commit_delivery(
+        &self,
+        tenant: TenantId,
+        messages: &[NewMessage],
+    ) -> Result<Vec<Committed>>;
 
     /// Messages, newest first.
-    async fn messages(&self, account: AccountId, query: MessageQuery)
-    -> Result<Vec<MessageRecord>>;
+    async fn messages(
+        &self,
+        scope: AccountScope,
+        query: MessageQuery,
+    ) -> Result<Vec<MessageRecord>>;
 
     /// One message.
-    async fn message(&self, account: AccountId, id: EmailId) -> Result<Option<MessageRecord>>;
+    async fn message(&self, scope: AccountScope, id: EmailId) -> Result<Option<MessageRecord>>;
 
     /// The wraps of these objects, all of them or only those for one key.
     async fn wraps(
         &self,
-        account: AccountId,
+        scope: AccountScope,
         objects: &[ObjectId],
         key: Option<KeyId>,
     ) -> Result<Vec<ObjectWrap>>;
 
     /// Changes after `since`, oldest first. A page never ends inside one write, so it
     /// may exceed `limit`; the next page starts after the last `modseq` returned.
-    async fn changes(&self, account: AccountId, since: u64, limit: u32) -> Result<Vec<Change>>;
-
-    /// Mark as being deleted the reserved objects older than `older_than` that no commit
-    /// took, and return them with those marked earlier. A commit can no longer take them.
-    async fn claim_abandoned_objects(
-        &self,
-        older_than: Duration,
-        limit: u32,
-    ) -> Result<Vec<(TenantId, ObjectId)>>;
+    async fn changes(&self, scope: AccountScope, since: u64, limit: u32) -> Result<Vec<Change>>;
 
     /// Drop the row of a claimed object whose bytes are gone.
     async fn forget_object(&self, tenant: TenantId, object: ObjectId) -> Result<()>;

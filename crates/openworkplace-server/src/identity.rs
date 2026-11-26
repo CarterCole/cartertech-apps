@@ -8,12 +8,12 @@ use std::sync::Arc;
 use kith_core::kel::Event;
 use openworkplace_mail::{Directory, MAX_LOG_BYTES};
 use openworkplace_store::Store;
-use openworkplace_types::AccountId;
 use openworkplace_types::vault::rkey::ReceiveKey;
+use openworkplace_types::{AccountId, AccountScope};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::admin::store;
+use crate::admin::account_store;
 use crate::config::{Env, HubConfig};
 use crate::error::Error;
 use crate::hub::HttpHub;
@@ -31,8 +31,10 @@ pub fn with_hub(directory: Directory, hub: Option<HubConfig>) -> Result<Director
     })
 }
 
-async fn open(env: &Env) -> Result<Directory, Error> {
-    directory(env, Arc::new(store(env).await?))
+/// The directory, and whose the account is.
+async fn open(env: &Env, account: AccountId) -> Result<(Directory, AccountScope), Error> {
+    let (store, scope) = account_store(env, account).await?;
+    Ok((directory(env, Arc::new(store))?, scope))
 }
 
 /// Read a JSON file no larger than a key log may be. Errors never quote it.
@@ -82,7 +84,8 @@ pub async fn bind(
     out: &mut impl Write,
 ) -> Result<(), Error> {
     let log = log.map(read_log).transpose()?;
-    let state = open(env).await?.bind(account, did, log).await?;
+    let (directory, scope) = open(env, account).await?;
+    let state = directory.bind(scope, did, log).await?;
     writeln!(out, "bound to {} at sequence {}", state.did, state.seq)?;
     Ok(())
 }
@@ -94,7 +97,8 @@ pub async fn update(
     out: &mut impl Write,
 ) -> Result<(), Error> {
     let log = log.map(read_log).transpose()?;
-    let update = open(env).await?.update_log(account, log).await?;
+    let (directory, scope) = open(env, account).await?;
+    let update = directory.update_log(scope, log).await?;
     let what = if update.changed {
         "updated to"
     } else {
@@ -106,7 +110,8 @@ pub async fn update(
 
 /// The keys new mail is sealed to, one per line: device, record number, public key.
 pub async fn show(env: &Env, account: AccountId, out: &mut impl Write) -> Result<(), Error> {
-    for key in open(env).await?.recipients(account).await?.keys {
+    let (directory, scope) = open(env, account).await?;
+    for key in directory.recipients(scope).await?.keys {
         let kind = if key.receive_only {
             "receive-only"
         } else {
@@ -133,7 +138,8 @@ pub async fn add_records(
     for file in files {
         records.extend(read_records(file)?);
     }
-    let added = open(env).await?.register(account, &records).await?;
+    let (directory, scope) = open(env, account).await?;
+    let added = directory.register(scope, &records).await?;
     writeln!(out, "{added} new receive-key record(s)")?;
     Ok(())
 }

@@ -10,12 +10,10 @@ use kith_core::kel::{
 use kith_core::keys::{KeyType, LocalSigner, VerifyOptions};
 use kith_core::policy::SignerPolicy;
 use openworkplace_store::PgStore;
-use openworkplace_types::ObjectId;
 use openworkplace_types::vault::ExchangeKey;
 use openworkplace_types::vault::hpke::X25519Secret;
 use openworkplace_types::vault::rkey::{ReceiveKey, Window};
-use sqlx::postgres::PgConnectOptions;
-use sqlx::{AssertSqlSafe, ConnectOptions, Connection, PgConnection};
+use support::Scratch;
 
 pub fn now() -> i64 {
     i64::try_from(
@@ -27,65 +25,38 @@ pub fn now() -> i64 {
     .unwrap()
 }
 
+#[path = "../../../openworkplace-store/tests/support/mod.rs"]
+mod support;
+
 /// A database of its own, or `None` when no test server is configured.
 pub struct Db {
+    /// Connected as the restricted role, so row-level security is on.
     pub store: PgStore,
+    /// The superuser's URL, which sees every tenant.
     pub url: String,
-    admin: String,
     pub name: String,
+    scratch: Scratch,
 }
 
 impl Db {
     pub async fn new() -> Option<Db> {
-        let Ok(admin) = std::env::var("OPENWORKPLACE_TEST_DATABASE_URL") else {
-            eprintln!("skipped: OPENWORKPLACE_TEST_DATABASE_URL is not set");
-            return None;
-        };
-        let name = format!("mail_{}", ObjectId::random().unwrap());
-        let mut c = PgConnection::connect(&admin).await.unwrap();
-        sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}")))
-            .execute(&mut c)
-            .await
-            .unwrap();
-        let url = format!("{}/{name}", admin.rsplit_once('/').unwrap().0);
-        let store = PgStore::connect(&url, 8).await.unwrap();
-        store.migrate().await.unwrap();
+        let scratch = Scratch::migrated("mail").await?;
         Some(Db {
-            store,
-            url,
-            admin,
-            name,
+            store: scratch.store().await,
+            url: scratch.url.clone(),
+            name: scratch.name.clone(),
+            scratch,
         })
     }
 
     /// Run SQL as someone who can write to the database would.
     pub async fn sql(&self, statement: &str) -> u64 {
-        // Not logged: the tests search the log for what mail holds.
-        let mut c: PgConnection = self
-            .url
-            .parse::<PgConnectOptions>()
-            .unwrap()
-            .disable_statement_logging()
-            .connect()
-            .await
-            .unwrap();
-        sqlx::query(AssertSqlSafe(statement.to_owned()))
-            .execute(&mut c)
-            .await
-            .unwrap()
-            .rows_affected()
+        support::execute(&self.url, statement).await.unwrap()
     }
 
     pub async fn drop(self) {
         self.store.close().await;
-        let mut c = PgConnection::connect(&self.admin).await.unwrap();
-        sqlx::query(AssertSqlSafe(format!(
-            "DROP DATABASE {} WITH (FORCE)",
-            self.name
-        )))
-        .execute(&mut c)
-        .await
-        .unwrap();
+        self.scratch.drop().await;
     }
 }
 

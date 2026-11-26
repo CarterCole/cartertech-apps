@@ -21,9 +21,9 @@ pub enum Error {
     /// A raw object was not reserved, or was reclaimed.
     #[error("an object is not reserved")]
     ObjectGone,
-    /// One commit may not span tenants.
-    #[error("one delivery spans tenants")]
-    CrossTenant,
+    /// The database or its roles would not keep tenants apart, or are not set up.
+    #[error("tenant isolation: {0}")]
+    Isolation(String),
     /// A value does not have the shape it should.
     #[error("invalid {0}")]
     Invalid(&'static str),
@@ -48,7 +48,7 @@ impl Error {
             Error::NoRecipientKey => "no_recipient_key",
             Error::RecipientsChanged => "recipients_changed",
             Error::ObjectGone => "object_gone",
-            Error::CrossTenant => "cross_tenant",
+            Error::Isolation(_) => "unsafe_database",
             Error::Invalid(_) => "invalid",
             Error::Database(_) => "database",
             Error::Migrate(_) => "migration",

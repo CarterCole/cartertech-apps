@@ -30,7 +30,7 @@ use openworkplace_store::{Route, Store, StoredReceiveKey};
 use openworkplace_types::meta::Mailbox;
 use openworkplace_types::vault::rkey::{self, HighWater, ReceiveKey, Recipient};
 use openworkplace_types::vault::wrap;
-use openworkplace_types::{AccountId, EmailAddress};
+use openworkplace_types::{AccountId, AccountScope, EmailAddress};
 use sha2::Sha256;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
@@ -309,7 +309,7 @@ impl Directory {
     /// Bind an account to `did`, for good, with its key log or the hub's.
     pub async fn bind(
         &self,
-        account: AccountId,
+        scope: AccountScope,
         did: &str,
         log: Option<Vec<Event>>,
     ) -> Result<KeyState, DirectoryError> {
@@ -321,11 +321,11 @@ impl Directory {
             None => self.fetch(did).await?,
         };
         let (log, state) = newer(&[], log, did).map_err(refused)?;
-        let tag = self.binding.tag(&identity_parts(&account, did))?;
+        let tag = self.binding.tag(&identity_parts(&scope.account, did))?;
         self.store
-            .create_identity(account, did, &encode(&log)?, &tag)
+            .create_identity(scope, did, &encode(&log)?, &tag)
             .await?;
-        self.remember(account, &log, None);
+        self.remember(scope.account, &log, None);
         Ok(state)
     }
 
@@ -343,14 +343,14 @@ impl Directory {
     /// Give an account a delivery address, with the server's binding.
     pub async fn add_address(
         &self,
-        account: AccountId,
+        scope: AccountScope,
         address: &EmailAddress,
         also_inbox: bool,
     ) -> Result<Mailbox, DirectoryError> {
-        let tag = self.binding.tag(&address_parts(address, &account))?;
+        let tag = self.binding.tag(&address_parts(address, &scope.account))?;
         Ok(self
             .store
-            .add_address(account, address, also_inbox, &tag)
+            .add_address(scope, address, also_inbox, &tag)
             .await?)
     }
 
@@ -367,12 +367,13 @@ impl Directory {
     /// confirmed the log recently enough.
     async fn current(
         &self,
-        account: AccountId,
+        scope: AccountScope,
         hub: Option<&Hub>,
     ) -> Result<Current, DirectoryError> {
+        let account = scope.account;
         let stored = self
             .store
-            .identity(account)
+            .identity(scope)
             .await?
             .ok_or(DirectoryError::NoIdentity)?;
         if !self
@@ -421,7 +422,7 @@ impl Directory {
         let grew = log.len() > database.len();
         let revision = if grew {
             self.store
-                .replace_key_log(account, stored.revision, &encode(&log)?)
+                .replace_key_log(scope, stored.revision, &encode(&log)?)
                 .await?
         } else {
             stored.revision
@@ -443,7 +444,7 @@ impl Directory {
     /// held is taken.
     pub async fn update_log(
         &self,
-        account: AccountId,
+        scope: AccountScope,
         log: Option<Vec<Event>>,
     ) -> Result<Update, DirectoryError> {
         // With a hub, `current` has already taken its newer log. A file import does
@@ -452,29 +453,29 @@ impl Directory {
             let Some(hub) = &self.hub else {
                 return Err(refused("no Kith hub is configured: give a key log file"));
             };
-            let current = self.current(account, Some(hub)).await?;
+            let current = self.current(scope, Some(hub)).await?;
             return Ok(Update {
                 seq: current.state.seq,
                 changed: current.grew,
             });
         };
-        let current = self.current(account, None).await?;
+        let current = self.current(scope, None).await?;
         let (log, state) = newer(&current.log, log, &current.did).map_err(refused)?;
         let changed = log.len() > current.log.len();
         if changed {
             self.store
-                .replace_key_log(account, current.revision, &encode(&log)?)
+                .replace_key_log(scope, current.revision, &encode(&log)?)
                 .await?;
         }
-        self.remember(account, &log, None);
+        self.remember(scope.account, &log, None);
         Ok(Update {
             seq: state.seq,
             changed: changed || current.grew,
         })
     }
 
-    async fn records(&self, account: AccountId) -> Result<Vec<ReceiveKey>, DirectoryError> {
-        let stored = self.store.receive_keys(account).await?;
+    async fn records(&self, scope: AccountScope) -> Result<Vec<ReceiveKey>, DirectoryError> {
+        let stored = self.store.receive_keys(scope).await?;
         if stored.len() > MAX_RECORDS {
             return Err(DirectoryError::Untrusted("receive-key records"));
         }
@@ -494,14 +495,14 @@ impl Directory {
     /// has expired.
     pub async fn register(
         &self,
-        account: AccountId,
+        scope: AccountScope,
         records: &[ReceiveKey],
     ) -> Result<usize, DirectoryError> {
         if records.is_empty() || records.len() > MAX_RECORDS {
             return Err(refused("no receive-key records, or too many"));
         }
-        let current = self.current(account, self.hub.as_ref()).await?;
-        let stored = self.records(account).await?;
+        let current = self.current(scope, self.hub.as_ref()).await?;
+        let stored = self.records(scope).await?;
         let now = unix_time()?;
         for r in records {
             r.verify_signed(&current.state)
@@ -544,16 +545,17 @@ impl Directory {
             .collect();
         if !new.is_empty() {
             self.store
-                .add_receive_keys(account, current.revision, &new)
+                .add_receive_keys(scope, current.revision, &new)
                 .await?;
         }
         Ok(new.len())
     }
 
     /// The keys to seal to now, verified from scratch.
-    pub async fn recipients(&self, account: AccountId) -> Result<Recipients, DirectoryError> {
-        let current = self.current(account, self.hub.as_ref()).await?;
-        let records = self.records(account).await?;
+    pub async fn recipients(&self, scope: AccountScope) -> Result<Recipients, DirectoryError> {
+        let account = scope.account;
+        let current = self.current(scope, self.hub.as_ref()).await?;
+        let records = self.records(scope).await?;
         let now = unix_time()?;
         let untrusted = |e: kith_core::Error| {
             tracing::warn!(%account, "receive-key records refused: {e}");

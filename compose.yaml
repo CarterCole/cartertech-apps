@@ -4,26 +4,44 @@
 #
 #   docker compose up --build -d        (needs ../../kith-openworkplace; see Dockerfile)
 #   docker compose exec openworkplace openworkplace --help
+#
+# Two database roles: `openworkplace` owns the schema and only migrates;
+# `openworkplace_app`, which row-level security binds, is what the server runs as. The
+# server's container is given no credential of the owner.
 name: openworkplace
 services:
   secrets:
     image: postgres:17-alpine
-    # Writes a random database password and binding key once. Postgres reads the password,
-    # uid 65532 the database URL and the binding key.
+    # Writes the two database passwords and the binding key once. /secrets is for the
+    # database and the migration; /runtime is all the server sees. uid 65532 reads the
+    # database URLs and the binding key.
     entrypoint: ["sh", "-eu", "-c"]
     command:
       - |
-        cd /secrets
-        [ -s password ] || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > password
+        random() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
+        # url DIRECTORY FILE ROLE: a database URL with the password in DIRECTORY.
+        url() {
+          printf 'postgres://%s:%s@postgres:5432/openworkplace' "$$3" "$$(cat "$$1/password")" > "$$1/$$2.new"
+          chown 65532:65532 "$$1/$$2.new"
+          chmod 0400 "$$1/$$2.new"
+          mv -f "$$1/$$2.new" "$$1/$$2"
+        }
+        for dir in /secrets /runtime; do
+          [ -s $$dir/password ] || random > $$dir/password
+        done
+        chmod 0400 /runtime/password
+        url /secrets owner-database-url openworkplace
+        url /runtime database-url openworkplace_app
         # Binds accounts to Kith identities. Never stored in the database.
-        [ -s binding-key ] || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > binding-key
-        chown 65532:65532 binding-key
-        chmod 0400 binding-key
-        printf 'postgres://openworkplace:%s@postgres:5432/openworkplace' "$$(cat password)" > database-url.new
-        chown 65532:65532 database-url.new
-        chmod 0400 database-url.new
-        mv -f database-url.new database-url
-    volumes: [secrets:/secrets]
+        [ -s /secrets/binding-key ] || random > /secrets/binding-key
+        chmod 0400 /secrets/binding-key
+        cp -f /secrets/binding-key /runtime/binding-key.new
+        chown 65532:65532 /runtime/binding-key.new
+        chmod 0400 /runtime/binding-key.new
+        mv -f /runtime/binding-key.new /runtime/binding-key
+    volumes:
+      - secrets:/secrets
+      - runtime-secrets:/runtime
   postgres:
     image: postgres:17-alpine
     environment:
@@ -39,6 +57,46 @@ services:
       test: ["CMD", "pg_isready", "-U", "openworkplace", "-h", "127.0.0.1"]
       interval: 2s
       retries: 30
+  roles:
+    image: postgres:17-alpine
+    # Creates the restricted role, or puts its attributes and password right. Runs at
+    # every start, so a database from an earlier version gets it too.
+    environment:
+      PGHOST: postgres
+      PGUSER: openworkplace
+      PGDATABASE: openworkplace
+    entrypoint: ["sh", "-eu", "-c"]
+    command:
+      - |
+        export PGPASSWORD="$$(cat /secrets/password)"
+        # psql reads the new password itself, so it is in no argument list.
+        psql -q -v ON_ERROR_STOP=1 <<'SQL'
+        \set password `cat /runtime/password`
+        SELECT 'CREATE ROLE openworkplace_app'
+          WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'openworkplace_app') \gexec
+        ALTER ROLE openworkplace_app LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE
+          NOREPLICATION PASSWORD :'password';
+        SQL
+    volumes:
+      - secrets:/secrets:ro
+      - runtime-secrets:/runtime:ro
+    depends_on:
+      postgres: {condition: service_healthy}
+  migrate:
+    # Built by the openworkplace service.
+    image: openworkplace:dev
+    pull_policy: never
+    command: ["migrate"]
+    environment:
+      OPENWORKPLACE_DATABASE_OWNER_URL_FILE: /secrets/owner-database-url
+      OPENWORKPLACE_DATABASE_RUNTIME_ROLE: openworkplace_app
+    volumes:
+      - secrets:/secrets:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      roles: {condition: service_completed_successfully}
   openworkplace:
     build:
       context: .
@@ -57,15 +115,16 @@ services:
       OPENWORKPLACE_SMTP_AUTH: none
     ports: ["127.0.0.1:${OPENWORKPLACE_SMTP_PORT:-2525}:2525"]
     volumes:
-      - secrets:/secrets:ro
+      - runtime-secrets:/secrets:ro
       - data:/var/lib/openworkplace
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     depends_on:
-      postgres: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
     restart: unless-stopped
 volumes:
   secrets:
+  runtime-secrets:
   database:
   data:

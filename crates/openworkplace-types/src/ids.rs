@@ -112,6 +112,17 @@ impl FromStr for AccountId {
 }
 string_serde!(AccountId);
 
+/// An account together with its tenant: what a call on one account's data names. The
+/// storage layer limits each such call to the tenant (`docs/design.md`, "Tenant
+/// isolation").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AccountScope {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The account, which is the tenant's.
+    pub account: AccountId,
+}
+
 macro_rules! number_id {
     ($(#[$doc:meta])* $name:ident, $int:ty, $prefix:literal) => {
         $(#[$doc])*

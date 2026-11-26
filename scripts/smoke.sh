@@ -2,6 +2,8 @@
 # End to end, the "done" condition of docs/design.md's first slice: run the server, send it a
 # message with a tracking pixel and a unique canary string over real SMTP with STARTTLS
 # (trusting only a certificate made here), read it back with a device key, and find the canary nowhere in the database, the blob directory or the log.
+# The database is migrated by an owner role and served as a restricted one, which row-level
+# security binds: neither is a superuser.
 # On the way: only a receive-key record signed by the account's own Kith identity is taken,
 # and once that device is revoked, new mail gets 451. Uses a throwaway ("trial") identity.
 #
@@ -15,6 +17,8 @@ cd "$(dirname "$0")/.."
 PG=openworkplace-test-pg
 tmp=""
 db=""
+owner=""
+app=""
 server=""
 db_started=""
 
@@ -37,7 +41,11 @@ cleanup() {
     docker exec "$PG" psql -q -U postgres -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null
   fi
   [ -n "$tmp" ] && rm -rf "$tmp"
-  if [ "$status" -eq 0 ]; then echo "smoke: PASS"; else echo "smoke: FAIL (exit $status)" >&2; fi
+  # A container that was already running keeps the roles made here, unless dropped.
+  if [ -z "$db_started" ] && [ -n "$owner" ]; then
+    docker exec "$PG" psql -q -U postgres -c "DROP ROLE IF EXISTS $app, $owner" >/dev/null
+  fi
+  if [ "$status" -eq 0 ]; then echo "smoke: PASS";else echo "smoke: FAIL (exit $status)" >&2; fi
   exit "$status"
 }
 trap cleanup EXIT
@@ -71,12 +79,23 @@ if [ -z "$(docker ps --quiet --filter "name=^${PG}\$")" ]; then
   scripts/test-db.sh start >/dev/null
 fi
 db="smoke_$$_$(date +%s)"
-docker exec "$PG" psql -q -v ON_ERROR_STOP=1 -U postgres -c "CREATE DATABASE $db" >/dev/null
+owner="${db}_owner"
+app="${db}_app"
+password=$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')
+# On standard input, so the password is in no argument list.
+docker exec -i "$PG" psql -q -v ON_ERROR_STOP=1 -U postgres >/dev/null <<SQL
+CREATE ROLE $owner LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '$password';
+CREATE ROLE $app LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '$password';
+CREATE DATABASE $db OWNER $owner;
+SQL
 url=$(scripts/test-db.sh url)
+host=${url#*@}
+host=${host%/*}
 
 # Only the settings below reach the binary.
 for name in $(compgen -e | grep '^OPENWORKPLACE_' || true); do unset "$name"; done
-printf '%s\n' "${url%/*}/$db" >"$tmp/database-url"
+printf 'postgres://%s:%s@%s/%s\n' "$app" "$password" "$host" "$db" >"$tmp/database-url"
+printf 'postgres://%s:%s@%s/%s\n' "$owner" "$password" "$host" "$db" >"$tmp/owner-database-url"
 export OPENWORKPLACE_DATABASE_URL_FILE="$tmp/database-url"
 export OPENWORKPLACE_BLOB_DIR="$tmp/blobs"
 export OPENWORKPLACE_HOSTNAME=mx.example.net
@@ -99,6 +118,18 @@ cp "$tmp/first-key.pem" "$tmp/tls-key.pem"
 export OPENWORKPLACE_TLS_CERT_FILE="$tmp/tls-cert.pem"
 export OPENWORKPLACE_TLS_KEY_FILE="$tmp/tls-key.pem"
 
+step "migrating as the owner"
+if "$bin" tenant create >"$tmp/early" 2>&1; then fail "an unmigrated database was used"; fi
+has "$tmp/early" "[unsafe_database]"
+OPENWORKPLACE_DATABASE_OWNER_URL_FILE="$tmp/owner-database-url" "$bin" migrate >"$tmp/migrate"
+has "$tmp/migrate" "$app"
+if OPENWORKPLACE_DATABASE_URL_FILE="$tmp/owner-database-url" \
+  OPENWORKPLACE_SMTP_LISTEN=127.0.0.1:0 OPENWORKPLACE_HTTP_LISTEN=127.0.0.1:0 \
+  "$bin" serve >"$tmp/as-owner" 2>&1; then
+  fail "the server ran as the owner role"
+fi
+has "$tmp/as-owner" "[unsafe_database]"
+
 step "starting the server"
 # Port 0: the system picks free ports, which the server logs. No sender authentication, so
 # that nothing asks DNS. TRACE, so that the log check below sees everything.
@@ -120,6 +151,7 @@ curl -fsS --noproxy '*' --max-time 10 "http://$http/livez" >/dev/null || fail "/
 curl -fsS --noproxy '*' --max-time 10 "http://$http/readyz" >"$tmp/readyz" || fail "/readyz failed"
 has "$tmp/readyz" '"database":true'
 has "$tmp/readyz" '"blobs":true'
+has "$tmp/readyz" '"isolation":true'
 has "$tmp/readyz" '"starttls":true'
 
 # The client of both checks: STARTTLS, trusting one certificate and nothing else.
@@ -309,6 +341,12 @@ wait "$server" || stopped=$?
 server=""
 [ "$stopped" -eq 0 ] || fail "the server exited with $stopped"
 has "$tmp/server.log" "stopped"
+
+step "the runtime role sees no row without naming a tenant"
+count() { docker exec "$PG" psql -qtA -v ON_ERROR_STOP=1 -U postgres -d "$db" -c "$1"; }
+[ "$(count 'SELECT count(*) FROM message')" = 1 ] || fail "expected one stored message"
+[ "$(count "SET ROLE $app; SELECT count(*) FROM message")" = 0 ] ||
+  fail "the runtime role sees mail without a tenant"
 
 step "searching the database, the blobs and the log for plaintext"
 docker exec "$PG" pg_dump -U postgres "$db" >"$tmp/dump.sql"

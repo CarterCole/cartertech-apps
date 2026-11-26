@@ -7,7 +7,7 @@ use openworkplace_types::meta::{MessageRecord, ObjectWrap};
 use openworkplace_types::seal::{self, PartKind};
 use openworkplace_types::vault::hpke::X25519Secret;
 use openworkplace_types::vault::wrap::KeyId;
-use openworkplace_types::{AccountId, BlobId, EmailId};
+use openworkplace_types::{AccountScope, BlobId, EmailId};
 use zeroize::Zeroizing;
 
 /// Why a message did not open.
@@ -75,27 +75,24 @@ pub fn open_summary(
 pub async fn open_message<D: X25519Secret + Sync + ?Sized>(
     store: &dyn Store,
     blobs: &dyn BlobStore,
-    account: AccountId,
+    scope: AccountScope,
     id: EmailId,
     device: &D,
 ) -> Result<OpenedMessage, OpenError> {
-    let record = store
-        .message(account, id)
-        .await?
-        .ok_or(OpenError::NotFound)?;
-    let tenant = store.account(account).await?.tenant;
+    let account = scope.account;
+    let record = store.message(scope, id).await?.ok_or(OpenError::NotFound)?;
     let objects = [
         record.raw.object_id,
         record.summary.object_id,
         record.document.object_id,
     ];
     let wraps = store
-        .wraps(account, &objects, Some(KeyId::of(&device.public())))
+        .wraps(scope, &objects, Some(KeyId::of(&device.public())))
         .await?;
     if wraps.is_empty() {
         return Err(openworkplace_types::Error::NoWrap.into());
     }
-    let sealed = blobs.get(tenant, record.raw.object_id).await?;
+    let sealed = blobs.get(scope.tenant, record.raw.object_id).await?;
     if BlobId::of(&sealed)? != record.raw.blob_id {
         return Err(OpenError::Corrupt);
     }

@@ -1,18 +1,52 @@
-//! The administrator's commands. They write to the database that `serve` migrated.
+//! The administrator's commands. Like `serve`, they connect as the restricted runtime
+//! role, to a database that `migrate` prepared: only `migrate` uses the owner role.
 
 use std::io::Write;
 use std::sync::Arc;
 
-use openworkplace_store::{PgStore, Store};
-use openworkplace_types::{AccountId, EmailAddress, TenantId};
+use openworkplace_store::{CrossTenant, PgStore, Store};
+use openworkplace_types::{AccountId, AccountScope, EmailAddress, TenantId};
 
 use crate::config::Env;
 use crate::error::Error;
 use crate::identity;
 
-/// The store of a one-shot command.
+/// The store of a one-shot command, refused if its role could cross tenants.
 pub async fn store(env: &Env) -> Result<PgStore, Error> {
-    Ok(PgStore::connect(&env.database_url()?, 2).await?)
+    let store = PgStore::connect(&env.database_url()?, 2).await?;
+    store.verify_isolation().await?;
+    Ok(store)
+}
+
+/// The store, and whose the account is that the administrator named.
+pub async fn account_store(
+    env: &Env,
+    account: AccountId,
+) -> Result<(PgStore, AccountScope), Error> {
+    let store = store(env).await?;
+    let scope = store.account_scope(account).await?;
+    Ok((store, scope))
+}
+
+/// Bring the schema up to date, as its owner, and grant the runtime role its privileges.
+pub async fn migrate(env: &Env, out: &mut impl Write) -> Result<(), Error> {
+    let owner = env.database_owner_url()?;
+    let role = match env.runtime_role() {
+        Some(role) => role.to_owned(),
+        // Ask the database who the application's URL connects as.
+        None => {
+            let runtime = PgStore::connect(&env.database_url()?, 1).await?;
+            let role = runtime.role().await?;
+            runtime.close().await;
+            role
+        }
+    };
+    openworkplace_store::migrate(&owner, &role).await?;
+    writeln!(
+        out,
+        "the schema is up to date; privileges granted to {role}"
+    )?;
+    Ok(())
 }
 
 pub async fn create_tenant(env: &Env, out: &mut impl Write) -> Result<(), Error> {
@@ -38,9 +72,9 @@ pub async fn add_address(
     also_inbox: bool,
     out: &mut impl Write,
 ) -> Result<(), Error> {
-    let store = Arc::new(store(env).await?);
-    let mailbox = identity::directory(env, store)?
-        .add_address(account, address, also_inbox)
+    let (store, scope) = account_store(env, account).await?;
+    let mailbox = identity::directory(env, Arc::new(store))?
+        .add_address(scope, address, also_inbox)
         .await?;
     writeln!(out, "{}", mailbox.id)?;
     Ok(())
