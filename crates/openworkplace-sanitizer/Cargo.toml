@@ -5,8 +5,22 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+description = "Untrusted mail HTML to a typed render tree that cannot make a request or run code"
 
 [dependencies]
+# MPL-2.0 (used unmodified).
+cssparser = "0.38"
+# MIT OR Apache-2.0.
+html5ever = "0.40"
+thiserror.workspace = true
+# MIT OR Apache-2.0.
+url = "2.5"
+
+[dev-dependencies]
+# MIT OR Apache-2.0. A DOM for re-parsing serialized output in tests.
+markup5ever_rcdom = "0.40.0"
+# MIT OR Apache-2.0.
+proptest = "1"
 
 [lints]
 workspace = true
