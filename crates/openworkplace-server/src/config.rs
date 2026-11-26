@@ -5,11 +5,13 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use data_encoding::HEXLOWER;
-use openworkplace_mail::BindingKey;
+use openworkplace_mail::smtp::TlsError;
+use openworkplace_mail::{BindingKey, TlsCertificate};
 use openworkplace_types::address::is_domain;
 use reqwest::Url;
 use zeroize::Zeroizing;
@@ -21,6 +23,9 @@ const DATABASE_URL: &str = "OPENWORKPLACE_DATABASE_URL";
 const BINDING_KEY_FILE: &str = "OPENWORKPLACE_BINDING_KEY_FILE";
 const HUB_URL: &str = "OPENWORKPLACE_KITH_HUB_URL";
 const MAX_AGE: &str = "OPENWORKPLACE_KEY_LOG_MAX_AGE_SECS";
+const TLS_CERT_FILE: &str = "OPENWORKPLACE_TLS_CERT_FILE";
+const TLS_KEY_FILE: &str = "OPENWORKPLACE_TLS_KEY_FILE";
+const TLS_SELF_SIGNED: &str = "OPENWORKPLACE_TLS_SELF_SIGNED";
 
 /// A source of settings: the process environment, or a map in tests.
 pub struct Env(HashMap<String, String>);
@@ -170,6 +175,39 @@ impl Env {
         }))
     }
 
+    /// The certificate and key of STARTTLS: both files, a self-signed one for trials, or
+    /// neither.
+    pub fn tls(&self) -> Result<Option<Arc<TlsCertificate>>, Error> {
+        if self.flag(TLS_SELF_SIGNED)? {
+            if self.get(TLS_CERT_FILE).is_some() || self.get(TLS_KEY_FILE).is_some() {
+                return Err(bad(format!(
+                    "set either {TLS_SELF_SIGNED} or the certificate files, not both"
+                )));
+            }
+            let host = self.get("OPENWORKPLACE_HOSTNAME").unwrap_or("localhost");
+            return self_signed(host).map(Some);
+        }
+        let (certificate, key) = match (self.get(TLS_CERT_FILE), self.get(TLS_KEY_FILE)) {
+            (None, None) => return Ok(None),
+            (Some(certificate), Some(key)) => (certificate, key),
+            _ => {
+                return Err(bad(format!(
+                    "{TLS_CERT_FILE} and {TLS_KEY_FILE} must be set together"
+                )));
+            }
+        };
+        TlsCertificate::load(Path::new(certificate), Path::new(key))
+            .map(Some)
+            .map_err(|e| {
+                let name = match e {
+                    TlsError::Certificate(_) => TLS_CERT_FILE.to_owned(),
+                    TlsError::Key(_) => TLS_KEY_FILE.to_owned(),
+                    _ => format!("{TLS_CERT_FILE} and {TLS_KEY_FILE}"),
+                };
+                bad(format!("{name}: {e}"))
+            })
+    }
+
     /// The directory of the blob store.
     pub fn blob_dir(&self) -> Result<PathBuf, Error> {
         self.get("OPENWORKPLACE_BLOB_DIR")
@@ -210,6 +248,8 @@ pub struct ServeConfig {
     pub hostname: String,
     /// The SMTP listener.
     pub smtp_listen: SocketAddr,
+    /// The certificate of STARTTLS.
+    pub tls: Option<Arc<TlsCertificate>>,
     /// The health listener, on loopback.
     pub http_listen: SocketAddr,
     /// Sender authentication.
@@ -223,9 +263,29 @@ impl fmt::Debug for ServeConfig {
         f.debug_struct("ServeConfig")
             .field("hostname", &self.hostname)
             .field("smtp_listen", &self.smtp_listen)
+            .field("tls", &self.tls)
             .field("http_listen", &self.http_listen)
             .finish_non_exhaustive()
     }
+}
+
+/// A certificate made at start, for trials: senders can encrypt, but cannot check who they
+/// reach. It lives in memory and changes at each start.
+fn self_signed(host: &str) -> Result<Arc<TlsCertificate>, Error> {
+    let failed = |e: String| bad(format!("{TLS_SELF_SIGNED}: {e}"));
+    let mut names = vec![host.to_owned()];
+    if host != "localhost" {
+        names.push("localhost".to_owned());
+    }
+    let made = rcgen::generate_simple_self_signed(names).map_err(|e| failed(e.to_string()))?;
+    tracing::warn!(
+        "using a self-signed TLS certificate made at start: for trials only, senders cannot verify it"
+    );
+    TlsCertificate::from_pem(
+        made.cert.pem().as_bytes(),
+        made.signing_key.serialize_pem().as_bytes(),
+    )
+    .map_err(|e| failed(e.to_string()))
 }
 
 /// Whether only this machine can reach the address.
@@ -238,12 +298,14 @@ impl ServeConfig {
     pub fn read(env: &Env) -> Result<Self, Error> {
         let smtp_listen = env.address("OPENWORKPLACE_SMTP_LISTEN", "127.0.0.1:2525")?;
         let public = env.flag("OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC")?;
-        if !is_loopback(smtp_listen) && !public {
-            return Err(bad(
-                "OPENWORKPLACE_SMTP_LISTEN is not a loopback address and SMTP has no STARTTLS \
-                 yet; set OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC=true to accept mail in \
-                 plaintext from the network",
-            ));
+        let tls = env.tls()?;
+        if !is_loopback(smtp_listen) && tls.is_none() && !public {
+            return Err(bad(format!(
+                "OPENWORKPLACE_SMTP_LISTEN is not a loopback address, so SMTP needs STARTTLS: \
+                 set {TLS_CERT_FILE} and {TLS_KEY_FILE}, or set \
+                 OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC=true to accept mail only in \
+                 plaintext from the network"
+            )));
         }
         let http_listen = env.address("OPENWORKPLACE_HTTP_LISTEN", "127.0.0.1:8080")?;
         if !is_loopback(http_listen) {
@@ -270,6 +332,7 @@ impl ServeConfig {
             hub: env.hub()?,
             hostname: env.hostname()?,
             smtp_listen,
+            tls,
             http_listen,
             auth,
             sweep_interval: Duration::from_secs(seconds),
@@ -314,12 +377,81 @@ mod tests {
         assert!(with(&[("OPENWORKPLACE_SMTP_LISTEN", "[::1]:25")]).is_ok());
     }
 
+    /// A self-signed certificate and its key, in files of the test's own.
+    fn tls_files(name: &str) -> (PathBuf, PathBuf) {
+        let issued = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        (
+            key_file(&format!("{name}-cert"), &issued.cert.pem()),
+            key_file(&format!("{name}-key"), &issued.signing_key.serialize_pem()),
+        )
+    }
+
     #[test]
-    fn smtp_leaves_loopback_only_when_a_setting_says_so() {
+    fn with_a_certificate_smtp_may_leave_loopback() {
+        assert!(with(&[]).unwrap().tls.is_none());
+        let (cert, key) = tls_files("public");
+        let files = [
+            (TLS_CERT_FILE, cert.to_str().unwrap()),
+            (TLS_KEY_FILE, key.to_str().unwrap()),
+        ];
+        for address in ["127.0.0.1:2525", "0.0.0.0:25", "[::]:25"] {
+            let listen = ("OPENWORKPLACE_SMTP_LISTEN", address);
+            let c = with(&[&files[..], &[listen]].concat()).unwrap();
+            assert!(c.tls.is_some(), "{address}");
+        }
+        std::fs::remove_file(cert).unwrap();
+        std::fs::remove_file(key).unwrap();
+    }
+
+    #[test]
+    fn a_certificate_needs_both_files_and_both_must_be_usable() {
+        let (cert, key) = tls_files("half");
+        let (cert, key) = (cert.to_str().unwrap(), key.to_str().unwrap());
+        for one in [(TLS_CERT_FILE, cert), (TLS_KEY_FILE, key)] {
+            let text = refusal(&[one]);
+            assert!(text.contains(TLS_CERT_FILE) && text.contains(TLS_KEY_FILE));
+            // The override does not excuse half a setting.
+            refusal(&[one, ("OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC", "true")]);
+        }
+        let junk = key_file("junk", "secretmarker");
+        let text = refusal(&[
+            (TLS_CERT_FILE, cert),
+            (TLS_KEY_FILE, junk.to_str().unwrap()),
+        ]);
+        assert!(text.contains(TLS_KEY_FILE), "{text}");
+        assert!(!text.contains("secretmarker"));
+        let text = refusal(&[(TLS_CERT_FILE, "/nonexistent"), (TLS_KEY_FILE, key)]);
+        assert!(text.contains(TLS_CERT_FILE), "{text}");
+        for path in [cert, key] {
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_file(junk).unwrap();
+    }
+
+    #[test]
+    fn a_self_signed_certificate_is_enough_to_listen_publicly() {
+        let c = with(&[
+            ("OPENWORKPLACE_SMTP_LISTEN", "0.0.0.0:2525"),
+            (TLS_SELF_SIGNED, "true"),
+        ])
+        .unwrap();
+        assert!(c.tls.is_some());
+        let (cert, key) = tls_files("both");
+        let text = refusal(&[
+            (TLS_SELF_SIGNED, "true"),
+            (TLS_CERT_FILE, cert.to_str().unwrap()),
+            (TLS_KEY_FILE, key.to_str().unwrap()),
+        ]);
+        assert!(text.contains(TLS_SELF_SIGNED), "{text}");
+    }
+
+    #[test]
+    fn smtp_leaves_loopback_without_tls_only_when_a_setting_says_so() {
         for address in ["0.0.0.0:25", "[::]:25", "192.0.2.1:25"] {
             let listen = ("OPENWORKPLACE_SMTP_LISTEN", address);
             let text = refusal(&[listen]);
             assert!(text.contains("OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC"));
+            assert!(text.contains(TLS_CERT_FILE) && text.contains(TLS_KEY_FILE));
             assert!(
                 refusal(&[
                     listen,

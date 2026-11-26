@@ -25,11 +25,13 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+rcgen.workspace = true
 clap = { version = "4", features = ["derive"] }
 data-encoding = "2"
 mail-parser = { version = "1", features = ["full_encoding"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = "1"
+
 
 [lints]
 workspace = true

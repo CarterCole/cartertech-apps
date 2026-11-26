@@ -1,6 +1,6 @@
-# For trying OpenWorkplace on your own machine. Not a production deployment: SMTP has no
-# STARTTLS, so it is published on loopback only, and sender authentication is off so test
-# mail works without public DNS.
+# For trying OpenWorkplace on your own machine. Not a production deployment: SMTP offers
+# STARTTLS with a throwaway certificate that senders cannot verify, it is published on
+# loopback only, and sender authentication is off so test mail works without public DNS.
 #
 #   docker compose up --build -d        (needs ../../kith-openworkplace; see Dockerfile)
 #   docker compose exec openworkplace openworkplace --help
@@ -52,7 +52,8 @@ services:
       OPENWORKPLACE_KITH_HUB_URL: ${OPENWORKPLACE_KITH_HUB_URL:-}
       OPENWORKPLACE_HOSTNAME: localhost
       OPENWORKPLACE_SMTP_LISTEN: 0.0.0.0:2525
-      OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC: "true"
+      # For trials only: a certificate made at each start, which senders cannot verify.
+      OPENWORKPLACE_TLS_SELF_SIGNED: "true"
       OPENWORKPLACE_SMTP_AUTH: none
     ports: ["127.0.0.1:${OPENWORKPLACE_SMTP_PORT:-2525}:2525"]
     volumes:

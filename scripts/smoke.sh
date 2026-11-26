@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # End to end, the "done" condition of docs/design.md's first slice: run the server, send it a
-# message with a tracking pixel and a unique canary string over real SMTP, read it back with a
-# device key, and find the canary nowhere in the database, the blob directory or the log.
+# message with a tracking pixel and a unique canary string over real SMTP with STARTTLS
+# (trusting only a certificate made here), read it back with a device key, and find the canary nowhere in the database, the blob directory or the log.
 # On the way: only a receive-key record signed by the account's own Kith identity is taken,
 # and once that device is revoked, new mail gets 451. Uses a throwaway ("trial") identity.
 #
-#   scripts/smoke.sh      needs Docker, cargo, python3 and curl
+#   scripts/smoke.sh      needs Docker, cargo, python3, openssl and curl
 #
 # Uses the throwaway Postgres of scripts/test-db.sh in a database of its own, and stops the
 # container afterwards unless it was already running. Respects CARGO_TARGET_DIR.
@@ -50,7 +50,7 @@ step() { echo "smoke: $*"; }
 has() { grep -qF -- "$2" "$1" || fail "expected '$2' in $(basename "$1"):
 $(cat "$1")"; }
 
-for tool in docker cargo python3 curl; do
+for tool in docker cargo python3 openssl curl; do
   command -v "$tool" >/dev/null || fail "$tool is not installed"
 done
 docker info >/dev/null 2>&1 || fail "Docker is not available"
@@ -84,6 +84,21 @@ export RUST_LOG=info
 "$bin" binding-key new "$tmp/binding.key"
 export OPENWORKPLACE_BINDING_KEY_FILE="$tmp/binding.key"
 
+# certificate NAME: a throwaway self-signed certificate and its key.
+certificate() {
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
+    -subj /CN=mx.example.net -addext subjectAltName=DNS:mx.example.net,IP:127.0.0.1 \
+    -addext basicConstraints=critical,CA:FALSE \
+    -keyout "$tmp/$1-key.pem" -out "$tmp/$1-cert.pem" 2>"$tmp/openssl.log" ||
+    fail "openssl failed: $(cat "$tmp/openssl.log")"
+}
+certificate first
+certificate second
+cp "$tmp/first-cert.pem" "$tmp/tls-cert.pem"
+cp "$tmp/first-key.pem" "$tmp/tls-key.pem"
+export OPENWORKPLACE_TLS_CERT_FILE="$tmp/tls-cert.pem"
+export OPENWORKPLACE_TLS_KEY_FILE="$tmp/tls-key.pem"
+
 step "starting the server"
 # Port 0: the system picks free ports, which the server logs. No sender authentication, so
 # that nothing asks DNS. TRACE, so that the log check below sees everything.
@@ -100,11 +115,65 @@ done
 [ -n "$ports" ] || fail "the server did not start listening"
 smtp=${ports% *}
 http=${ports#* }
-has "$tmp/server.log" "STARTTLS"
+has "$tmp/server.log" "SMTP offers STARTTLS"
 curl -fsS --noproxy '*' --max-time 10 "http://$http/livez" >/dev/null || fail "/livez failed"
 curl -fsS --noproxy '*' --max-time 10 "http://$http/readyz" >"$tmp/readyz" || fail "/readyz failed"
 has "$tmp/readyz" '"database":true'
 has "$tmp/readyz" '"blobs":true'
+has "$tmp/readyz" '"starttls":true'
+
+# The client of both checks: STARTTLS, trusting one certificate and nothing else.
+cat >"$tmp/starttls.py" <<'PY'
+import smtplib, ssl
+
+def secure(smtp, certificate):
+    context = ssl.create_default_context(cafile=certificate)
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+    assert context.cert_store_stats()["x509"] <= 1, "more than one certificate is trusted"
+    smtp.ehlo()
+    assert smtp.has_extn("starttls"), "STARTTLS is not offered"
+    smtp.starttls(context=context)
+    assert smtp.sock.version() in ("TLSv1.2", "TLSv1.3"), smtp.sock.version()
+    smtp.ehlo()
+    assert not smtp.has_extn("starttls"), "STARTTLS is offered inside TLS"
+PY
+cat >"$tmp/handshake.py" <<'PY'
+import pathlib, smtplib, ssl, sys
+
+sys.path.append(str(pathlib.Path(__file__).parent))
+from starttls import secure
+
+address, certificate = sys.argv[1:]
+host, port = address.rsplit(":", 1)
+try:
+    with smtplib.SMTP(host, int(port), local_hostname="client.example.com", timeout=30) as smtp:
+        secure(smtp, certificate)
+except ssl.SSLCertVerificationError:
+    sys.exit(3)
+PY
+# handshake NAME: the status of a STARTTLS that trusts only that certificate; 3 if the
+# server's does not verify against it.
+handshake() {
+  local status=0
+  python3 -I "$tmp/handshake.py" "$smtp" "$tmp/$1-cert.pem" || status=$?
+  echo "$status"
+}
+
+step "STARTTLS verifies against the certificate, and no other"
+[ "$(handshake first)" = 0 ] || fail "STARTTLS failed"
+[ "$(handshake second)" = 3 ] || fail "another certificate was accepted"
+
+step "a new certificate is taken on SIGHUP, without a restart"
+cp "$tmp/second-key.pem" "$tmp/tls-key.pem"
+cp "$tmp/second-cert.pem" "$tmp/tls-cert.pem"
+kill -HUP "$server"
+for _ in $(seq 1 100); do
+  grep -qF "TLS certificate reloaded" "$tmp/server.log" && break
+  sleep 0.1
+done
+has "$tmp/server.log" "TLS certificate reloaded"
+[ "$(handshake second)" = 0 ] || fail "the new certificate is not served"
+[ "$(handshake first)" = 3 ] || fail "the old certificate is still served"
 
 step "creating tenant, account, address and identity"
 tenant=$("$bin" tenant create)
@@ -152,13 +221,16 @@ token="owpixel$(random)"
 pixel_host=pixel.tracker.example
 pixel="https://$pixel_host/o/$token.gif"
 
-step "sending a message over SMTP"
+step "sending a message over SMTP with STARTTLS"
 cat >"$tmp/send.py" <<'PY'
-import smtplib, sys
+import pathlib, smtplib, sys
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
-address, canary, pixel = sys.argv[1:]
+sys.path.append(str(pathlib.Path(__file__).parent))
+from starttls import secure
+
+address, certificate, canary, pixel = sys.argv[1:]
 host, port = address.rsplit(":", 1)
 message = EmailMessage()
 message["From"] = "Smoke Sender <sender@sender.example>"
@@ -176,13 +248,14 @@ message.add_alternative(
 )
 assert message.as_bytes().count(canary.encode()) == 3
 with smtplib.SMTP(host, int(port), local_hostname="client.example.com", timeout=30) as smtp:
+    secure(smtp, certificate)
     try:
         smtp.send_message(message)
     except smtplib.SMTPRecipientsRefused as refused:
         codes = sorted({code for code, _ in refused.recipients.values()})
         sys.exit(f"refused {codes}")
 PY
-send() { python3 -I "$tmp/send.py" "$smtp" "$canary" "$pixel"; }
+send() { python3 -I "$tmp/send.py" "$smtp" "$tmp/second-cert.pem" "$canary" "$pixel"; }
 send || fail "the message was not accepted"
 
 step "reading it back with the device key"
@@ -239,6 +312,11 @@ has "$tmp/server.log" "stopped"
 
 step "searching the database, the blobs and the log for plaintext"
 docker exec "$PG" pg_dump -U postgres "$db" >"$tmp/dump.sql"
+for key in first second; do
+  if grep -qF -- "$(sed -n 2p "$tmp/$key-key.pem")" "$tmp/server.log"; then
+    fail "the log holds a TLS private key"
+  fi
+done
 secret=$(sed 's/.*://' "$device")
 binding=$(cat "$tmp/binding.key")
 python3 -I - "$tmp/dump.sql" "$tmp/blobs" "$tmp/server.log" "$canary" "$token" "$pixel_host" \

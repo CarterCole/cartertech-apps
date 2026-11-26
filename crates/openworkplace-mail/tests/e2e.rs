@@ -23,8 +23,8 @@ use data_encoding::BASE64_NOPAD;
 use kith_core::kel::Event;
 use openworkplace_mail::{
     AuthInput, AuthReport, Authenticator, BindingKey, Directory, DmarcPolicy, LogSource,
-    MailConfig, MailService, NoAuthentication, OpenError, SmtpConfig, SmtpServer, open_message,
-    open_summary,
+    MailConfig, MailService, NoAuthentication, OpenError, SmtpConfig, SmtpServer, TlsCertificate,
+    open_message, open_summary,
 };
 use openworkplace_store::{BlobStore, DirBlobStore, MessageQuery, PgStore, Store, sweep};
 use openworkplace_types::mail::{DkimVerdict, Verdict};
@@ -34,8 +34,11 @@ use openworkplace_types::vault::hpke::X25519Secret;
 use openworkplace_types::vault::wrap::KeyId;
 use openworkplace_types::{MailboxId, ObjectId, TenantId};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::ring};
 
 const CANARY: &str = "zebraquartz7319canary";
 
@@ -145,6 +148,17 @@ impl Stack {
         directory: Arc<Directory>,
         auth: Arc<dyn Authenticator>,
     ) -> Client {
+        let config = SmtpConfig::new("mx.example.net");
+        self.listen(blobs, directory, auth, config).await
+    }
+
+    async fn listen(
+        &self,
+        blobs: Arc<dyn BlobStore>,
+        directory: Arc<Directory>,
+        auth: Arc<dyn Authenticator>,
+        config: SmtpConfig,
+    ) -> Client {
         let service = MailService::new(
             Arc::new(self.store.clone()),
             blobs,
@@ -152,7 +166,7 @@ impl Stack {
             auth,
             MailConfig::new("mx.example.net"),
         );
-        let server = SmtpServer::new(Arc::new(service), SmtpConfig::new("mx.example.net"));
+        let server = SmtpServer::new(Arc::new(service), config);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -239,11 +253,11 @@ fn binding() -> BindingKey {
     BindingKey::from_bytes([9; 32])
 }
 
-struct Client {
-    stream: BufReader<TcpStream>,
+struct Client<S = TcpStream> {
+    stream: BufReader<S>,
 }
 
-impl Client {
+impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
     async fn reply(&mut self) -> (u16, String) {
         let mut all = String::new();
         loop {
@@ -803,5 +817,62 @@ async fn a_stale_key_log_defers_mail() {
     assert_eq!(client.command("MAIL FROM:<ann@sender.example>").await, 250);
     assert_eq!(client.command("RCPT TO:<bob@example.com>").await, 451);
     assert_eq!(s.count("message").await, 0);
+    s.drop().await;
+}
+
+#[tokio::test]
+async fn mail_over_starttls_records_the_tls_session() {
+    let Some(s) = Stack::new().await else { return };
+    let phone = ExchangeKey::generate();
+    let account = s.account(&["bob@example.com"], &[&phone]).await;
+    let issued = rcgen::generate_simple_self_signed(vec!["mx.example.net".to_owned()]).unwrap();
+    std::fs::create_dir_all(&s.root).unwrap();
+    let (cert, key) = (s.root.join("tls-cert.pem"), s.root.join("tls-key.pem"));
+    std::fs::write(&cert, issued.cert.pem()).unwrap();
+    std::fs::write(&key, issued.signing_key.serialize_pem()).unwrap();
+    let mut config = SmtpConfig::new("mx.example.net");
+    config.tls = Some(TlsCertificate::load(&cert, &key).unwrap());
+    let blobs = Arc::new(s.blobs.clone());
+    let auth = Arc::new(NoAuthentication);
+    let mut clear = s.listen(blobs, s.directory.clone(), auth, config).await;
+    assert_eq!(clear.command("EHLO client.example").await, 250);
+    assert_eq!(clear.command("STARTTLS").await, 220);
+
+    let mut roots = RootCertStore::empty();
+    roots.add(issued.cert.der().clone()).unwrap();
+    let tls = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let stream = TlsConnector::from(Arc::new(tls))
+        .connect(
+            ServerName::try_from("mx.example.net").unwrap(),
+            clear.stream.into_inner(),
+        )
+        .await
+        .unwrap();
+    let mut client = Client {
+        stream: BufReader::new(stream),
+    };
+    assert_eq!(client.command("EHLO client.example").await, 250);
+    let message = "From: a@sender.example\r\n\r\nhello\r\n";
+    let (code, text) = client.mail("", &["bob@example.com"], message).await;
+    assert_eq!(code, 250, "{text}");
+
+    let listed = s
+        .store
+        .messages(account.id, MessageQuery::default())
+        .await
+        .unwrap();
+    let m = open_message(&s.store, &s.blobs, account.id, listed[0].id, &phone)
+        .await
+        .unwrap();
+    let raw = std::str::from_utf8(&m.raw).unwrap();
+    assert!(raw.contains("by mx.example.net with ESMTPS id "), "{raw}");
+    assert!(raw.contains("\r\n\ttls TLS_"), "{raw}");
+    assert!(raw.ends_with(message));
+    let cipher = m.document.arrival.unwrap().client.unwrap().tls.unwrap();
+    assert!(raw.contains(&cipher));
     s.drop().await;
 }

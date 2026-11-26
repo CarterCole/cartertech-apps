@@ -55,7 +55,9 @@ fn serve_refuses_a_public_smtp_address_before_it_connects_to_anything() {
     assert_eq!(refused.status.code(), Some(1));
     let error = text(&refused.stderr);
     assert!(
-        error.contains("STARTTLS") && error.contains("[config]"),
+        error.contains("STARTTLS")
+            && error.contains("OPENWORKPLACE_TLS_CERT_FILE")
+            && error.contains("[config]"),
         "{error}"
     );
 }

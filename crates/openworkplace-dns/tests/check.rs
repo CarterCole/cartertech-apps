@@ -382,6 +382,35 @@ async fn mx() {
 }
 
 #[tokio::test]
+async fn a_null_mx_is_named_and_never_shown_as_an_empty_host() {
+    let r = run(|dns, _| apex_mx(dns, &[(0, ".")])).await;
+    let ours = r.get("mx.ours").unwrap();
+    reason(&r, "mx.ours", Status::Fail, "none_ours");
+    assert!(
+        ours.message.contains("MX 0 .") && !ours.message.contains("goes to ,"),
+        "{}",
+        ours.message
+    );
+    // The fixes replace the null record, not only add ours beside it.
+    assert!(ours.fixes.iter().any(|f| f.action == FixAction::Delete));
+    assert!(ours.fixes.iter().any(|f| f.action == FixAction::Add));
+
+    let mut i = input(MODE);
+    i.delivery = DeliveryMode::External;
+    let mut dns = good(&i);
+    apex_mx(&mut dns, &[(0, ".")]);
+    let r = check_domain(&dns, &i).await;
+    for id in ["mx.present", "mx.ours"] {
+        let result = expect(&r, id, Status::Info);
+        assert!(
+            result.message.contains("MX 0 .") && !result.message.contains("()"),
+            "{}",
+            result.message
+        );
+    }
+}
+
+#[tokio::test]
 async fn mx_delivery_modes() {
     let mut i = input(MODE);
     i.delivery = DeliveryMode::Split {

@@ -14,7 +14,12 @@ struct Mx {
 }
 
 fn list<'a>(hosts: impl IntoIterator<Item = &'a str>) -> String {
-    let shown: Vec<String> = hosts.into_iter().map(show).collect();
+    // The null MX names no host.
+    let name = |host: &str| match host {
+        "" => "the null record `MX 0 .`".to_owned(),
+        host => show(host),
+    };
+    let shown: Vec<String> = hosts.into_iter().map(name).collect();
     shown.join(", ")
 }
 
@@ -50,7 +55,13 @@ pub(super) async fn check<R: Resolver>(ctx: &mut Ctx<'_, R>) {
 
     if ctx.input.delivery == DeliveryMode::External {
         let hosts = list(found.iter().map(|m| m.host.as_str()));
-        let message = format!("Mail for this domain is delivered elsewhere ({hosts}).");
+        let message = if found.is_empty() {
+            "Mail for this domain is delivered elsewhere, but it has no MX records.".to_owned()
+        } else if found.iter().all(|m| m.host.is_empty()) {
+            "The record `MX 0 .` says this domain accepts no mail, here or elsewhere.".to_owned()
+        } else {
+            format!("Mail for this domain is delivered elsewhere ({hosts}).")
+        };
         ctx.push("mx.present", Status::Info, message.clone());
         ctx.push("mx.ours", Status::Info, message);
         return;
@@ -117,7 +128,14 @@ pub(super) async fn check<R: Resolver>(ctx: &mut Ctx<'_, R>) {
         .map(|m| m.preference)
         .min();
 
-    if missing.len() == ours.len() {
+    if real.is_empty() {
+        // Only the null MX: there is no other host to name.
+        fixes.splice(0..0, found.iter().map(|m| delete(ctx, m)));
+        let message = format!(
+            "The record `MX 0 .` says {domain} accepts no mail. Replace it with: {wanted}."
+        );
+        ctx.explain("mx.ours", Status::Fail, Some("none_ours"), message, fixes);
+    } else if missing.len() == ours.len() {
         let message = format!(
             "Mail for {domain} goes to {}, not to this service. Replace those MX records with: {wanted}.",
             list(real.iter().map(|m| m.host.as_str()))

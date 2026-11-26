@@ -13,6 +13,7 @@ use axum::routing::get;
 use openworkplace_mail::mailauth::DnsAuthentication;
 use openworkplace_mail::{
     Authenticator, Directory, MailConfig, MailService, NoAuthentication, SmtpConfig, SmtpServer,
+    TlsCertificate,
 };
 use openworkplace_store::{BlobStore, DirBlobStore, PENDING_GRACE, PgStore, Store, sweep};
 use serde::Serialize;
@@ -29,18 +30,21 @@ const CONNECTIONS: u32 = 20;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// The most objects one call to the sweeper's store takes.
 const SWEEP_BATCH: u64 = 1000;
+/// Between looks at the certificate files for a change.
+const TLS_RELOAD_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 struct Health {
     store: PgStore,
     blob_dir: PathBuf,
+    starttls: bool,
 }
 
 #[derive(Serialize)]
 struct Readiness {
     database: bool,
     blobs: bool,
-    /// SMTP has no STARTTLS yet.
+    /// Whether SMTP offers STARTTLS. Not a dependency: it does not change the status.
     starttls: bool,
 }
 
@@ -59,7 +63,7 @@ async fn readyz(State(health): State<Health>) -> (StatusCode, Json<Readiness>) {
     let body = Readiness {
         database,
         blobs,
-        starttls: false,
+        starttls: health.starttls,
     };
     (status, Json(body))
 }
@@ -116,6 +120,63 @@ async fn sweeper(
     }
 }
 
+/// Read the certificate files again on SIGHUP, and now and then in case they changed.
+/// Without a certificate, SIGHUP is only noted.
+async fn reloader(
+    certificate: Option<Arc<TlsCertificate>>,
+    mut hangups: Hangups,
+    stop: watch::Receiver<bool>,
+) {
+    let mut ticks = tokio::time::interval(TLS_RELOAD_INTERVAL);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let work = async {
+        loop {
+            let asked = tokio::select! {
+                _ = ticks.tick() => false,
+                () = hangups.next() => true,
+            };
+            match certificate.as_ref().map(|c| c.reload()) {
+                None if asked => tracing::info!("SIGHUP: there is no TLS certificate to reload"),
+                Some(Ok(true)) => tracing::info!("TLS certificate reloaded"),
+                Some(Ok(false)) if asked => tracing::info!("TLS certificate unchanged"),
+                Some(Err(e)) => tracing::warn!(
+                    error = %e,
+                    "TLS certificate not reloaded; the one loaded before stays in use"
+                ),
+                None | Some(Ok(false)) => {}
+            }
+        }
+    };
+    tokio::select! {
+        () = work => {}
+        () = stopped(stop) => {}
+    }
+}
+
+/// SIGHUP, where there is one.
+struct Hangups(#[cfg(unix)] tokio::signal::unix::Signal);
+
+impl Hangups {
+    /// The handler is installed when this returns.
+    fn new() -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Ok(Hangups(signal(SignalKind::hangup())?))
+        }
+        #[cfg(not(unix))]
+        Ok(Hangups())
+    }
+
+    async fn next(&mut self) {
+        #[cfg(unix)]
+        if self.0.recv().await.is_some() {
+            return;
+        }
+        std::future::pending().await
+    }
+}
+
 /// Completes on Ctrl-C or SIGTERM. The handlers are installed when this returns.
 fn signals() -> std::io::Result<impl Future<Output = ()>> {
     #[cfg(unix)]
@@ -145,10 +206,12 @@ async fn bind(what: &'static str, address: std::net::SocketAddr) -> Result<TcpLi
 /// Run until asked to stop.
 pub async fn run(env: &Env) -> Result<(), Error> {
     let config = ServeConfig::read(env)?;
-    let signals = signals().map_err(|source| Error::Server {
+    let no_signals = |source| Error::Server {
         what: "cannot handle signals",
         source,
-    })?;
+    };
+    let signals = signals().map_err(no_signals)?;
+    let hangups = Hangups::new().map_err(no_signals)?;
 
     let store = PgStore::connect(&config.database_url, CONNECTIONS).await?;
     store.migrate().await?;
@@ -177,18 +240,23 @@ pub async fn run(env: &Env) -> Result<(), Error> {
         auth,
         MailConfig::new(config.hostname.clone()),
     );
-    let smtp = SmtpServer::new(Arc::new(service), SmtpConfig::new(config.hostname.clone()));
+    let mut smtp_config = SmtpConfig::new(config.hostname.clone());
+    smtp_config.tls = config.tls.clone();
+    let smtp = SmtpServer::new(Arc::new(service), smtp_config);
 
     let smtp_listener = bind("cannot listen for SMTP", config.smtp_listen).await?;
     let http_listener = bind("cannot listen for HTTP", config.http_listen).await?;
     let smtp_address = smtp_listener.local_addr()?;
     let http_address = http_listener.local_addr()?;
-    tracing::warn!(
-        "SMTP has no STARTTLS yet: mail arrives in plaintext. Do not expose this listener \
-         without a TLS terminating proxy"
-    );
-    if !is_loopback(smtp_address) {
-        tracing::warn!("SMTP accepts plaintext connections from the network");
+    if config.tls.is_some() {
+        tracing::info!("SMTP offers STARTTLS; senders that do not ask for it send in plaintext");
+    } else {
+        tracing::warn!(
+            "no TLS certificate: SMTP does not offer STARTTLS, mail arrives in plaintext"
+        );
+        if !is_loopback(smtp_address) {
+            tracing::warn!("SMTP accepts plaintext connections from the network");
+        }
     }
     tracing::info!(smtp = %smtp_address, http = %http_address, "listening");
 
@@ -199,7 +267,9 @@ pub async fn run(env: &Env) -> Result<(), Error> {
         config.sweep_interval,
         stop.clone(),
     ));
+    let reloading = tokio::spawn(reloader(config.tls.clone(), hangups, stop.clone()));
     let health = router(Health {
+        starttls: config.tls.is_some(),
         store: store.clone(),
         blob_dir: config.blob_dir.clone(),
     });
@@ -237,6 +307,9 @@ pub async fn run(env: &Env) -> Result<(), Error> {
     );
     if sweeping.await.is_err() {
         tracing::error!("the blob sweeper failed");
+    }
+    if reloading.await.is_err() {
+        tracing::error!("the certificate reloader failed");
     }
     store.close().await;
     mail.map_err(|source| Error::Server {

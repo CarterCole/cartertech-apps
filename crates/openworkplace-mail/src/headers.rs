@@ -9,6 +9,7 @@ use openworkplace_types::EmailAddress;
 use openworkplace_types::mail::Verdict;
 
 use crate::auth::AuthReport;
+use crate::smtp::TlsInfo;
 
 const MAX_HEADER_LEN: usize = 256 << 10;
 const MAX_FIELDS: usize = 1000;
@@ -240,6 +241,8 @@ pub(crate) struct Trace<'a> {
     pub queue_id: &'a str,
     pub ip: IpAddr,
     pub helo: &'a str,
+    /// `None` for a message that came in cleartext.
+    pub tls: Option<&'a TlsInfo>,
     pub mail_from: Option<&'a str>,
     pub delivered_to: &'a str,
     /// Named only when the transaction had exactly one recipient.
@@ -260,9 +263,17 @@ impl Trace<'_> {
             .only_recipient
             .map(|r| format!("\r\n\tfor <{r}>"))
             .unwrap_or_default();
+        // RFC 8314 section 4.3: the protocol says TLS was used, and a clause says how.
+        let (protocol, tls_clause) = match self.tls {
+            Some(tls) => (
+                "ESMTPS",
+                format!("\r\n\ttls {} ({})", tls.cipher, tls.version),
+            ),
+            None => ("ESMTP", String::new()),
+        };
         format!(
             "Return-Path: <{}>\r\nDelivered-To: {}\r\n\
-             Received: from {} ([{ip}])\r\n\tby {} with ESMTP id {}{for_clause};\r\n\t{}\r\n{}",
+             Received: from {} ([{ip}])\r\n\tby {} with {protocol} id {}{for_clause}{tls_clause};\r\n\t{}\r\n{}",
             self.mail_from.unwrap_or_default(),
             self.delivered_to,
             self.helo,
@@ -283,6 +294,44 @@ mod tests {
     fn checked(message: &str) -> Result<(), Refused> {
         let (fields, _) = split(message.as_bytes())?;
         check(&fields, HOST, &["bob@example.com".parse().unwrap()])
+    }
+
+    #[test]
+    fn the_received_field_says_whether_tls_was_used() {
+        let report = AuthReport::unavailable();
+        let mut trace = Trace {
+            hostname: HOST,
+            queue_id: "q1",
+            ip: "192.0.2.1".parse().unwrap(),
+            helo: "client.example",
+            tls: None,
+            mail_from: None,
+            delivered_to: "bob@example.com",
+            only_recipient: Some("bob@example.com"),
+            seconds: 0,
+            report: &report,
+            from_domain: None,
+        };
+        let plain = trace.fields();
+        assert!(plain.contains(&format!("by {HOST} with ESMTP id q1\r\n\tfor")));
+        assert!(!plain.contains("ESMTPS") && !plain.contains("tls"));
+        let tls = TlsInfo {
+            version: "TLSv1.3",
+            cipher: "TLS_AES_256_GCM_SHA384".into(),
+        };
+        trace.tls = Some(&tls);
+        let sealed = trace.fields();
+        assert!(sealed.contains(&format!(
+            "by {HOST} with ESMTPS id q1\r\n\tfor <bob@example.com>\r\n\t\
+             tls TLS_AES_256_GCM_SHA384 (TLSv1.3);\r\n"
+        )));
+        // The loop check still knows the field as this server's.
+        let (fields, _) = split(sealed.as_bytes()).unwrap();
+        assert!(
+            fields
+                .iter()
+                .any(|f| f.is("Received") && own_received(f, HOST))
+        );
     }
 
     #[test]
@@ -366,6 +415,7 @@ mod tests {
             queue_id: "q1",
             ip: "2001:db8::1".parse().unwrap(),
             helo: "client.example",
+            tls: None,
             mail_from: None,
             delivered_to: "bob@example.com",
             only_recipient: Some("bob@example.com"),

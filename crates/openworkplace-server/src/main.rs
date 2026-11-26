@@ -49,8 +49,12 @@ Settings come from the environment:
                                     this many seconds (120)
   OPENWORKPLACE_HOSTNAME            this server's mail host name (localhost)
   OPENWORKPLACE_SMTP_LISTEN         SMTP address (127.0.0.1:2525)
+  OPENWORKPLACE_TLS_CERT_FILE       PEM certificate chain for SMTP STARTTLS, and
+  OPENWORKPLACE_TLS_KEY_FILE        its PEM private key (none: no STARTTLS); both are read
+                                    again on SIGHUP and when they change
+  OPENWORKPLACE_TLS_SELF_SIGNED     true makes a throwaway certificate at start (trials)
   OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC
-                                    true to bind SMTP beyond loopback; there is no STARTTLS
+                                    true to bind SMTP beyond loopback without a certificate
   OPENWORKPLACE_SMTP_AUTH           dns (SPF, DKIM, DMARC; the default) or none
   OPENWORKPLACE_HTTP_LISTEN         loopback health endpoint (127.0.0.1:8080)
   OPENWORKPLACE_SWEEP_INTERVAL_SECS how often abandoned blobs are removed (3600)

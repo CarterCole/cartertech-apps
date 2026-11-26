@@ -433,6 +433,7 @@ impl MailService {
                 queue_id: &queue_id,
                 ip: envelope.client_ip,
                 helo: &envelope.helo,
+                tls: envelope.tls.as_ref(),
                 mail_from: envelope.mail_from.as_deref(),
                 delivered_to: &delivered_to,
                 only_recipient: (envelope.recipients.len() == 1).then_some(delivered_to.as_str()),
@@ -470,7 +471,7 @@ impl MailService {
                         std::net::IpAddr::V6(ip) => ip.octets().to_vec(),
                     })),
                     helo: Some(envelope.helo.clone()),
-                    tls: None,
+                    tls: envelope.tls.as_ref().map(|t| t.cipher.clone()),
                 }),
                 auth: Some(report.sealed()),
             };

@@ -1,14 +1,16 @@
-//! A minimal, strict ESMTP receiver for a mail exchanger: CRLF only, size limits, and no
-//! relaying, because only recipients the [`Backend`] knows are accepted. No STARTTLS, no
-//! AUTH, no CHUNKING and no SMTPUTF8 yet.
+//! A minimal, strict ESMTP receiver for a mail exchanger: CRLF only, limits on time,
+//! rate, size and count, and no relaying, because only recipients the [`Backend`] knows
+//! are accepted. STARTTLS (RFC 3207) is offered when there is a certificate and never
+//! required. No AUTH, no CHUNKING and no SMTPUTF8 yet.
 
 mod command;
 mod data;
 mod session;
+mod tls;
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -19,6 +21,8 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use zeroize::Zeroizing;
+
+pub use tls::{TlsCertificate, TlsError, TlsInfo};
 
 /// A reply: basic code, enhanced status code and text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +61,8 @@ pub struct Envelope {
     pub mail_from: Option<String>,
     /// The accepted recipients.
     pub recipients: Vec<EmailAddress>,
+    /// The TLS session the message came over; `None` for cleartext.
+    pub tls: Option<TlsInfo>,
 }
 
 /// The answer to `RCPT TO`.
@@ -85,45 +91,75 @@ pub trait Backend: Send + Sync + 'static {
     async fn deliver(&self, envelope: &Envelope, message: Zeroizing<Vec<u8>>) -> Reply;
 }
 
-/// Limits of the receiver.
+/// What the receiver offers, and its limits.
 #[derive(Debug, Clone)]
 pub struct SmtpConfig {
     /// The name in the greeting.
     pub hostname: String,
+    /// The certificate for STARTTLS, which is offered only when there is one.
+    pub tls: Option<Arc<TlsCertificate>>,
     /// The most octets of one message (`SIZE`).
     pub max_message_size: usize,
     /// The most recipients of one transaction.
     pub max_recipients: usize,
+    /// The most `RCPT` commands of one session, accepted or not.
+    pub max_session_recipients: usize,
     /// The most connections at once.
     pub max_connections: usize,
-    /// The most connections at once from one address.
+    /// The most connections at once from one client: an IPv4 address or an IPv6 /64.
     pub max_connections_per_ip: usize,
     /// The most messages held in memory at once.
     pub max_messages_in_memory: usize,
-    /// Error replies before the connection is closed.
+    /// The most of those that one client may hold.
+    pub max_messages_per_ip: usize,
+    /// Refused commands before the connection is closed.
     pub max_errors: usize,
     /// Unknown recipients before the connection is closed.
     pub max_unknown_recipients: usize,
-    /// How long to wait for a command, or for more of a message.
-    pub idle_timeout: Duration,
+    /// The most commands, `RCPT` and `QUIT` aside, from the start of a session or its
+    /// last accepted message.
+    pub max_commands: usize,
+    /// How long to wait for a whole command line, or for the peer to take a reply.
+    pub command_timeout: Duration,
+    /// How long a TLS handshake may take.
+    pub handshake_timeout: Duration,
+    /// How long to wait for more of a message.
+    pub data_block_timeout: Duration,
     /// How long one message may take to arrive.
     pub data_timeout: Duration,
+    /// The least octets a second a message must arrive at, measured over each
+    /// `data_rate_window` on its own; 0 for no minimum.
+    pub min_data_rate: u32,
+    /// The span the data rate is measured over.
+    pub data_rate_window: Duration,
+    /// The age at which a session gets no further command or handshake.
+    pub session_timeout: Duration,
 }
 
 impl SmtpConfig {
-    /// The defaults for a server of this name.
+    /// The defaults for a server of this name, without TLS. The command and data
+    /// timeouts are those of RFC 5321 section 4.5.3.2.
     pub fn new(hostname: impl Into<String>) -> Self {
         SmtpConfig {
             hostname: hostname.into(),
+            tls: None,
             max_message_size: 50 << 20,
             max_recipients: 100,
+            max_session_recipients: 1000,
             max_connections: 100,
             max_connections_per_ip: 10,
             max_messages_in_memory: 16,
+            max_messages_per_ip: 4,
             max_errors: 20,
             max_unknown_recipients: 5,
-            idle_timeout: Duration::from_secs(300),
+            max_commands: 100,
+            command_timeout: Duration::from_secs(300),
+            handshake_timeout: Duration::from_secs(60),
+            data_block_timeout: Duration::from_secs(180),
             data_timeout: Duration::from_secs(600),
+            min_data_rate: 500,
+            data_rate_window: Duration::from_secs(60),
+            session_timeout: Duration::from_secs(3600),
         }
     }
 }
@@ -131,10 +167,59 @@ impl SmtpConfig {
 /// How long open sessions may finish after shutdown is asked.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
+/// What one client is counted by: an IPv4 address, or the /64 of an IPv6 address, which
+/// is the least one host is usually given.
+fn client(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from_bits(ip.to_bits() & (u128::MAX << 64))),
+        ip => ip,
+    }
+}
+
+/// How many of something each client holds.
+#[derive(Clone, Default)]
+pub(crate) struct PerClient(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+/// Counts one of them while it lives.
+pub(crate) struct ClientSlot {
+    held: PerClient,
+    client: IpAddr,
+}
+
+impl PerClient {
+    /// One more for the client of `ip`, unless it already holds `max`.
+    pub fn take(&self, ip: IpAddr, max: usize) -> Option<ClientSlot> {
+        let client = client(ip);
+        let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = map.get(&client).copied().unwrap_or(0);
+        if held >= max {
+            return None;
+        }
+        map.insert(client, held + 1);
+        Some(ClientSlot {
+            held: self.clone(),
+            client,
+        })
+    }
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        let mut map = self.held.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = map.get_mut(&self.client) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.client);
+            }
+        }
+    }
+}
+
 pub(crate) struct Shared {
     pub config: SmtpConfig,
     pub backend: Arc<dyn Backend>,
     pub messages: Semaphore,
+    pub messages_per_client: PerClient,
 }
 
 /// The receiver.
@@ -142,25 +227,7 @@ pub(crate) struct Shared {
 pub struct SmtpServer {
     shared: Arc<Shared>,
     connections: Arc<Semaphore>,
-    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
-}
-
-/// Counts one address's connection while it lives.
-struct IpSlot {
-    map: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    ip: IpAddr,
-}
-
-impl Drop for IpSlot {
-    fn drop(&mut self) {
-        let mut map = self.map.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(n) = map.get_mut(&self.ip) {
-            *n -= 1;
-            if *n == 0 {
-                map.remove(&self.ip);
-            }
-        }
-    }
+    connections_per_client: PerClient,
 }
 
 impl SmtpServer {
@@ -170,11 +237,12 @@ impl SmtpServer {
         SmtpServer {
             shared: Arc::new(Shared {
                 messages: Semaphore::new(config.max_messages_in_memory),
+                messages_per_client: PerClient::default(),
                 config,
                 backend,
             }),
             connections,
-            per_ip: Arc::default(),
+            connections_per_client: PerClient::default(),
         }
     }
 
@@ -184,19 +252,6 @@ impl SmtpServer {
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
         session::run(&self.shared, stream, peer).await
-    }
-
-    fn ip_slot(&self, ip: IpAddr) -> Option<IpSlot> {
-        let mut map = self.per_ip.lock().unwrap_or_else(PoisonError::into_inner);
-        let n = map.entry(ip).or_insert(0);
-        if *n >= self.shared.config.max_connections_per_ip {
-            return None;
-        }
-        *n += 1;
-        Some(IpSlot {
-            map: self.per_ip.clone(),
-            ip,
-        })
     }
 
     /// Accept connections until `shutdown` completes, then let open sessions finish for
@@ -223,18 +278,27 @@ impl SmtpServer {
                 }
             };
             let ip = peer.ip().to_canonical();
-            let slots = self
-                .connections
-                .clone()
-                .try_acquire_owned()
-                .ok()
-                .zip(self.ip_slot(ip));
-            let Some(slots) = slots else {
-                let busy = Reply::new(421, "4.3.2", "Service busy, try again later");
-                // A short line always fits the socket buffer; never wait for the peer.
-                let _ = stream.try_write(busy.line().as_bytes());
-                let _ = tokio::time::timeout(Duration::from_secs(1), stream.shutdown()).await;
-                continue;
+            let all = self.connections.clone().try_acquire_owned().ok();
+            let own = self
+                .connections_per_client
+                .take(ip, self.shared.config.max_connections_per_ip);
+            let slots = match (all, own) {
+                (Some(all), Some(own)) => Ok((all, own)),
+                (None, _) => Err(Reply::new(421, "4.3.2", "Service busy, try again later")),
+                (Some(_), None) => Err(Reply::new(
+                    421,
+                    "4.7.0",
+                    "Too many connections from your network",
+                )),
+            };
+            let slots = match slots {
+                Ok(slots) => slots,
+                Err(busy) => {
+                    // A short line always fits the socket buffer; never wait for the peer.
+                    let _ = stream.try_write(busy.line().as_bytes());
+                    let _ = tokio::time::timeout(Duration::from_secs(1), stream.shutdown()).await;
+                    continue;
+                }
             };
             let server = self.clone();
             sessions.spawn(async move {
@@ -249,5 +313,24 @@ impl SmtpServer {
             sessions.shutdown().await;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_client_is_an_ipv4_address_or_an_ipv6_64() {
+        let of = |ip: &str| client(ip.parse().unwrap()).to_string();
+        assert_eq!(of("192.0.2.9"), "192.0.2.9");
+        assert_eq!(of("::ffff:192.0.2.9"), "192.0.2.9");
+        assert_eq!(of("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::");
+        let held = PerClient::default();
+        let first = held.take("192.0.2.9".parse().unwrap(), 1).unwrap();
+        assert!(held.take("192.0.2.9".parse().unwrap(), 1).is_none());
+        drop(first);
+        assert!(held.0.lock().unwrap().is_empty());
+        assert!(held.take("192.0.2.9".parse().unwrap(), 0).is_none());
     }
 }

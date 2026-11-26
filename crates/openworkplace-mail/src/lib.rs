@@ -9,9 +9,9 @@
 //! body is written to the database, the blob store or the log. An account with no
 //! recipient key gets `451`, never unreadable or unsealed mail.
 //!
-//! There is no STARTTLS yet, so this listener must not face the internet without a TLS
-//! terminating proxy in front of it, and the proxy hides the client address that SPF
-//! needs.
+//! The receiver offers STARTTLS when [`SmtpConfig::tls`] holds a certificate. It does not
+//! require it (RFC 3207 section 4), so mail from a sender that does not ask for TLS still
+//! arrives in cleartext.
 
 #![cfg_attr(
     test,
@@ -40,4 +40,4 @@ pub use directory::{
     Update, is_kith_did,
 };
 pub use open::{OpenError, OpenedMessage, open_message, open_summary};
-pub use smtp::{Backend, Envelope, Reply, SmtpConfig, SmtpServer};
+pub use smtp::{Backend, Envelope, Reply, SmtpConfig, SmtpServer, TlsCertificate};

@@ -2,6 +2,7 @@
 
 use std::io;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use openworkplace_types::EmailAddress;
@@ -11,7 +12,7 @@ use zeroize::Zeroizing;
 
 use super::command::{self, Bad, Command};
 use super::data::{Decoder, Fault};
-use super::{Envelope, RecipientCheck, Reply, Shared};
+use super::{Envelope, RecipientCheck, Reply, Shared, SmtpConfig, TlsCertificate, TlsInfo};
 
 /// The longest command line, CRLF included.
 const MAX_COMMAND: usize = 1024;
@@ -21,7 +22,8 @@ struct Connection<S> {
     stream: S,
     /// Received and not yet used.
     buffer: Zeroizing<Vec<u8>>,
-    idle: Duration,
+    /// How long a command may take to arrive, and a reply to leave.
+    patience: Duration,
 }
 
 enum Line {
@@ -34,10 +36,22 @@ enum Line {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
-    /// Read more into the buffer; 0 at the end of the stream.
+    fn new(stream: S, patience: Duration) -> Self {
+        Connection {
+            stream,
+            // Room for a read after a partial line, so it rarely moves.
+            buffer: Zeroizing::new(Vec::with_capacity(MAX_COMMAND + READ_SIZE)),
+            patience,
+        }
+    }
+
+    /// Read more into the buffer; 0 at the end of the stream, `None` past `deadline`.
     async fn fill(&mut self, deadline: Instant) -> io::Result<Option<usize>> {
-        let deadline = deadline.min(Instant::now() + self.idle);
         let mut chunk = Zeroizing::new([0u8; READ_SIZE]);
+        // A timeout alone would let a peer that always has bytes ready run past it.
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
         match timeout_at(deadline, self.stream.read(chunk.as_mut_slice())).await {
             Ok(n) => {
                 let n = n?;
@@ -49,8 +63,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
         }
     }
 
-    async fn line(&mut self) -> io::Result<Line> {
-        let deadline = Instant::now() + self.idle;
+    /// The next command line, which must be complete by the earlier of `session_end`
+    /// and the command timeout, however many pieces it comes in.
+    async fn line(&mut self, session_end: Instant) -> io::Result<Line> {
+        let deadline = session_end.min(Instant::now() + self.patience);
+        if Instant::now() >= session_end {
+            return Ok(Line::Timeout);
+        }
         loop {
             // The first CR or LF must be a CR followed by an LF.
             if let Some(at) = self.buffer.iter().position(|b| matches!(b, b'\r' | b'\n')) {
@@ -78,7 +97,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Connection<S> {
     }
 
     async fn send(&mut self, text: &str) -> io::Result<()> {
-        timeout(self.idle, async {
+        timeout(self.patience, async {
             self.stream.write_all(text.as_bytes()).await?;
             self.stream.flush().await
         })
@@ -115,43 +134,164 @@ fn sequence(text: &'static str) -> Reply {
     Reply::new(503, "5.5.1", text)
 }
 
+/// What a session has used of its allowances. It is the server's own count, so it
+/// outlasts the TLS handshake.
+struct Spent {
+    /// When the session may take no further command.
+    end: Instant,
+    errors: usize,
+    unknown: usize,
+    /// Commands since the start or the last accepted message.
+    commands: usize,
+    recipients: usize,
+}
+
+/// How a message ended.
+enum Received {
+    Message(Zeroizing<Vec<u8>>),
+    Refused(Reply),
+    /// Send this, if anything, and close.
+    Close(Option<Reply>),
+}
+
+/// Read what follows the `354`, within the size limit, the timeouts and the least rate.
+async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
+    c: &mut Connection<S>,
+    config: &SmtpConfig,
+) -> io::Result<Received> {
+    let slow = |text| Ok(Received::Close(Some(Reply::new(421, "4.4.2", text))));
+    let start = Instant::now();
+    let end = start + config.data_timeout;
+    let least = u128::from(config.min_data_rate) * config.data_rate_window.as_millis() / 1000;
+    let mut window_end = start + config.data_rate_window;
+    let mut in_window: u128 = 0;
+    let mut last = start;
+    let mut decoder = Decoder::new(config.max_message_size);
+    loop {
+        if let Some(used) = decoder.push(&c.buffer) {
+            c.buffer.drain(..used);
+            break;
+        }
+        in_window += c.buffer.len() as u128;
+        c.buffer.clear();
+        let now = Instant::now();
+        let idle_end = last + config.data_block_timeout;
+        if now >= end || now >= idle_end {
+            return slow("Timeout during DATA");
+        }
+        if now >= window_end {
+            if in_window < least {
+                return slow("Message arriving too slowly");
+            }
+            // Each window stands alone: a burst earns no time to dawdle in.
+            window_end = now + config.data_rate_window;
+            in_window = 0;
+        }
+        match c.fill(end.min(idle_end).min(window_end)).await? {
+            // One of the deadlines passed; the checks above say which.
+            None => {}
+            // A message cut short is not a message.
+            Some(0) => return Ok(Received::Close(None)),
+            Some(_) => last = Instant::now(),
+        }
+    }
+    Ok(match decoder.finish() {
+        Ok(message) => Received::Message(message),
+        Err(Fault::BareNewline) => Received::Close(Some(Reply::new(
+            554,
+            "5.6.0",
+            "Bare CR or LF in message, see RFC 5321 section 2.3.8",
+        ))),
+        Err(Fault::Nul) => Received::Refused(Reply::new(554, "5.6.0", "NUL octet in message")),
+        Err(Fault::LineTooLong) => Received::Refused(Reply::new(554, "5.6.0", "Line too long")),
+        Err(Fault::TooLarge) => Received::Refused(Reply::new(552, "5.3.4", "Message too big")),
+    })
+}
+
+/// One connection: the greeting, and the dialogue before and after STARTTLS.
 pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin + Send>(
     shared: &Shared,
     stream: S,
     peer: IpAddr,
 ) -> io::Result<()> {
     let config = &shared.config;
-    let mut c = Connection {
-        stream,
-        // Room for a read after a partial line, so it rarely moves.
-        buffer: Zeroizing::new(Vec::with_capacity(MAX_COMMAND + READ_SIZE)),
-        idle: config.idle_timeout,
+    let mut spent = Spent {
+        end: Instant::now() + config.session_timeout,
+        errors: 0,
+        unknown: 0,
+        commands: 0,
+        recipients: 0,
     };
+    let mut c = Connection::new(stream, config.command_timeout);
     c.send(&format!("220 {} ESMTP\r\n", config.hostname))
         .await?;
+    let Some((stream, certificate)) = dialogue(shared, c, peer, None, &mut spent).await? else {
+        return Ok(());
+    };
+    let deadline = spent.end.min(Instant::now() + config.handshake_timeout);
+    let stream = timeout_at(deadline, certificate.acceptor().accept(stream))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    let info = TlsInfo::of(stream.get_ref().1)?;
+    // A new connection: nothing read or learned before the handshake comes along.
+    let c = Connection::new(stream, config.command_timeout);
+    dialogue(shared, c, peer, Some(info), &mut spent).await?;
+    Ok(())
+}
 
+/// Commands and replies over one stream, until it ends or turns to TLS: then the stream
+/// comes back, with the certificate to hand it to.
+async fn dialogue<S: AsyncRead + AsyncWrite + Unpin + Send>(
+    shared: &Shared,
+    mut c: Connection<S>,
+    peer: IpAddr,
+    tls: Option<TlsInfo>,
+    spent: &mut Spent,
+) -> io::Result<Option<(S, Arc<TlsCertificate>)>> {
+    let config = &shared.config;
     let mut helo: Option<String> = None;
     let mut transaction: Option<Transaction> = None;
-    let mut errors = 0;
-    let mut unknown = 0;
+
+    /// Send a last reply, close, and leave the dialogue.
+    macro_rules! close {
+        ($reply:expr) => {{
+            c.close($reply).await?;
+            return Ok(None);
+        }};
+    }
 
     loop {
-        let line = match c.line().await? {
+        let line = match c.line(spent.end).await? {
             Line::Command(line) => line,
-            Line::Bare => {
-                let reply = Reply::new(500, "5.5.2", "Bare CR or LF in a command");
-                return c.close(reply).await;
-            }
-            Line::TooLong => {
-                return c.close(Reply::new(500, "5.5.2", "Line too long")).await;
-            }
-            Line::Closed => return Ok(()),
+            Line::Bare => close!(Reply::new(500, "5.5.2", "Bare CR or LF in a command")),
+            Line::TooLong => close!(Reply::new(500, "5.5.2", "Line too long")),
+            Line::Closed => return Ok(None),
             Line::Timeout => {
-                let reply = Reply::new(421, "4.4.2", "Timeout, closing the connection");
-                return c.close(reply).await;
+                close!(Reply::new(421, "4.4.2", "Timeout, closing the connection"))
             }
         };
-        let reply = match command::parse(&line) {
+        let command = command::parse(&line);
+        match command {
+            Ok(Command::Quit) => close!(Reply::new(221, "2.0.0", "Bye")),
+            // Recipients have a count of their own: one message may need many.
+            Ok(Command::Rcpt { .. }) => {
+                spent.recipients += 1;
+                if spent.recipients > config.max_session_recipients {
+                    close!(Reply::new(
+                        421,
+                        "4.7.0",
+                        "Too many recipients in one session"
+                    ));
+                }
+            }
+            _ => {
+                spent.commands += 1;
+                if spent.commands > config.max_commands {
+                    close!(Reply::new(421, "4.7.0", "Too many commands without mail"));
+                }
+            }
+        }
+        let reply = match command {
             Err(Bad::Unknown) => Reply::new(500, "5.5.2", "Command not recognized"),
             Err(Bad::Syntax) => Reply::new(501, "5.5.4", "Syntax error"),
             Err(Bad::Path) => Reply::new(501, "5.1.3", "Bad address syntax"),
@@ -159,8 +299,13 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin + Send>(
             Ok(Command::Ehlo(name)) => {
                 helo = Some(name);
                 transaction = None;
+                let starttls = if config.tls.is_some() && tls.is_none() {
+                    "250-STARTTLS\r\n"
+                } else {
+                    ""
+                };
                 c.send(&format!(
-                    "250-{}\r\n250-PIPELINING\r\n250-SIZE {}\r\n250-8BITMIME\r\n\
+                    "250-{}\r\n250-PIPELINING\r\n250-SIZE {}\r\n250-8BITMIME\r\n{starttls}\
                      250-ENHANCEDSTATUSCODES\r\n250 LIMITS RCPTMAX={}\r\n",
                     config.hostname, config.max_message_size, config.max_recipients
                 ))
@@ -173,6 +318,21 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 c.send(&format!("250 {}\r\n", config.hostname)).await?;
                 continue;
             }
+            Ok(Command::StartTls) => match (&config.tls, &tls) {
+                (_, Some(_)) => sequence("TLS already active"),
+                (None, None) => Reply::new(502, "5.5.1", "Command not implemented"),
+                (Some(certificate), None) => {
+                    // Anything sent behind the command was sent in the clear, perhaps
+                    // by someone else (CVE-2011-0411): no go-ahead, no reply. What
+                    // arrives later is read by the handshake, never as a command.
+                    if !c.buffer.is_empty() {
+                        return Ok(None);
+                    }
+                    c.reply(&Reply::new(220, "2.0.0", "Ready to start TLS"))
+                        .await?;
+                    return Ok(Some((c.stream, certificate.clone())));
+                }
+            },
             Ok(Command::Mail { from, size }) => match (&helo, &transaction) {
                 (None, _) => sequence("Send EHLO first"),
                 (_, Some(_)) => sequence("A transaction is already open"),
@@ -186,6 +346,7 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin + Send>(
                             helo: helo.clone(),
                             mail_from: from,
                             recipients: Vec::new(),
+                            tls: tls.clone(),
                         },
                         group: None,
                     });
@@ -223,10 +384,9 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin + Send>(
                         }
                         (RecipientCheck::Refused(reply), _) => reply,
                         (check, _) => {
-                            unknown += 1;
-                            if unknown > config.max_unknown_recipients {
-                                let reply = Reply::new(421, "4.7.0", "Too many invalid recipients");
-                                return c.close(reply).await;
+                            spent.unknown += 1;
+                            if spent.unknown > config.max_unknown_recipients {
+                                close!(Reply::new(421, "4.7.0", "Too many invalid recipients"));
                             }
                             if check == RecipientCheck::NotHosted {
                                 Reply::new(550, "5.7.1", "Relaying denied")
@@ -245,50 +405,43 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin + Send>(
                 }
                 Some(t) => {
                     if !c.buffer.is_empty() {
-                        let reply = Reply::new(503, "5.5.0", "Protocol synchronization error");
-                        return c.close(reply).await;
+                        close!(Reply::new(503, "5.5.0", "Protocol synchronization error"));
                     }
+                    // Held to the end of delivery. Each refusal ends the transaction;
+                    // the client retries later.
+                    let own = shared
+                        .messages_per_client
+                        .take(peer, config.max_messages_per_ip);
+                    let Some(own) = own else {
+                        let text = "Too many messages at once from your network, try again later";
+                        c.reply(&Reply::new(451, "4.7.0", text)).await?;
+                        continue;
+                    };
                     let Ok(permit) = shared.messages.try_acquire() else {
-                        // The transaction is over; the client retries later.
                         c.reply(&Reply::new(451, "4.3.2", "Too busy, try again later"))
                             .await?;
                         continue;
                     };
                     c.send("354 End data with <CR><LF>.<CR><LF>\r\n").await?;
-                    let deadline = Instant::now() + config.data_timeout;
-                    let mut decoder = Decoder::new(config.max_message_size);
-                    loop {
-                        if let Some(used) = decoder.push(&c.buffer) {
-                            c.buffer.drain(..used);
-                            break;
+                    let reply = match receive(&mut c, config).await? {
+                        Received::Message(message) => {
+                            shared.backend.deliver(&t.envelope, message).await
                         }
-                        c.buffer.clear();
-                        match c.fill(deadline).await? {
-                            None => {
-                                let reply = Reply::new(421, "4.4.2", "Timeout during DATA");
-                                return c.close(reply).await;
+                        Received::Refused(reply) => reply,
+                        Received::Close(reply) => {
+                            // Free the slots before waiting on the peer.
+                            drop((permit, own));
+                            match reply {
+                                Some(reply) => close!(reply),
+                                None => return Ok(None),
                             }
-                            // A message cut short is not a message.
-                            Some(0) => return Ok(()),
-                            Some(_) => {}
                         }
-                    }
-                    let reply = match decoder.finish() {
-                        Ok(message) => shared.backend.deliver(&t.envelope, message).await,
-                        Err(Fault::BareNewline) => {
-                            let reply = Reply::new(
-                                554,
-                                "5.6.0",
-                                "Bare CR or LF in message, see RFC 5321 section 2.3.8",
-                            );
-                            return c.close(reply).await;
-                        }
-                        Err(Fault::Nul) => Reply::new(554, "5.6.0", "NUL octet in message"),
-                        Err(Fault::LineTooLong) => Reply::new(554, "5.6.0", "Line too long"),
-                        Err(Fault::TooLarge) => Reply::new(552, "5.3.4", "Message too big"),
                     };
-                    drop(permit);
+                    drop((permit, own));
                     tracing::info!(code = reply.code, status = reply.status, "end of data");
+                    if matches!(reply.code, 200..=299) {
+                        spent.commands = 0;
+                    }
                     c.reply(&reply).await?;
                     continue;
                 }
@@ -300,12 +453,13 @@ pub(super) async fn run<S: AsyncRead + AsyncWrite + Unpin + Send>(
             Ok(Command::Noop) => Reply::new(250, "2.0.0", "Ok"),
             Ok(Command::Vrfy) => Reply::new(252, "2.5.0", "Cannot verify the user"),
             Ok(Command::NotImplemented) => Reply::new(502, "5.5.1", "Command not implemented"),
-            Ok(Command::Quit) => return c.close(Reply::new(221, "2.0.0", "Bye")).await,
+            // Answered above.
+            Ok(Command::Quit) => close!(Reply::new(221, "2.0.0", "Bye")),
         };
-        if matches!(reply.code, 500..=503 | 555) {
-            errors += 1;
-            if errors > config.max_errors {
-                return c.close(Reply::new(421, "4.7.0", "Too many errors")).await;
+        if matches!(reply.code, 500..=599) {
+            spent.errors += 1;
+            if spent.errors > config.max_errors {
+                close!(Reply::new(421, "4.7.0", "Too many errors"));
             }
         }
         c.reply(&reply).await?;

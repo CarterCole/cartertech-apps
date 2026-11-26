@@ -26,7 +26,7 @@ mailboxes through Kith grants, outbound mail).
 | `openworkplace-sanitizer` | HTML mail to a safe render tree; lists remote content, loads none | yes |
 | `openworkplace-dns` | record generator, ownership proof, setup check against a resolver trait | no (resolver), records yes |
 | `openworkplace-store` | Postgres rows, blob store (directory or S3), change log | no |
-| `openworkplace-mail` | SMTP receive, parse, authenticate, verify recipient keys, seal, store | no |
+| `openworkplace-mail` | SMTP receive and STARTTLS, parse, authenticate, verify recipient keys, seal, store | no |
 | `openworkplace-server` | the `openworkplace` binary: HTTP API, SMTP listener, admin CLI | no |
 | `openworkplace-web` (M1b) | Leptos client | yes |
 
@@ -91,6 +91,48 @@ whose keys read an account's mail, so check the DID with its owner.
 Addresses made before migration `0002` have no binding and defer mail until `address add`
 is run for them again; keys registered before it are dropped.
 
+## SMTP listener
+
+One MX listener (`mail.md` section 4). Every figure is a default of `SmtpConfig`; the
+server has no setting for them yet.
+
+### TLS
+
+- STARTTLS (RFC 3207) with rustls and ring, TLS 1.2 and 1.3 only, no client certificate.
+  Offered only when `OPENWORKPLACE_TLS_CERT_FILE` and `OPENWORKPLACE_TLS_KEY_FILE` are
+  set, and not again inside TLS (`503`). Never required. A non-loopback bind needs the
+  certificate or `OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC=true`.
+- **Command injection (CVE-2011-0411 class).** If anything follows `STARTTLS` in what has
+  been received, the connection is closed with no reply. Bytes arriving later are read by
+  the handshake, which they break. After the handshake the session starts from nothing:
+  new buffer, no EHLO, no transaction, a new `EHLO` required. Only the abuse counters
+  carry over.
+- `Received` says `with ESMTPS` and `tls <cipher> (<version>)` (RFC 8314 section 4.3), and
+  the sealed arrival record holds the cipher.
+- The certificate files are read again on `SIGHUP` and every 60 seconds; changed files
+  replace the certificate for new handshakes. A pair that does not parse or match is
+  logged, and the one in use stays.
+
+### Limits
+
+| Limit | Default | Reply |
+|---|---|---|
+| Connections in all | 100 | `421 4.3.2`, closed |
+| Connections per client (IPv4 address or IPv6 /64) | 10 | `421 4.7.0`, closed |
+| A whole command line, however slowly typed (RFC 5321 section 4.5.3.2.7) | 5 min | `421 4.4.2`, closed |
+| TLS handshake | 60 s | closed |
+| Session age, after which no further command is taken | 1 h | `421 4.4.2`, closed |
+| Pause during DATA (RFC 5321 section 4.5.3.2.5) | 3 min | `421 4.4.2`, closed |
+| One message's DATA | 10 min | `421 4.4.2`, closed |
+| DATA rate, in each 60 s window on its own | 500 octets/s | `421 4.4.2`, closed |
+| Messages in memory | 16 | `451 4.3.2` at DATA |
+| Of those, per client | 4 | `451 4.7.0` at DATA |
+| Recipients per transaction | 100 | `452 4.5.3` |
+| `RCPT` commands per session | 1000 | `421 4.7.0`, closed |
+| Unknown recipients per session | 5 | `421 4.7.0`, closed |
+| Refused commands (`5xx`) per session | 20 | `421 4.7.0`, closed |
+| Commands other than `RCPT` and `QUIT` since the start or the last accepted message | 100 | `421 4.7.0`, closed |
+
 ## Kith dependency
 
 Until Kith's `openworkplace-phase1` branch is pushed and tagged, the workspace depends on it
@@ -106,10 +148,16 @@ it too.
   them); one hub, no witnesses, and logs are fetched only when mail or a command needs
   them. The binding key cannot be rotated.
 - **Grants, hub charters and DPoP** are not enforced by the server yet.
-- **No outbound mail, spam filtering, JMAP, web client or STARTTLS.** The Docker image has no
+- **No outbound mail, spam filtering, JMAP or web client.** The Docker image has no
   health check yet (the image has no shell, and the server needs a `healthcheck` command).
-- Slow SMTP clients can hold all message slots; S3, tenant row-level security and threading
-  are not built.
+- **SMTP abuse.** Enough addresses can still fill the connections or message slots: four
+  clients sending just above the minimum rate hold all 16 slots for up to 10 minutes, and
+  ten clients can hold all 100 connections for up to an hour. Not built: limits per /24 or
+  /48, a connection-rate bucket, shorter timeouts under load, a greeting delay, and
+  per-hour limits across sessions.
+- **TLS** is opportunistic only: no MTA-STS or DANE publication is served, no implicit-TLS
+  or submission ports, one certificate for every name.
+- S3, tenant row-level security and threading are not built.
 
 ## Status
 

@@ -22,6 +22,7 @@ pub(crate) enum Command {
     Noop,
     Quit,
     Vrfy,
+    StartTls,
     /// A command this server knows and does not implement.
     NotImplemented,
 }
@@ -198,7 +199,8 @@ pub(crate) fn parse(line: &[u8]) -> Result<Command, Bad> {
         "QUIT" => bare(Command::Quit)?,
         "NOOP" => Command::Noop,
         "VRFY" => Command::Vrfy,
-        "STARTTLS" | "AUTH" | "BDAT" | "EXPN" | "HELP" | "TURN" | "ETRN" => Command::NotImplemented,
+        "STARTTLS" => bare(Command::StartTls)?,
+        "AUTH" | "BDAT" | "EXPN" | "HELP" | "TURN" | "ETRN" => Command::NotImplemented,
         _ => return Err(Bad::Unknown),
     })
 }
