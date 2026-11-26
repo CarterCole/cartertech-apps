@@ -9,6 +9,9 @@ pub enum Error {
     /// Another account holds the address.
     #[error("the address is taken")]
     AddressTaken,
+    /// The account already has an identity.
+    #[error("the account already has an identity")]
+    IdentityBound,
     /// The account has no recipient key, so nothing can be sealed for it.
     #[error("the account has no recipient key")]
     NoRecipientKey,
@@ -41,6 +44,7 @@ impl Error {
         match self {
             Error::NotFound(_) => "not_found",
             Error::AddressTaken => "address_taken",
+            Error::IdentityBound => "identity_bound",
             Error::NoRecipientKey => "no_recipient_key",
             Error::RecipientsChanged => "recipients_changed",
             Error::ObjectGone => "object_gone",

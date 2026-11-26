@@ -12,7 +12,7 @@ use axum::response::Json;
 use axum::routing::get;
 use openworkplace_mail::mailauth::DnsAuthentication;
 use openworkplace_mail::{
-    Authenticator, MailConfig, MailService, NoAuthentication, SmtpConfig, SmtpServer,
+    Authenticator, Directory, MailConfig, MailService, NoAuthentication, SmtpConfig, SmtpServer,
 };
 use openworkplace_store::{BlobStore, DirBlobStore, PENDING_GRACE, PgStore, Store, sweep};
 use serde::Serialize;
@@ -21,6 +21,7 @@ use tokio::sync::watch;
 
 use crate::config::{Env, SenderAuth, ServeConfig, is_loopback};
 use crate::error::Error;
+use crate::identity;
 
 /// Database connections of the server.
 const CONNECTIONS: u32 = 20;
@@ -152,6 +153,16 @@ pub async fn run(env: &Env) -> Result<(), Error> {
     let store = PgStore::connect(&config.database_url, CONNECTIONS).await?;
     store.migrate().await?;
     let blobs = DirBlobStore::open(&config.blob_dir)?;
+    if config.hub.is_none() {
+        tracing::warn!(
+            "no Kith hub is configured: a revocation takes effect only once the newer key \
+             log is imported (identity update)"
+        );
+    }
+    let directory = identity::with_hub(
+        Directory::new(Arc::new(store.clone()), config.binding_key),
+        config.hub,
+    )?;
     let auth: Arc<dyn Authenticator> = match config.auth {
         SenderAuth::Dns => Arc::new(DnsAuthentication::system().map_err(|_| Error::Resolver)?),
         SenderAuth::None => {
@@ -162,6 +173,7 @@ pub async fn run(env: &Env) -> Result<(), Error> {
     let service = MailService::new(
         Arc::new(store.clone()),
         Arc::new(blobs.clone()),
+        Arc::new(directory),
         auth,
         MailConfig::new(config.hostname.clone()),
     );

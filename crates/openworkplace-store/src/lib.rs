@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use openworkplace_types::meta::{
-    Account, AuthVerdicts, Mailbox, MessageRecord, ObjectWrap, RawObject, RecipientKey, SealedPart,
+    Account, AuthVerdicts, Mailbox, MessageRecord, ObjectWrap, RawObject, SealedPart,
 };
 use openworkplace_types::vault::wrap::KeyId;
 use openworkplace_types::{AccountId, EmailAddress, EmailId, MailboxId, ObjectId, TenantId};
@@ -47,6 +47,34 @@ pub struct Route {
     pub address_mailbox: MailboxId,
     /// Whether mail is also filed in Inbox.
     pub also_inbox: bool,
+    /// The server's tag over the address and the account, as stored. The store does
+    /// not check it.
+    pub binding: Option<Vec<u8>>,
+}
+
+/// An account's identity as stored. None of it is trusted: the caller checks the
+/// binding and verifies the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredIdentity {
+    /// The `did:kith`.
+    pub did: String,
+    /// The key log, as JSON.
+    pub log: String,
+    /// The server's tag over the account and the identity.
+    pub binding: Vec<u8>,
+    /// One more for every change of the log or the receive-key records.
+    pub revision: u64,
+}
+
+/// A signed receive-key record to keep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredReceiveKey {
+    /// The device that signed it.
+    pub device: String,
+    /// Its sequence number.
+    pub n: u32,
+    /// The record, as JSON.
+    pub record: String,
 }
 
 /// A message to commit, already sealed, with its raw object already stored.
@@ -72,7 +100,11 @@ pub struct NewMessage {
     pub summary: SealedPart,
     /// The sealed document.
     pub document: SealedPart,
-    /// For each of the three objects, one wrap per current recipient key of the account.
+    /// The keys the caller verified and sealed to, at least one.
+    pub recipients: Vec<KeyId>,
+    /// The [`StoredIdentity::revision`] they were computed at.
+    pub keys_revision: u64,
+    /// For each of the three objects, one wrap per key in `recipients`.
     pub wraps: Vec<ObjectWrap>,
 }
 
@@ -116,7 +148,7 @@ pub enum ChangeKind {
     Email,
     /// A mailbox.
     Mailbox,
-    /// A recipient key.
+    /// The recipient keys: the identity's log or its receive-key records.
     RecipientKey,
 }
 
@@ -139,7 +171,7 @@ pub struct Change {
     pub modseq: u64,
     /// What changed.
     pub kind: ChangeKind,
-    /// An [`EmailId`] or [`MailboxId`] number, or the recipient key id as a number.
+    /// An [`EmailId`] or [`MailboxId`] number, or the new key revision.
     pub object: i64,
     /// How.
     pub op: ChangeOp,
@@ -159,12 +191,14 @@ pub trait Store: Send + Sync + 'static {
     async fn account(&self, account: AccountId) -> Result<Account>;
 
     /// Give an account a delivery address and create the address's mailbox. An address
-    /// has one owner across all tenants.
+    /// has one owner across all tenants. `binding` is kept with it; adding an address
+    /// the account already holds without one sets it.
     async fn add_address(
         &self,
         account: AccountId,
         address: &EmailAddress,
         also_inbox: bool,
+        binding: &[u8],
     ) -> Result<Mailbox>;
 
     /// Where mail for exactly this address goes.
@@ -173,14 +207,35 @@ pub trait Store: Send + Sync + 'static {
     /// Whether any address of this domain exists.
     async fn hosts_domain(&self, domain: &str) -> Result<bool>;
 
-    /// Add a recipient key. Adding the same public key again updates its record.
-    async fn add_recipient_key(&self, account: AccountId, key: &RecipientKey) -> Result<()>;
+    /// Give an account its identity. It has one for good: a second call fails with
+    /// [`Error::IdentityBound`].
+    async fn create_identity(
+        &self,
+        account: AccountId,
+        did: &str,
+        log: &str,
+        binding: &[u8],
+    ) -> Result<()>;
 
-    /// The keys new objects are wrapped to: those that have not expired.
-    async fn recipient_keys(&self, account: AccountId) -> Result<Vec<RecipientKey>>;
+    /// An account's identity.
+    async fn identity(&self, account: AccountId) -> Result<Option<StoredIdentity>>;
 
-    /// Remove a key and delete every wrap made to it. Says whether there was one.
-    async fn remove_recipient_key(&self, account: AccountId, key: KeyId) -> Result<bool>;
+    /// Replace the stored key log, if the revision is still `revision`
+    /// ([`Error::RecipientsChanged`] otherwise). Returns the new revision. The caller
+    /// has checked that the new log extends the old one.
+    async fn replace_key_log(&self, account: AccountId, revision: u64, log: &str) -> Result<u64>;
+
+    /// Every stored receive-key record of an account, by device and number.
+    async fn receive_keys(&self, account: AccountId) -> Result<Vec<String>>;
+
+    /// Add verified receive-key records, if the revision is still `revision`
+    /// ([`Error::RecipientsChanged`] otherwise). Returns the new revision.
+    async fn add_receive_keys(
+        &self,
+        account: AccountId,
+        revision: u64,
+        records: &[StoredReceiveKey],
+    ) -> Result<u64>;
 
     /// An account's mailboxes, by id.
     async fn mailboxes(&self, account: AccountId) -> Result<Vec<Mailbox>>;
@@ -192,9 +247,11 @@ pub trait Store: Send + Sync + 'static {
     /// memberships, mark their raw objects live and advance the change counters. Either
     /// all exist afterwards or none.
     ///
-    /// Fails with [`Error::NoRecipientKey`] or [`Error::RecipientsChanged`] if the wraps
-    /// are not exactly for the account's current keys, and with [`Error::ObjectGone`]
-    /// if a raw object is not reserved.
+    /// Fails with [`Error::NoRecipientKey`] if a message has no recipient or its
+    /// account no identity, with [`Error::RecipientsChanged`] if the keys changed since
+    /// [`NewMessage::keys_revision`], with [`Error::Invalid`] if the wraps are not
+    /// exactly for its recipients, and with [`Error::ObjectGone`] if a raw object is
+    /// not reserved.
     async fn commit_delivery(&self, messages: &[NewMessage]) -> Result<Vec<Committed>>;
 
     /// Messages, newest first.

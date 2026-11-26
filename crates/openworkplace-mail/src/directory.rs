@@ -1,0 +1,616 @@
+//! Which keys an account's mail is sealed to (`docs/design.md`, "Recipient keys").
+//!
+//! An account is bound to one Kith identity. Its recipients are what `kith-core`
+//! verifies from that identity's key log (spec §1.6): for each active signing device,
+//! the newest valid **signed receive-key record** (spec §6.3.2), and each receive-only
+//! device's `xkey`, which the identity's manage policy signed into the log (Kith
+//! refuses records for those). A signing device without a record gets nothing, even if
+//! the log names an `xkey` for it.
+//!
+//! The database only holds copies, and is verified on every use:
+//! - the binding of an account to its identity, and of an address to its account, carry
+//!   a MAC made with a [`BindingKey`] that is not in the database;
+//! - the key log must hash to that identity and be signed throughout, and a record must
+//!   be signed by its device;
+//! - a running process remembers the longest log and the newest records it accepted,
+//!   and refuses to go back.
+//!
+//! With a hub ([`Directory::with_hub`]) the log must also have been fetched from it
+//! within a bound, so a revocation takes effect within that bound.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use hmac::{Hmac, Mac};
+use kith_core::kel::{Event, KeyState, extends, verify_log};
+use kith_core::keys::VerifyOptions;
+use openworkplace_store::{Route, Store, StoredReceiveKey};
+use openworkplace_types::meta::Mailbox;
+use openworkplace_types::vault::rkey::{self, HighWater, ReceiveKey, Recipient};
+use openworkplace_types::vault::wrap;
+use openworkplace_types::{AccountId, EmailAddress};
+use sha2::Sha256;
+use tokio::time::Instant;
+use zeroize::Zeroizing;
+
+/// The largest key log, as JSON.
+pub const MAX_LOG_BYTES: usize = 1 << 20;
+/// The most receive-key records of one account.
+pub const MAX_RECORDS: usize = 4096;
+
+/// The server's secret for the bindings it keeps in the database.
+pub struct BindingKey(Zeroizing<[u8; 32]>);
+
+impl BindingKey {
+    /// The key of these bytes, which must be secret and random.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        BindingKey(Zeroizing::new(bytes))
+    }
+
+    fn mac(&self, parts: &[&[u8]]) -> Result<Hmac<Sha256>, DirectoryError> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.0.as_slice())
+            .map_err(|_| DirectoryError::Untrusted("binding key"))?;
+        for part in parts {
+            // Length first, so no two lists of parts read the same.
+            mac.update(&(part.len() as u64).to_be_bytes());
+            mac.update(part);
+        }
+        Ok(mac)
+    }
+
+    fn tag(&self, parts: &[&[u8]]) -> Result<Vec<u8>, DirectoryError> {
+        Ok(self.mac(parts)?.finalize().into_bytes().to_vec())
+    }
+
+    fn check(&self, parts: &[&[u8]], tag: &[u8]) -> bool {
+        self.mac(parts)
+            .is_ok_and(|mac| mac.verify_slice(tag).is_ok())
+    }
+}
+
+fn identity_parts<'a>(account: &'a AccountId, did: &'a str) -> [&'a [u8]; 3] {
+    [b"openworkplace identity v1", &account.0, did.as_bytes()]
+}
+
+fn address_parts<'a>(address: &'a EmailAddress, account: &'a AccountId) -> [&'a [u8]; 3] {
+    [
+        b"openworkplace address v1",
+        address.as_str().as_bytes(),
+        &account.0,
+    ]
+}
+
+/// Where newer key logs come from: a Kith hub.
+#[async_trait]
+pub trait LogSource: Send + Sync + 'static {
+    /// The key log the hub holds for `did` (`GET /v1/kel/{did}`). Nothing about it is
+    /// trusted. The error says why there is none, for the log.
+    async fn fetch(&self, did: &str) -> Result<Vec<Event>, String>;
+}
+
+/// Why there are no keys to seal to, or a change to them was refused.
+#[derive(Debug, thiserror::Error)]
+pub enum DirectoryError {
+    /// The account has no Kith identity.
+    #[error("the account has no Kith identity")]
+    NoIdentity,
+    /// What the database holds does not verify.
+    #[error("the stored {0} does not verify")]
+    Untrusted(&'static str),
+    /// The hub has not confirmed the key log recently enough.
+    #[error("the key log was not refreshed from the hub in time")]
+    Stale,
+    /// No device may receive.
+    #[error("the identity has no valid recipient key")]
+    NoRecipient,
+    /// A key log or record that was offered is not acceptable.
+    #[error("{0}")]
+    Refused(String),
+    /// Storage failed.
+    #[error(transparent)]
+    Store(#[from] openworkplace_store::Error),
+}
+
+impl DirectoryError {
+    /// A stable code for scripts and logs.
+    pub fn code(&self) -> &'static str {
+        match self {
+            DirectoryError::NoIdentity => "no_identity",
+            DirectoryError::Untrusted(_) => "untrusted_keys",
+            DirectoryError::Stale => "stale_key_log",
+            DirectoryError::NoRecipient => "no_recipient_key",
+            DirectoryError::Refused(_) => "refused",
+            DirectoryError::Store(e) => e.code(),
+        }
+    }
+}
+
+fn refused(why: impl Into<String>) -> DirectoryError {
+    DirectoryError::Refused(why.into())
+}
+
+/// The verified keys of an account at one moment.
+#[derive(Debug, Clone)]
+pub struct Recipients {
+    /// Where to wrap, at least one, each public key once.
+    pub keys: Vec<Recipient>,
+    /// The stored key revision they were computed at.
+    pub revision: u64,
+    fresh_until: Option<Instant>,
+}
+
+impl Recipients {
+    /// Whether the key log they came from is still fresh enough to write with.
+    pub fn is_fresh(&self) -> bool {
+        self.fresh_until.is_none_or(|until| Instant::now() < until)
+    }
+}
+
+/// The outcome of [`Directory::update_log`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Update {
+    /// The sequence number of the last event now held.
+    pub seq: u64,
+    /// Whether the stored log grew.
+    pub changed: bool,
+}
+
+/// What this process has accepted for one account.
+#[derive(Default, Clone)]
+struct Seen {
+    log: Vec<Event>,
+    high: HighWater,
+    /// When the hub last confirmed the log: the start of that request.
+    fetched: Option<Instant>,
+}
+
+/// A verified key log, and the stored row it was checked against.
+struct Current {
+    did: String,
+    log: Vec<Event>,
+    state: KeyState,
+    revision: u64,
+    grew: bool,
+    fresh_until: Option<Instant>,
+}
+
+struct Hub {
+    source: Arc<dyn LogSource>,
+    max_age: Duration,
+}
+
+/// The accounts' identities and receive keys.
+pub struct Directory {
+    store: Arc<dyn Store>,
+    binding: BindingKey,
+    hub: Option<Hub>,
+    seen: Mutex<HashMap<AccountId, Seen>>,
+}
+
+/// Verify a log that claims to be `did`'s.
+fn verify(log: &[Event], did: &str) -> Result<KeyState, String> {
+    let state =
+        verify_log(log, &VerifyOptions::default()).map_err(|e| format!("does not verify: {e}"))?;
+    if state.did != did {
+        return Err(format!("is the log of another identity, {}", state.did));
+    }
+    Ok(state)
+}
+
+fn is_extension(old: &[Event], new: &[Event]) -> bool {
+    extends(old, new).unwrap_or(false)
+}
+
+/// Take `new` in place of `held` only if it verifies and extends it (§1.6): never a
+/// shorter, forked or older log.
+fn newer(held: &[Event], new: Vec<Event>, did: &str) -> Result<(Vec<Event>, KeyState), String> {
+    if serde_json::to_vec(&new).map_or(true, |bytes| bytes.len() > MAX_LOG_BYTES) {
+        return Err("the key log is too large".into());
+    }
+    if new.len() < held.len() && is_extension(&new, held) {
+        return Err("the key log is older than the one held".into());
+    }
+    if !is_extension(held, &new) {
+        return Err("the key log forks from the one held".into());
+    }
+    let state = verify(&new, did).map_err(|e| format!("the key log {e}"))?;
+    // Equally long means equal: keep what is held.
+    let log = if new.len() > held.len() {
+        new
+    } else {
+        held.to_vec()
+    };
+    Ok((log, state))
+}
+
+fn encode<T: serde::Serialize>(value: &T) -> Result<String, DirectoryError> {
+    serde_json::to_string(value).map_err(|_| refused("cannot be encoded"))
+}
+
+fn unix_time() -> Result<i64, DirectoryError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .ok_or(DirectoryError::Untrusted("clock"))
+}
+
+/// Whether a content key can be wrapped to `key`: not so for a low-order point.
+fn wrappable(key: &[u8; 32]) -> bool {
+    wrap::wrap(&[0; 32], &[*key], "cek", b"check").is_ok()
+}
+
+/// Whether `did` has the shape of a `did:kith`, which also makes it safe in a URL.
+pub fn is_kith_did(did: &str) -> bool {
+    did.strip_prefix("did:kith:").is_some_and(|rest| {
+        (1..=128).contains(&rest.len())
+            && rest
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    })
+}
+
+/// The highest record number of each device.
+fn tops(records: &[ReceiveKey]) -> BTreeMap<&str, u32> {
+    let mut out = BTreeMap::new();
+    for r in records {
+        let top = out.entry(r.device.as_str()).or_insert(r.n);
+        *top = r.n.max(*top);
+    }
+    out
+}
+
+impl Directory {
+    /// Keys that change only by [`Directory::update_log`].
+    pub fn new(store: Arc<dyn Store>, binding: BindingKey) -> Self {
+        Directory {
+            store,
+            binding,
+            hub: None,
+            seen: Mutex::default(),
+        }
+    }
+
+    /// Also fetch logs from a hub, and give no keys unless the log was fetched less
+    /// than `max_age` ago. It is fetched again once half that old.
+    pub fn with_hub(mut self, source: Arc<dyn LogSource>, max_age: Duration) -> Self {
+        self.hub = Some(Hub { source, max_age });
+        self
+    }
+
+    fn seen(&self) -> MutexGuard<'_, HashMap<AccountId, Seen>> {
+        // Every update leaves the map consistent, so a poisoned lock is usable.
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Remember a log, never going back.
+    fn remember(&self, account: AccountId, log: &[Event], fetched: Option<Instant>) {
+        let mut all = self.seen();
+        let entry = all.entry(account).or_default();
+        if log.len() > entry.log.len() && is_extension(&entry.log, log) {
+            entry.log = log.to_vec();
+        }
+        entry.fetched = entry.fetched.max(fetched);
+    }
+
+    /// Remember the newest records, never going back.
+    fn remember_records(&self, account: AccountId, high: HighWater) {
+        let mut all = self.seen();
+        let seen = &mut all.entry(account).or_default().high.0;
+        for (device, record) in high.0 {
+            if seen.get(&device).is_none_or(|held| record.n > held.n) {
+                seen.insert(device, record);
+            }
+        }
+    }
+
+    /// Bind an account to `did`, for good, with its key log or the hub's.
+    pub async fn bind(
+        &self,
+        account: AccountId,
+        did: &str,
+        log: Option<Vec<Event>>,
+    ) -> Result<KeyState, DirectoryError> {
+        if !is_kith_did(did) {
+            return Err(refused("not a did:kith identity"));
+        }
+        let log = match log {
+            Some(log) => log,
+            None => self.fetch(did).await?,
+        };
+        let (log, state) = newer(&[], log, did).map_err(refused)?;
+        let tag = self.binding.tag(&identity_parts(&account, did))?;
+        self.store
+            .create_identity(account, did, &encode(&log)?, &tag)
+            .await?;
+        self.remember(account, &log, None);
+        Ok(state)
+    }
+
+    async fn fetch(&self, did: &str) -> Result<Vec<Event>, DirectoryError> {
+        let hub = self
+            .hub
+            .as_ref()
+            .ok_or_else(|| refused("no Kith hub is configured: give a key log file"))?;
+        hub.source
+            .fetch(did)
+            .await
+            .map_err(|e| refused(format!("the hub gave no key log: {e}")))
+    }
+
+    /// Give an account a delivery address, with the server's binding.
+    pub async fn add_address(
+        &self,
+        account: AccountId,
+        address: &EmailAddress,
+        also_inbox: bool,
+    ) -> Result<Mailbox, DirectoryError> {
+        let tag = self.binding.tag(&address_parts(address, &account))?;
+        Ok(self
+            .store
+            .add_address(account, address, also_inbox, &tag)
+            .await?)
+    }
+
+    /// Whether this server gave `address` to the route's account.
+    pub fn is_authentic(&self, address: &EmailAddress, route: &Route) -> bool {
+        route.binding.as_deref().is_some_and(|tag| {
+            self.binding
+                .check(&address_parts(address, &route.account), tag)
+        })
+    }
+
+    /// The stored identity, verified against the binding, and the newest log known:
+    /// the database's, this process's, or `hub`'s. With a hub, fails unless it
+    /// confirmed the log recently enough.
+    async fn current(
+        &self,
+        account: AccountId,
+        hub: Option<&Hub>,
+    ) -> Result<Current, DirectoryError> {
+        let stored = self
+            .store
+            .identity(account)
+            .await?
+            .ok_or(DirectoryError::NoIdentity)?;
+        if !self
+            .binding
+            .check(&identity_parts(&account, &stored.did), &stored.binding)
+        {
+            return Err(DirectoryError::Untrusted("identity binding"));
+        }
+        let untrusted = || DirectoryError::Untrusted("key log");
+        if stored.log.len() > MAX_LOG_BYTES {
+            return Err(untrusted());
+        }
+        let database: Vec<Event> = serde_json::from_str(&stored.log).map_err(|_| untrusted())?;
+        verify(&database, &stored.did).map_err(|_| untrusted())?;
+        let seen = self.seen().get(&account).cloned().unwrap_or_default();
+        let mut fetched = seen.fetched;
+        let mut log = if is_extension(&seen.log, &database) {
+            database.clone()
+        } else if is_extension(&database, &seen.log) {
+            tracing::warn!(%account, "the stored key log went back; keeping the newer one");
+            seen.log
+        } else {
+            return Err(untrusted());
+        };
+
+        let mut fresh_until = None;
+        if let Some(hub) = hub {
+            if fetched.is_none_or(|at| at.elapsed() >= hub.max_age / 2) {
+                let started = Instant::now();
+                let answer = hub.source.fetch(&stored.did).await;
+                match answer.and_then(|new| newer(&log, new, &stored.did)) {
+                    Ok((longer, _)) => {
+                        log = longer;
+                        fetched = Some(started);
+                    }
+                    Err(e) => {
+                        tracing::warn!(%account, "the key log was not refreshed: {e}");
+                    }
+                }
+            }
+            fresh_until = fetched.and_then(|at| at.checked_add(hub.max_age));
+        }
+        let state = verify(&log, &stored.did).map_err(|_| untrusted())?;
+        self.remember(account, &log, fetched);
+        // Keep what is newer than the database's, whatever happens next.
+        let grew = log.len() > database.len();
+        let revision = if grew {
+            self.store
+                .replace_key_log(account, stored.revision, &encode(&log)?)
+                .await?
+        } else {
+            stored.revision
+        };
+        if hub.is_some() && fresh_until.is_none_or(|until| Instant::now() >= until) {
+            return Err(DirectoryError::Stale);
+        }
+        Ok(Current {
+            did: stored.did,
+            log,
+            state,
+            revision,
+            grew,
+            fresh_until,
+        })
+    }
+
+    /// Import a newer key log, from `log` or else the hub. Only an extension of the one
+    /// held is taken.
+    pub async fn update_log(
+        &self,
+        account: AccountId,
+        log: Option<Vec<Event>>,
+    ) -> Result<Update, DirectoryError> {
+        // With a hub, `current` has already taken its newer log. A file import does
+        // not need the hub to answer.
+        let Some(log) = log else {
+            let Some(hub) = &self.hub else {
+                return Err(refused("no Kith hub is configured: give a key log file"));
+            };
+            let current = self.current(account, Some(hub)).await?;
+            return Ok(Update {
+                seq: current.state.seq,
+                changed: current.grew,
+            });
+        };
+        let current = self.current(account, None).await?;
+        let (log, state) = newer(&current.log, log, &current.did).map_err(refused)?;
+        let changed = log.len() > current.log.len();
+        if changed {
+            self.store
+                .replace_key_log(account, current.revision, &encode(&log)?)
+                .await?;
+        }
+        self.remember(account, &log, None);
+        Ok(Update {
+            seq: state.seq,
+            changed: changed || current.grew,
+        })
+    }
+
+    async fn records(&self, account: AccountId) -> Result<Vec<ReceiveKey>, DirectoryError> {
+        let stored = self.store.receive_keys(account).await?;
+        if stored.len() > MAX_RECORDS {
+            return Err(DirectoryError::Untrusted("receive-key records"));
+        }
+        stored
+            .iter()
+            .map(|r| {
+                serde_json::from_str(r)
+                    .map_err(|_| DirectoryError::Untrusted("receive-key records"))
+            })
+            .collect()
+    }
+
+    /// Register signed receive-key records, one or a chain, by Kith's rules. Returns
+    /// how many were new. Refuses all of them if any is unsigned, signed by another
+    /// key, for another identity or a revoked, unknown or receive-only device, a
+    /// rollback, a gap or a second record with a number, or if a device's newest one
+    /// has expired.
+    pub async fn register(
+        &self,
+        account: AccountId,
+        records: &[ReceiveKey],
+    ) -> Result<usize, DirectoryError> {
+        if records.is_empty() || records.len() > MAX_RECORDS {
+            return Err(refused("no receive-key records, or too many"));
+        }
+        let current = self.current(account, self.hub.as_ref()).await?;
+        let stored = self.records(account).await?;
+        let now = unix_time()?;
+        for r in records {
+            r.verify_signed(&current.state)
+                .map_err(|e| refused(e.to_string()))?;
+            if !r.key().is_ok_and(|key| wrappable(&key)) {
+                return Err(refused("receive-key record: its key cannot be wrapped to"));
+            }
+        }
+        let held = tops(&stored);
+        for (device, top) in tops(records) {
+            if held.get(device).is_some_and(|held| top < *held) {
+                return Err(refused(format!(
+                    "receive keys of {device} rolled back below record {}",
+                    held.get(device).copied().unwrap_or_default()
+                )));
+            }
+            if records
+                .iter()
+                .any(|r| r.device == device && r.n == top && now >= r.exp)
+            {
+                return Err(refused(format!("the receive key of {device} has expired")));
+            }
+        }
+        // Kith checks the whole chains: no gap, no second record with a number.
+        let all = [stored.as_slice(), records].concat();
+        rkey::recipients(&current.state, &all, &mut HighWater::default(), now)
+            .map_err(|e| refused(e.to_string()))?;
+        let mut new = BTreeMap::new();
+        for r in records {
+            if held.get(r.device.as_str()).is_none_or(|top| r.n > *top) {
+                new.insert((r.device.clone(), r.n), encode(r)?);
+            }
+        }
+        if stored.len() + new.len() > MAX_RECORDS {
+            return Err(refused("too many receive-key records"));
+        }
+        let new: Vec<StoredReceiveKey> = new
+            .into_iter()
+            .map(|((device, n), record)| StoredReceiveKey { device, n, record })
+            .collect();
+        if !new.is_empty() {
+            self.store
+                .add_receive_keys(account, current.revision, &new)
+                .await?;
+        }
+        Ok(new.len())
+    }
+
+    /// The keys to seal to now, verified from scratch.
+    pub async fn recipients(&self, account: AccountId) -> Result<Recipients, DirectoryError> {
+        let current = self.current(account, self.hub.as_ref()).await?;
+        let records = self.records(account).await?;
+        let now = unix_time()?;
+        let untrusted = |e: kith_core::Error| {
+            tracing::warn!(%account, "receive-key records refused: {e}");
+            DirectoryError::Untrusted("receive-key records")
+        };
+        // Nothing below what this process has accepted before.
+        let mut high = self
+            .seen()
+            .get(&account)
+            .map(|s| s.high.clone())
+            .unwrap_or_default();
+        rkey::recipients(&current.state, &records, &mut high, now).map_err(untrusted)?;
+        self.remember_records(account, high);
+        // And every chain whole from its first record.
+        let listed = rkey::recipients(&current.state, &records, &mut HighWater::default(), now)
+            .map_err(untrusted)?;
+        let mut unique = BTreeSet::new();
+        let keys: Vec<Recipient> = listed
+            .into_iter()
+            // A signing device's `xkey` (number 0) is not a signed record.
+            .filter(|r| r.receive_only || r.n > 0)
+            .filter(|r| unique.insert(r.key))
+            .collect();
+        if keys.is_empty() {
+            return Err(DirectoryError::NoRecipient);
+        }
+        Ok(Recipients {
+            keys,
+            revision: current.revision,
+            fresh_until: current.fresh_until,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_binding_names_exactly_one_pair() {
+        let key = BindingKey::from_bytes([1; 32]);
+        let (a, b) = (AccountId([2; 16]), AccountId([3; 16]));
+        let address: EmailAddress = "bob@example.com".parse().unwrap();
+        let tag = key.tag(&address_parts(&address, &a)).unwrap();
+        assert!(key.check(&address_parts(&address, &a), &tag));
+        assert!(!key.check(&address_parts(&address, &b), &tag));
+        assert!(!key.check(&identity_parts(&a, "bob@example.com"), &tag));
+        let other = BindingKey::from_bytes([4; 32]);
+        assert!(!other.check(&address_parts(&address, &a), &tag));
+        assert!(!key.check(&address_parts(&address, &a), &tag[..31]));
+    }
+
+    #[test]
+    fn a_did_that_could_change_a_url_is_not_one() {
+        assert!(is_kith_did("did:kith:abc234"));
+        for bad in ["did:kith:", "did:kith:a/b", "did:kith:a?x", "did:key:z6Mk"] {
+            assert!(!is_kith_did(bad), "{bad}");
+        }
+    }
+}

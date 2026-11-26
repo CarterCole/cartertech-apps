@@ -5,11 +5,11 @@
 use serde::{Deserialize, Serialize};
 use serde_bytes::ByteBuf;
 
+use crate::Result;
 use crate::blob::BlobId;
 use crate::ids::{AccountId, EmailId, MailboxId, ObjectId, TenantId, ThreadId};
 use crate::mail::Verdict;
 use crate::vault::wrap::KeyId;
-use crate::{Error, Result};
 
 /// An account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,93 +166,4 @@ pub struct MessageRecord {
     pub document: SealedPart,
     /// The account's change counter when it last changed.
     pub modseq: u64,
-}
-
-/// What holds a recipient key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum KeyKind {
-    /// A registered device.
-    Device,
-    /// A recovery kit.
-    Recovery,
-    /// An organisation's recovery reader.
-    OrgReader,
-    /// An audit (compliance) certificate.
-    Audit,
-}
-
-impl KeyKind {
-    /// The stored name.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            KeyKind::Device => "device",
-            KeyKind::Recovery => "recovery",
-            KeyKind::OrgReader => "org-reader",
-            KeyKind::Audit => "audit",
-        }
-    }
-
-    /// Parse the stored name.
-    pub fn parse(s: &str) -> Option<Self> {
-        [
-            KeyKind::Device,
-            KeyKind::Recovery,
-            KeyKind::OrgReader,
-            KeyKind::Audit,
-        ]
-        .into_iter()
-        .find(|k| k.as_str() == s)
-    }
-}
-
-/// A public key that new objects of an account are wrapped to.
-///
-/// Not yet verified against the identity's key log (`docs/design.md`, "Known gaps").
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RecipientKey {
-    /// The X25519 public key.
-    pub public: [u8; 32],
-    /// What holds it.
-    pub kind: KeyKind,
-    /// The holder's identity, when known.
-    pub did: Option<String>,
-    /// The holder's device id.
-    pub device: String,
-    /// The Kith receive-key record number, 0 for the key log's `xkey`.
-    pub n: u32,
-    /// Unix milliseconds after which nothing new is wrapped to it.
-    pub expires_at: Option<i64>,
-}
-
-impl RecipientKey {
-    /// A device's receive key 0, without an expiry.
-    pub fn device(device: &str, public: [u8; 32]) -> Self {
-        RecipientKey {
-            public,
-            kind: KeyKind::Device,
-            did: None,
-            device: device.to_owned(),
-            n: 0,
-            expires_at: None,
-        }
-    }
-
-    /// The id wraps carry: `SHA-256(public)[0..8]`.
-    pub fn key_id(&self) -> KeyId {
-        KeyId::of(&self.public)
-    }
-
-    /// Refuse keys that cannot be wrapped to and fields that are not names.
-    pub fn validate(&self) -> Result<()> {
-        // A wrap to a low-order point fails: find out when the key is added, not when
-        // mail arrives.
-        crate::vault::wrap::wrap(&[0; 32], &[self.public], "cek", b"check")?;
-        let name = |s: &str| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control);
-        if !name(&self.device) || self.did.as_deref().is_some_and(|d| !name(d)) {
-            return Err(Error::Invalid("recipient key"));
-        }
-        Ok(())
-    }
 }

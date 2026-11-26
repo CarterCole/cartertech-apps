@@ -6,14 +6,28 @@ pub enum Error {
     /// A setting is missing or unusable. The text names the variable, never its value.
     #[error("{0}")]
     Config(String),
-    /// A device key file is missing, unreadable or unsafe.
-    #[error("device key file {path}: {reason}")]
+    /// A device or binding key file is missing, unreadable or unsafe.
+    #[error("key file {path}: {reason}")]
     DeviceFile {
         /// The file.
         path: String,
         /// Why, never quoting the file.
         reason: String,
     },
+    /// A key log, record or trial file is missing, unreadable or wrong.
+    #[error("{path}: {reason}")]
+    File {
+        /// The file.
+        path: String,
+        /// Why, never quoting the file.
+        reason: String,
+    },
+    /// The throwaway identity could not be made or changed.
+    #[error("trial identity: {0}")]
+    Trial(String),
+    /// An identity, key log or receive key was refused or does not verify.
+    #[error(transparent)]
+    Directory(#[from] openworkplace_mail::DirectoryError),
     /// Storage failed.
     #[error(transparent)]
     Store(#[from] openworkplace_store::Error),
@@ -54,6 +68,9 @@ impl Error {
         match self {
             Error::Config(_) => "config",
             Error::DeviceFile { .. } => "device_file",
+            Error::File { .. } => "file",
+            Error::Trial(_) => "trial",
+            Error::Directory(e) => e.code(),
             Error::Store(e) => e.code(),
             Error::Types(_) => "invalid",
             Error::Open(_) => "open",

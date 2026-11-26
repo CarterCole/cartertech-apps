@@ -1,5 +1,6 @@
 //! End to end: speak SMTP to the receiver on a loopback port, open the mail with the
 //! device key, and find the canary nowhere in the database, the blob files or the log.
+//! Mail is sealed only to the keys the account's verified Kith identity allows.
 //! Runs only when `OPENWORKPLACE_TEST_DATABASE_URL` is set (`scripts/test-db.sh`).
 
 #![allow(
@@ -14,15 +15,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+mod common;
+
 use async_trait::async_trait;
+use common::{Db, Person, now};
 use data_encoding::BASE64_NOPAD;
+use kith_core::kel::Event;
 use openworkplace_mail::{
-    AuthInput, AuthReport, Authenticator, DmarcPolicy, MailConfig, MailService, NoAuthentication,
-    OpenError, SmtpConfig, SmtpServer, open_message, open_summary,
+    AuthInput, AuthReport, Authenticator, BindingKey, Directory, DmarcPolicy, LogSource,
+    MailConfig, MailService, NoAuthentication, OpenError, SmtpConfig, SmtpServer, open_message,
+    open_summary,
 };
 use openworkplace_store::{BlobStore, DirBlobStore, MessageQuery, PgStore, Store, sweep};
 use openworkplace_types::mail::{DkimVerdict, Verdict};
-use openworkplace_types::meta::{Account, RecipientKey, Role};
+use openworkplace_types::meta::{Account, Role};
 use openworkplace_types::vault::ExchangeKey;
 use openworkplace_types::vault::hpke::X25519Secret;
 use openworkplace_types::vault::wrap::KeyId;
@@ -64,55 +70,64 @@ struct Stack {
     store: PgStore,
     blobs: DirBlobStore,
     root: PathBuf,
-    admin: String,
     url: String,
-    name: String,
+    db: Db,
     tenant: TenantId,
+    directory: Arc<Directory>,
 }
 
 impl Stack {
     async fn new() -> Option<Stack> {
         log();
-        let Ok(admin) = std::env::var("OPENWORKPLACE_TEST_DATABASE_URL") else {
-            eprintln!("skipped: OPENWORKPLACE_TEST_DATABASE_URL is not set");
-            return None;
-        };
-        let name = format!("mail_{}", ObjectId::random().unwrap());
-        let mut c = PgConnection::connect(&admin).await.unwrap();
-        sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}")))
-            .execute(&mut c)
-            .await
-            .unwrap();
-        let url = format!("{}/{name}", admin.rsplit_once('/').unwrap().0);
-        let store = PgStore::connect(&url, 8).await.unwrap();
-        store.migrate().await.unwrap();
-        let root = std::env::temp_dir().join(format!("openworkplace-{name}"));
+        let db = Db::new().await?;
+        let root = std::env::temp_dir().join(format!("openworkplace-{}", db.name));
         let blobs = DirBlobStore::open(&root).unwrap();
-        let tenant = store.create_tenant().await.unwrap();
+        let tenant = db.store.create_tenant().await.unwrap();
+        let directory = Arc::new(Directory::new(Arc::new(db.store.clone()), binding()));
         Some(Stack {
-            store,
+            store: db.store.clone(),
             blobs,
             root,
-            admin,
-            url,
-            name,
+            url: db.url.clone(),
+            db,
             tenant,
+            directory,
         })
     }
 
+    /// An account whose identity has one signing device, with a receive-key record,
+    /// for each of `keys`.
     async fn account(&self, addresses: &[&str], keys: &[&ExchangeKey]) -> Account {
+        self.owned(addresses, keys).await.0
+    }
+
+    async fn owned(&self, addresses: &[&str], keys: &[&ExchangeKey]) -> (Account, Person) {
         let a = self.store.create_account(self.tenant).await.unwrap();
         for address in addresses {
-            self.store
+            self.directory
                 .add_address(a.id, &address.parse().unwrap(), true)
                 .await
                 .unwrap();
         }
-        for (i, key) in keys.iter().enumerate() {
-            let key = RecipientKey::device(&format!("device-{i}"), key.public());
-            self.store.add_recipient_key(a.id, &key).await.unwrap();
+        let mut person = Person::new();
+        if keys.is_empty() {
+            return (a, person);
         }
-        a
+        let devices: Vec<_> = (0..keys.len())
+            .map(|i| person.device(&format!("device-{i}"), None))
+            .collect();
+        let did = person.did();
+        self.directory
+            .bind(a.id, &did, Some(person.log.clone()))
+            .await
+            .unwrap();
+        let records: Vec<_> = devices
+            .iter()
+            .zip(keys)
+            .map(|(d, key)| d.record(&did, None, key, now() - 10, now() + 3600))
+            .collect();
+        self.directory.register(a.id, &records).await.unwrap();
+        (a, person)
     }
 
     /// A receiver on a loopback port.
@@ -121,9 +136,19 @@ impl Stack {
     }
 
     async fn serve_with(&self, auth: Arc<dyn Authenticator>, blobs: Arc<dyn BlobStore>) -> Client {
+        self.start(blobs, self.directory.clone(), auth).await
+    }
+
+    async fn start(
+        &self,
+        blobs: Arc<dyn BlobStore>,
+        directory: Arc<Directory>,
+        auth: Arc<dyn Authenticator>,
+    ) -> Client {
         let service = MailService::new(
             Arc::new(self.store.clone()),
             blobs,
+            directory,
             auth,
             MailConfig::new("mx.example.net"),
         );
@@ -205,17 +230,13 @@ impl Stack {
     }
 
     async fn drop(self) {
-        self.store.close().await;
-        let mut c = PgConnection::connect(&self.admin).await.unwrap();
-        sqlx::query(AssertSqlSafe(format!(
-            "DROP DATABASE {} WITH (FORCE)",
-            self.name
-        )))
-        .execute(&mut c)
-        .await
-        .unwrap();
+        self.db.drop().await;
         std::fs::remove_dir_all(self.root).unwrap();
     }
+}
+
+fn binding() -> BindingKey {
+    BindingKey::from_bytes([9; 32])
 }
 
 struct Client {
@@ -647,5 +668,140 @@ async fn a_storage_failure_answers_451_and_leaves_only_what_the_sweeper_removes(
     assert_eq!(sweep(&s.store, &s.blobs, Duration::ZERO).await.unwrap(), 1);
     assert_eq!(s.count("object").await, 0);
     assert!(s.files().is_empty());
+    s.drop().await;
+}
+
+/// The key ids anything is wrapped to.
+async fn wrapped_to(s: &Stack, account: openworkplace_types::AccountId) -> Vec<KeyId> {
+    let mut out = Vec::new();
+    for record in s
+        .store
+        .messages(account, MessageQuery::default())
+        .await
+        .unwrap()
+    {
+        let objects = [
+            record.raw.object_id,
+            record.summary.object_id,
+            record.document.object_id,
+        ];
+        for wrap in s.store.wraps(account, &objects, None).await.unwrap() {
+            out.push(wrap.key_id().unwrap());
+        }
+    }
+    out
+}
+
+const PLAIN: &str = "From: a@sender.example\r\nSubject: s\r\n\r\nhi\r\n";
+
+#[tokio::test]
+async fn a_revoked_device_gets_nothing_new_and_then_mail_is_deferred() {
+    let Some(s) = Stack::new().await else { return };
+    let (phone, laptop) = (ExchangeKey::generate(), ExchangeKey::generate());
+    let (account, mut person) = s.owned(&["bob@example.com"], &[&phone, &laptop]).await;
+    let mut client = s.serve(Arc::new(NoAuthentication)).await;
+    assert_eq!(client.command("EHLO client.example").await, 250);
+    let from = "ann@sender.example";
+
+    person.revoke("device-0");
+    s.directory
+        .update_log(account.id, Some(person.log.clone()))
+        .await
+        .unwrap();
+    assert_eq!(client.mail(from, &["bob@example.com"], PLAIN).await.0, 250);
+    let ids = wrapped_to(&s, account.id).await;
+    assert_eq!(ids, [KeyId::of(&laptop.public()); 3]);
+
+    // Revoked between RCPT and the end of data.
+    assert_eq!(client.command(&format!("MAIL FROM:<{from}>")).await, 250);
+    assert_eq!(client.command("RCPT TO:<bob@example.com>").await, 250);
+    person.revoke("device-1");
+    s.directory
+        .update_log(account.id, Some(person.log.clone()))
+        .await
+        .unwrap();
+    assert_eq!(client.command("DATA").await, 354);
+    let got = client.send(format!("{PLAIN}.\r\n").as_bytes()).await;
+    assert_eq!(got.0, 451, "{}", got.1);
+    assert_eq!(client.command(&format!("MAIL FROM:<{from}>")).await, 250);
+    assert_eq!(client.command("RCPT TO:<bob@example.com>").await, 451);
+    assert_eq!(s.count("message").await, 1);
+    assert_eq!(s.count("object").await, 1);
+    s.drop().await;
+}
+
+#[tokio::test]
+async fn tampering_with_the_database_never_seals_mail_to_an_attacker() {
+    let Some(s) = Stack::new().await else { return };
+    let key = || ExchangeKey::generate();
+    s.account(&["bob@example.com"], &[&key()]).await;
+    let carol = s.account(&["carol@example.com"], &[&key()]).await;
+    let evil = s.account(&["evil@example.com"], &[&key()]).await;
+    let mut client = s.serve(Arc::new(NoAuthentication)).await;
+    assert_eq!(client.command("EHLO client.example").await, 250);
+    assert_eq!(client.command("MAIL FROM:<ann@sender.example>").await, 250);
+
+    // Bob's address repointed at the attacker's own, properly bound, account: first
+    // alone, then with the attacker's address binding too.
+    for binding in ["a.binding", "e.binding"] {
+        let changed =
+            s.db.sql(&format!(
+                "UPDATE address a SET account_no = e.account_no, mailbox_id = e.mailbox_id, \
+                 binding = {binding} FROM address e \
+                 WHERE a.address = 'bob@example.com' AND e.address = 'evil@example.com'"
+            ))
+            .await;
+        assert_eq!(changed, 1);
+        for to in ["bob@example.com", "bob+x@example.com"] {
+            assert_eq!(client.command(&format!("RCPT TO:<{to}>")).await, 451);
+        }
+    }
+    // Carol's receive-key record replaced with the attacker's.
+    let account_no =
+        |address: &str| format!("(SELECT account_no FROM address WHERE address = '{address}')");
+    let changed =
+        s.db.sql(&format!(
+            "UPDATE receive_key SET record = (SELECT record FROM receive_key \
+             WHERE account_no = {}) WHERE account_no = {}",
+            account_no("evil@example.com"),
+            account_no("carol@example.com"),
+        ))
+        .await;
+    assert_eq!(changed, 1);
+    assert_eq!(client.command("RCPT TO:<carol@example.com>").await, 451);
+    assert_eq!(s.count("message").await, 0);
+    for account in [carol.id, evil.id] {
+        assert!(wrapped_to(&s, account).await.is_empty());
+    }
+    s.drop().await;
+}
+
+struct Down;
+
+#[async_trait]
+impl LogSource for Down {
+    async fn fetch(&self, _: &str) -> Result<Vec<Event>, String> {
+        Err("down".into())
+    }
+}
+
+#[tokio::test]
+async fn a_stale_key_log_defers_mail() {
+    let Some(s) = Stack::new().await else { return };
+    let key = ExchangeKey::generate();
+    s.account(&["bob@example.com"], &[&key]).await;
+    let directory = Directory::new(Arc::new(s.store.clone()), binding())
+        .with_hub(Arc::new(Down), Duration::from_secs(120));
+    let mut client = s
+        .start(
+            Arc::new(s.blobs.clone()),
+            Arc::new(directory),
+            Arc::new(NoAuthentication),
+        )
+        .await;
+    assert_eq!(client.command("EHLO client.example").await, 250);
+    assert_eq!(client.command("MAIL FROM:<ann@sender.example>").await, 250);
+    assert_eq!(client.command("RCPT TO:<bob@example.com>").await, 451);
+    assert_eq!(s.count("message").await, 0);
     s.drop().await;
 }

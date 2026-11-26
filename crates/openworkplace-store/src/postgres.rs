@@ -11,8 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use openworkplace_types::mail::Verdict;
 use openworkplace_types::meta::{
-    Account, AuthVerdicts, KeyKind, Mailbox, MessageRecord, ObjectWrap, RawObject, RecipientKey,
-    Role, SealedPart,
+    Account, AuthVerdicts, Mailbox, MessageRecord, ObjectWrap, RawObject, Role, SealedPart,
 };
 use openworkplace_types::vault::wrap::KeyId;
 use openworkplace_types::{
@@ -25,6 +24,7 @@ use uuid::Uuid;
 
 use crate::{
     Change, ChangeKind, ChangeOp, Committed, Error, MessageQuery, NewMessage, Result, Route, Store,
+    StoredIdentity, StoredReceiveKey,
 };
 
 /// The Postgres store.
@@ -39,10 +39,6 @@ struct Keys {
     tenant: i32,
     account: i64,
 }
-
-const CURRENT_KEY: &str = "SELECT key_id FROM recipient_key \
-     WHERE tenant_no = $1 AND account_no = $2 \
-     AND (expires_at IS NULL OR expires_at > clock_timestamp())";
 
 fn object_id(bytes: Vec<u8>) -> Result<ObjectId> {
     <[u8; 16]>::try_from(bytes)
@@ -178,6 +174,24 @@ fn record(account: AccountId, row: &PgRow) -> Result<MessageRecord> {
     })
 }
 
+/// Advance the key revision from `revision`, and log the change. The account row is
+/// locked by [`bump`], so a delivery sees it either before or after.
+async fn revise(tx: &mut PgConnection, keys: Keys, revision: u64) -> Result<u64> {
+    let modseq = bump(tx, keys).await?;
+    let new: i64 = sqlx::query_scalar(
+        "UPDATE account_identity SET revision = revision + 1 \
+         WHERE tenant_no = $1 AND account_no = $2 AND revision = $3 RETURNING revision",
+    )
+    .bind(keys.tenant)
+    .bind(keys.account)
+    .bind(signed(revision)?)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::RecipientsChanged)?;
+    log(tx, keys, modseq, "recipient-key", new, "updated").await?;
+    unsigned(new)
+}
+
 /// `$3` is a mailbox or null, `$4` an upper id bound or null, `$6` an exact id or null.
 const MESSAGES: &str = "SELECT m.*, ARRAY(SELECT mm.mailbox_id FROM message_mailbox mm \
        WHERE mm.tenant_no = m.tenant_no AND mm.account_no = m.account_no AND mm.email_id = m.id \
@@ -253,16 +267,21 @@ impl PgStore {
         modseq: i64,
         m: &NewMessage,
     ) -> Result<EmailId> {
-        // The wraps must be exactly the current keys, for each of the three objects.
-        let current: BTreeSet<Vec<u8>> = sqlx::query_scalar::<_, Vec<u8>>(CURRENT_KEY)
-            .bind(keys.tenant)
-            .bind(keys.account)
-            .fetch_all(&mut *tx)
-            .await?
-            .into_iter()
-            .collect();
-        if current.is_empty() {
+        // The keys must not have changed since the caller verified them, and the wraps
+        // must be exactly for those, for each of the three objects.
+        let revision: Option<i64> = sqlx::query_scalar(
+            "SELECT revision FROM account_identity WHERE tenant_no = $1 AND account_no = $2",
+        )
+        .bind(keys.tenant)
+        .bind(keys.account)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let expected: BTreeSet<Vec<u8>> = m.recipients.iter().map(|k| k.0.to_vec()).collect();
+        let Some(revision) = revision.filter(|_| !expected.is_empty()) else {
             return Err(Error::NoRecipientKey);
+        };
+        if unsigned(revision)? != m.keys_revision {
+            return Err(Error::RecipientsChanged);
         }
         let objects = [m.raw.object_id, m.summary.object_id, m.document.object_id];
         let mut wrapped: BTreeMap<ObjectId, BTreeSet<Vec<u8>>> = BTreeMap::new();
@@ -277,8 +296,8 @@ impl PgStore {
                 return Err(Error::Invalid("wrap list"));
             }
         }
-        if wrapped.len() != objects.len() || wrapped.values().any(|k| *k != current) {
-            return Err(Error::RecipientsChanged);
+        if wrapped.len() != objects.len() || wrapped.values().any(|k| *k != expected) {
+            return Err(Error::Invalid("wrap list"));
         }
         if m.mailbox_ids.is_empty() {
             return Err(Error::Invalid("message without a mailbox"));
@@ -447,6 +466,7 @@ impl Store for PgStore {
         account: AccountId,
         address: &EmailAddress,
         also_inbox: bool,
+        binding: &[u8],
     ) -> Result<Mailbox> {
         let keys = self.keys(account).await?;
         let mut tx = self.pool.begin().await?;
@@ -457,7 +477,25 @@ impl Store for PgStore {
                 .fetch_one(&mut *tx)
                 .await?;
         if taken {
-            return Err(Error::AddressTaken);
+            // The account's own address from before bindings gets one.
+            let mailbox: i32 = sqlx::query_scalar(
+                "UPDATE address SET binding = $4 WHERE address = $1 AND tenant_no = $2 \
+                 AND account_no = $3 AND binding IS NULL RETURNING mailbox_id",
+            )
+            .bind(address.as_str())
+            .bind(keys.tenant)
+            .bind(keys.account)
+            .bind(binding)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::AddressTaken)?;
+            tx.commit().await?;
+            return self
+                .mailboxes(account)
+                .await?
+                .into_iter()
+                .find(|m| m.id.0 == mailbox)
+                .ok_or(Error::NotFound("mailbox"));
         }
         let parent: i32 = sqlx::query_scalar(
             "SELECT id FROM mailbox WHERE tenant_no = $1 AND account_no = $2 \
@@ -479,8 +517,8 @@ impl Store for PgStore {
         )
         .await?;
         sqlx::query(
-            "INSERT INTO address (address, domain, tenant_no, account_no, mailbox_id, also_inbox) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO address (address, domain, tenant_no, account_no, mailbox_id, also_inbox, \
+             binding) VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(address.as_str())
         .bind(address.domain())
@@ -488,6 +526,7 @@ impl Store for PgStore {
         .bind(keys.account)
         .bind(mailbox)
         .bind(also_inbox)
+        .bind(binding)
         .execute(&mut *tx)
         .await
         .map_err(|e| match &e {
@@ -511,7 +550,8 @@ impl Store for PgStore {
 
     async fn resolve_address(&self, address: &EmailAddress) -> Result<Option<Route>> {
         let row = sqlx::query(
-            "SELECT t.id AS tenant, a.id AS account, d.mailbox_id, d.also_inbox FROM address d \
+            "SELECT t.id AS tenant, a.id AS account, d.mailbox_id, d.also_inbox, d.binding \
+             FROM address d \
              JOIN tenant t ON t.no = d.tenant_no \
              JOIN account a ON a.tenant_no = d.tenant_no AND a.no = d.account_no \
              WHERE d.address = $1",
@@ -525,6 +565,7 @@ impl Store for PgStore {
                 account: AccountId(row.try_get::<Uuid, _>("account")?.into_bytes()),
                 address_mailbox: MailboxId(row.try_get("mailbox_id")?),
                 also_inbox: row.try_get("also_inbox")?,
+                binding: row.try_get("binding")?,
             })
         })
         .transpose()
@@ -539,110 +580,113 @@ impl Store for PgStore {
         )
     }
 
-    async fn add_recipient_key(&self, account: AccountId, key: &RecipientKey) -> Result<()> {
-        key.validate()
-            .map_err(|_| Error::Invalid("recipient key"))?;
+    async fn create_identity(
+        &self,
+        account: AccountId,
+        did: &str,
+        key_log: &str,
+        binding: &[u8],
+    ) -> Result<()> {
         let keys = self.keys(account).await?;
-        let key_id = key.key_id().0;
         let mut tx = self.pool.begin().await?;
         let modseq = bump(&mut tx, keys).await?;
-        // `xmax = 0` marks a row this statement inserted. A different public key with the
-        // same 8-byte id changes nothing and returns no row.
-        let created: Option<bool> = sqlx::query_scalar(
-            "INSERT INTO recipient_key AS k (tenant_no, account_no, key_id, public_key, kind, \
-             did, device, n, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, \
-             to_timestamp($9::bigint / 1000.0)) \
-             ON CONFLICT (tenant_no, account_no, key_id) DO UPDATE SET kind = excluded.kind, \
-             did = excluded.did, device = excluded.device, n = excluded.n, \
-             expires_at = excluded.expires_at WHERE k.public_key = excluded.public_key \
-             RETURNING (xmax = 0)",
+        let made = sqlx::query(
+            "INSERT INTO account_identity (tenant_no, account_no, did, key_log, binding) \
+             VALUES ($1, $2, $3, $4, $5) ON CONFLICT (tenant_no, account_no) DO NOTHING",
         )
         .bind(keys.tenant)
         .bind(keys.account)
-        .bind(key_id.as_slice())
-        .bind(key.public.as_slice())
-        .bind(key.kind.as_str())
-        .bind(&key.did)
-        .bind(&key.device)
-        .bind(i64::from(key.n))
-        .bind(key.expires_at)
-        .fetch_optional(&mut *tx)
+        .bind(did)
+        .bind(key_log)
+        .bind(binding)
+        .execute(&mut *tx)
         .await?;
-        let op = match created {
-            Some(true) => "created",
-            Some(false) => "updated",
-            None => return Err(Error::Invalid("recipient key: its id is in use")),
-        };
-        log(
-            &mut tx,
-            keys,
-            modseq,
-            "recipient-key",
-            i64::from_be_bytes(key_id),
-            op,
-        )
-        .await?;
+        if made.rows_affected() != 1 {
+            return Err(Error::IdentityBound);
+        }
+        log(&mut tx, keys, modseq, "recipient-key", 1, "created").await?;
         tx.commit().await?;
         Ok(())
     }
 
-    async fn recipient_keys(&self, account: AccountId) -> Result<Vec<RecipientKey>> {
+    async fn identity(&self, account: AccountId) -> Result<Option<StoredIdentity>> {
         let keys = self.keys(account).await?;
         sqlx::query(
-            "SELECT public_key, kind, did, device, n, \
-             (extract(epoch FROM expires_at) * 1000)::bigint AS expires_at FROM recipient_key \
-             WHERE tenant_no = $1 AND account_no = $2 \
-             AND (expires_at IS NULL OR expires_at > clock_timestamp()) ORDER BY created_at, key_id",
+            "SELECT did, key_log, binding, revision FROM account_identity \
+             WHERE tenant_no = $1 AND account_no = $2",
+        )
+        .bind(keys.tenant)
+        .bind(keys.account)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(|row| {
+            Ok(StoredIdentity {
+                did: row.try_get("did")?,
+                log: row.try_get("key_log")?,
+                binding: row.try_get("binding")?,
+                revision: unsigned(row.try_get("revision")?)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn replace_key_log(
+        &self,
+        account: AccountId,
+        revision: u64,
+        key_log: &str,
+    ) -> Result<u64> {
+        let keys = self.keys(account).await?;
+        let mut tx = self.pool.begin().await?;
+        let new = revise(&mut tx, keys, revision).await?;
+        sqlx::query(
+            "UPDATE account_identity SET key_log = $3 WHERE tenant_no = $1 AND account_no = $2",
+        )
+        .bind(keys.tenant)
+        .bind(keys.account)
+        .bind(key_log)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(new)
+    }
+
+    async fn receive_keys(&self, account: AccountId) -> Result<Vec<String>> {
+        let keys = self.keys(account).await?;
+        Ok(sqlx::query_scalar(
+            "SELECT record FROM receive_key WHERE tenant_no = $1 AND account_no = $2 \
+             ORDER BY device, n",
         )
         .bind(keys.tenant)
         .bind(keys.account)
         .fetch_all(&self.pool)
-        .await?
-        .iter()
-        .map(|row| {
-            Ok(RecipientKey {
-                public: <[u8; 32]>::try_from(row.try_get::<Vec<u8>, _>("public_key")?)
-                    .map_err(|_| Error::Invalid("stored public key"))?,
-                kind: KeyKind::parse(row.try_get("kind")?)
-                    .ok_or(Error::Invalid("stored key kind"))?,
-                did: row.try_get("did")?,
-                device: row.try_get("device")?,
-                n: u32::try_from(row.try_get::<i64, _>("n")?)
-                    .map_err(|_| Error::Invalid("stored number"))?,
-                expires_at: row.try_get("expires_at")?,
-            })
-        })
-        .collect()
+        .await?)
     }
 
-    async fn remove_recipient_key(&self, account: AccountId, key: KeyId) -> Result<bool> {
+    async fn add_receive_keys(
+        &self,
+        account: AccountId,
+        revision: u64,
+        records: &[StoredReceiveKey],
+    ) -> Result<u64> {
         let keys = self.keys(account).await?;
         let mut tx = self.pool.begin().await?;
-        let modseq = bump(&mut tx, keys).await?;
-        let removed = sqlx::query(
-            "DELETE FROM recipient_key WHERE tenant_no = $1 AND account_no = $2 AND key_id = $3",
-        )
-        .bind(keys.tenant)
-        .bind(keys.account)
-        .bind(key.0.as_slice())
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            == 1;
-        if !removed {
-            return Ok(false);
+        let new = revise(&mut tx, keys, revision).await?;
+        for r in records {
+            sqlx::query(
+                "INSERT INTO receive_key (tenant_no, account_no, device, n, record) \
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(keys.tenant)
+            .bind(keys.account)
+            .bind(&r.device)
+            .bind(i64::from(r.n))
+            .bind(&r.record)
+            .execute(&mut *tx)
+            .await?;
         }
-        log(
-            &mut tx,
-            keys,
-            modseq,
-            "recipient-key",
-            i64::from_be_bytes(key.0),
-            "destroyed",
-        )
-        .await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(new)
     }
 
     async fn mailboxes(&self, account: AccountId) -> Result<Vec<Mailbox>> {

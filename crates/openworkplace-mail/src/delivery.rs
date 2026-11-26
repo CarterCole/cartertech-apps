@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::auth::{AuthInput, AuthReport, Authenticator, Disposition, disposition};
 use crate::build;
+use crate::directory::{Directory, DirectoryError, Recipients};
 use crate::headers::{self, Refused};
 use crate::smtp::{Backend, Envelope, RecipientCheck, Reply};
 
@@ -61,6 +62,7 @@ pub struct Receipt {
 pub struct MailService {
     store: Arc<dyn Store>,
     blobs: Arc<dyn BlobStore>,
+    directory: Arc<Directory>,
     auth: Arc<dyn Authenticator>,
     config: MailConfig,
 }
@@ -68,6 +70,8 @@ pub struct MailService {
 /// A route, and whether it took dropping a `+tag` to find it.
 #[derive(Debug, Clone)]
 struct Resolved {
+    /// The stored address that matched.
+    address: EmailAddress,
     route: Route,
     plus: bool,
 }
@@ -115,6 +119,12 @@ fn no_key() -> Reply {
     Reply::new(451, "4.3.0", "Recipient cannot receive mail yet")
 }
 
+/// Log why an account's keys cannot be used, by its code only, and defer the mail.
+fn keys_failed(account: AccountId, e: &DirectoryError) -> Reply {
+    tracing::warn!(%account, code = e.code(), "mail deferred: no usable recipient keys");
+    no_key()
+}
+
 /// A message sealed for one account, not yet stored.
 struct Prepared {
     message: NewMessage,
@@ -124,7 +134,7 @@ struct Prepared {
 /// Everything about one account's copy.
 struct Copy {
     account: AccountId,
-    keys: Vec<[u8; 32]>,
+    recipients: Recipients,
     mailbox_ids: Vec<MailboxId>,
     delivered_to: String,
     keywords: Vec<String>,
@@ -137,8 +147,9 @@ struct Copy {
 fn prepare(raw: Zeroizing<Vec<u8>>, copy: Copy) -> Result<Prepared, Reply> {
     let failed = |_| unavailable();
     let parsed = build::parse(&raw).ok_or(Reply::new(554, "5.6.0", "Message cannot be parsed"))?;
+    let keys: Vec<[u8; 32]> = copy.recipients.keys.iter().map(|r| r.key).collect();
     let seal = |part, bytes: &[u8]| -> Result<Sealed, Reply> {
-        seal::seal(copy.account, part, bytes, &copy.keys).map_err(failed)
+        seal::seal(copy.account, part, bytes, &keys).map_err(failed)
     };
     let sealed_raw = seal(PartKind::Raw, &raw)?;
     let blob = BlobId::of(&sealed_raw.bytes).map_err(failed)?;
@@ -180,6 +191,8 @@ fn prepare(raw: Zeroizing<Vec<u8>>, copy: Copy) -> Result<Prepared, Reply> {
             },
             summary,
             document,
+            recipients: copy.recipients.keys.iter().map(|r| r.key_id).collect(),
+            keys_revision: copy.recipients.revision,
             wraps: [sealed_raw.wraps, summary_wraps, document_wraps].concat(),
         },
         raw: sealed_raw.bytes,
@@ -191,12 +204,14 @@ impl MailService {
     pub fn new(
         store: Arc<dyn Store>,
         blobs: Arc<dyn BlobStore>,
+        directory: Arc<Directory>,
         auth: Arc<dyn Authenticator>,
         config: MailConfig,
     ) -> Self {
         MailService {
             store,
             blobs,
+            directory,
             auth,
             config,
         }
@@ -220,7 +235,11 @@ impl MailService {
         address: &EmailAddress,
     ) -> openworkplace_store::Result<Option<Resolved>> {
         if let Some(route) = self.store.resolve_address(address).await? {
-            return Ok(Some(Resolved { route, plus: false }));
+            return Ok(Some(Resolved {
+                address: address.clone(),
+                route,
+                plus: false,
+            }));
         }
         let base = address.local().split_once('+').map(|(base, _)| base);
         let base = base.and_then(|b| EmailAddress::new(b, address.domain()).ok());
@@ -231,7 +250,11 @@ impl MailService {
             .store
             .resolve_address(&base)
             .await?
-            .map(|route| Resolved { route, plus: true }))
+            .map(|route| Resolved {
+                address: base,
+                route,
+                plus: true,
+            }))
     }
 
     async fn targets(&self, recipients: &[EmailAddress]) -> Result<Vec<Target>, Reply> {
@@ -248,6 +271,15 @@ impl MailService {
                     "Recipient address rejected: user unknown",
                 ))?;
             let route = &resolved.route;
+            // The database alone does not say whose mail this is.
+            if !self.directory.is_authentic(&resolved.address, route) {
+                tracing::warn!(
+                    account = %route.account,
+                    code = "untrusted_address",
+                    "mail deferred: the address binding does not verify"
+                );
+                return Err(no_key());
+            }
             if *tenant.get_or_insert(route.tenant) != route.tenant {
                 return Err(Reply::new(452, "4.5.3", "Send other recipients separately"));
             }
@@ -382,18 +414,15 @@ impl MailService {
             .ok_or_else(unavailable)?;
 
         let mut messages = Vec::with_capacity(targets.len());
+        let mut used = Vec::with_capacity(targets.len());
         for target in &targets {
-            let keys: Vec<[u8; 32]> = self
-                .store
-                .recipient_keys(target.account)
+            // Verified now, whatever RCPT found.
+            let recipients = self
+                .directory
+                .recipients(target.account)
                 .await
-                .map_err(store_failed)?
-                .iter()
-                .map(|k| k.public)
-                .collect();
-            if keys.is_empty() {
-                return Err(no_key());
-            }
+                .map_err(|e| keys_failed(target.account, &e))?;
+            used.push(recipients.clone());
             let delivered_to = target
                 .recipients
                 .first()
@@ -447,7 +476,7 @@ impl MailService {
             };
             let copy = Copy {
                 account: target.account,
-                keys,
+                recipients,
                 mailbox_ids: self.mailboxes(target, junk).await?,
                 delivered_to,
                 keywords: if junk { vec!["$junk".into()] } else { vec![] },
@@ -470,6 +499,9 @@ impl MailService {
                 .await
                 .map_err(store_failed)?;
             messages.push(prepared.message);
+        }
+        if !used.iter().all(Recipients::is_fresh) {
+            return Err(no_key());
         }
         let committed = self
             .store
@@ -494,20 +526,28 @@ impl MailService {
 impl Backend for MailService {
     async fn check_recipient(&self, address: &EmailAddress) -> RecipientCheck {
         let checked = async {
-            let Some(route) = self.route(address).await? else {
+            let Some(resolved) = self.resolve(address).await? else {
                 return Ok(if self.store.hosts_domain(address.domain()).await? {
                     RecipientCheck::UnknownUser
                 } else {
                     RecipientCheck::NotHosted
                 });
             };
+            let route = &resolved.route;
+            if !self.directory.is_authentic(&resolved.address, route) {
+                tracing::warn!(
+                    account = %route.account,
+                    code = "untrusted_address",
+                    "recipient deferred: the address binding does not verify"
+                );
+                return Ok(RecipientCheck::Refused(no_key()));
+            }
             Ok::<_, openworkplace_store::Error>(
-                if self.store.recipient_keys(route.account).await?.is_empty() {
-                    RecipientCheck::Refused(no_key())
-                } else {
-                    RecipientCheck::Accepted {
+                match self.directory.recipients(route.account).await {
+                    Ok(_) => RecipientCheck::Accepted {
                         group: route.tenant.0,
-                    }
+                    },
+                    Err(e) => RecipientCheck::Refused(keys_failed(route.account, &e)),
                 },
             )
         };

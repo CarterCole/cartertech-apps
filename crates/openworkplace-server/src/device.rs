@@ -1,4 +1,5 @@
-//! A device's X25519 key in a file only its owner may read. The secret is never
+//! A device's X25519 key (and the server's binding key) in a file only its owner may
+//! read. The secret is never
 //! printed, logged or sent anywhere.
 
 use std::fs::{self, OpenOptions};
@@ -30,6 +31,12 @@ pub fn create(path: &Path) -> Result<[u8; 32], Error> {
     let secret = Zeroizing::new(key.to_bytes());
     let encoded = Zeroizing::new(HEXLOWER.encode(secret.as_slice()));
     let text = Zeroizing::new(format!("{PREFIX}{}\n", encoded.as_str()));
+    write_secret(path, &text)?;
+    Ok(key.public())
+}
+
+/// Write a new file only its owner may read.
+fn write_secret(path: &Path, text: &str) -> Result<(), Error> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -44,7 +51,7 @@ pub fn create(path: &Path) -> Result<[u8; 32], Error> {
         let _ = fs::remove_file(path);
         return Err(failed(path, format!("cannot write it: {}", e.kind())));
     }
-    Ok(key.public())
+    Ok(())
 }
 
 /// Read a key made by [`create`]. Refuses a file that others may read.
@@ -73,6 +80,15 @@ pub fn load(path: &Path) -> Result<ExchangeKey, Error> {
     );
     let secret = Zeroizing::new(<[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| malformed())?);
     Ok(ExchangeKey::from_bytes(*secret))
+}
+
+/// Write a new binding key to `path`, which must not exist: 64 hex digits.
+pub fn create_binding_key(path: &Path) -> Result<(), Error> {
+    // An X25519 secret is 32 random bytes, which is all this needs.
+    let secret = Zeroizing::new(ExchangeKey::generate().to_bytes());
+    let encoded = Zeroizing::new(HEXLOWER.encode(secret.as_slice()));
+    let text = Zeroizing::new(format!("{}\n", encoded.as_str()));
+    write_secret(path, &text)
 }
 
 /// The public key as a `did:key`, which is safe to show.

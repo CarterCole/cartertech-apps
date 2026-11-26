@@ -4,13 +4,15 @@ An open-source, sealed-by-default alternative to Google Workspace, built on
 [Kith](https://github.com/CarterCole/kith). Mail first; files, calendar, tasks, contacts and
 notes follow.
 
-> **Status: early development. Do not use it for real mail.** SMTP has no STARTTLS yet, and
-> device keys are not yet checked against the identity's key log.
+> **Status: early development. Do not use it for real mail.** SMTP has no STARTTLS yet.
 
 ## What works today
 
 - Mail received over SMTP is parsed, sealed to each device key with Kith's vault and only
   then accepted. The database and blob store hold no message text, subject or sender.
+- Keys come only from the account's Kith identity: signed receive-key records and
+  receive-only devices, checked against its key log on every delivery. With none valid,
+  mail is deferred (`451`).
 - A device decrypts a message locally; the sanitizer shows it with every remote reference
   (including tracking pixels) blocked and listed.
 - A setup check for a domain's mail DNS records, with a fix for each failure.
@@ -32,9 +34,46 @@ docker compose up --build -d
 docker compose exec openworkplace openworkplace --help
 ```
 
-SMTP listens on `127.0.0.1:2525`. Create a tenant, an account, an address and a device with
-`tenant create`, `account create`, `address add`, `device new` and `device add`, send a
-message to the address, then run `mail list` and `mail show`.
+SMTP listens on `127.0.0.1:2525`. Create a tenant, an account and an address, using the
+ids each command prints:
+
+```bash
+ow() { docker compose exec openworkplace openworkplace "$@"; }
+ow tenant create
+ow account create --tenant TENANT
+ow address add --account ACCOUNT bob@example.com
+```
+
+Then give the account a **throwaway identity, for trials only**: a software device whose
+secrets are plain files in the container, with a receive key valid for 30 days.
+
+```bash
+ow trial new /var/lib/openworkplace/trial
+ow identity bind --account ACCOUNT --did DID --log /var/lib/openworkplace/trial/log.json
+ow device add --account ACCOUNT /var/lib/openworkplace/trial/record.json
+```
+
+Send a message to the address, then read it:
+
+```bash
+ow mail list --account ACCOUNT --device /var/lib/openworkplace/trial/device.key
+ow mail show MESSAGE --account ACCOUNT --device /var/lib/openworkplace/trial/device.key
+```
+
+## Real identities
+
+| Step | Command |
+|---|---|
+| Make the server's binding secret, once (Compose does this) | `openworkplace binding-key new FILE`, then set `OPENWORKPLACE_BINDING_KEY_FILE` |
+| Bind an account to its owner's identity (permanent; check the DID with them) | `identity bind --account A --did did:kith:… [--log kel.json]` |
+| Register a device's signed receive-key records (Kith spec 6.3.2) | `device add --account A record.json` |
+| Take a newer key log, for example after a revocation | `identity update --account A [--log kel.json]` |
+| List the keys new mail is sealed to | `identity show --account A` |
+
+A key log file is the JSON array `kith kel` prints. Set `OPENWORKPLACE_KITH_HUB_URL` to
+fetch logs from a Kith hub; mail is then deferred when a log has not been fetched within
+`OPENWORKPLACE_KEY_LOG_MAX_AGE_SECS` (120). **Without a hub, a revocation has no effect
+until you import the newer log.** The Kith CLI cannot make receive-key records yet.
 
 ## Develop
 

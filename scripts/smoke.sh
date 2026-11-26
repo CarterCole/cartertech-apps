@@ -2,6 +2,8 @@
 # End to end, the "done" condition of docs/design.md's first slice: run the server, send it a
 # message with a tracking pixel and a unique canary string over real SMTP, read it back with a
 # device key, and find the canary nowhere in the database, the blob directory or the log.
+# On the way: only a receive-key record signed by the account's own Kith identity is taken,
+# and once that device is revoked, new mail gets 451. Uses a throwaway ("trial") identity.
 #
 #   scripts/smoke.sh      needs Docker, cargo, python3 and curl
 #
@@ -79,6 +81,8 @@ export OPENWORKPLACE_DATABASE_URL_FILE="$tmp/database-url"
 export OPENWORKPLACE_BLOB_DIR="$tmp/blobs"
 export OPENWORKPLACE_HOSTNAME=mx.example.net
 export RUST_LOG=info
+"$bin" binding-key new "$tmp/binding.key"
+export OPENWORKPLACE_BINDING_KEY_FILE="$tmp/binding.key"
 
 step "starting the server"
 # Port 0: the system picks free ports, which the server logs. No sender authentication, so
@@ -102,12 +106,45 @@ curl -fsS --noproxy '*' --max-time 10 "http://$http/readyz" >"$tmp/readyz" || fa
 has "$tmp/readyz" '"database":true'
 has "$tmp/readyz" '"blobs":true'
 
-step "creating tenant, account, address and device"
+step "creating tenant, account, address and identity"
 tenant=$("$bin" tenant create)
 account=$("$bin" account create --tenant "$tenant")
 "$bin" address add --account "$account" bob@example.com >/dev/null
-"$bin" device new "$tmp/device.key" >"$tmp/device.public"
-"$bin" device add --account "$account" "$tmp/device.key" >/dev/null
+did=$("$bin" trial new "$tmp/trial")
+"$bin" trial new "$tmp/foreign" >/dev/null
+"$bin" identity bind --account "$account" --did "$did" --log "$tmp/trial/log.json" >/dev/null
+device="$tmp/trial/device.key"
+
+# refused CODE FILE: registering the file fails with that error code.
+refused() {
+  if "$bin" device add --account "$account" "$2" >"$tmp/refused" 2>&1; then
+    fail "$(basename "$2") was registered"
+  fi
+  has "$tmp/refused" "[$1]"
+}
+
+step "unsigned and foreign keys are refused"
+python3 -I - "$tmp/trial/record.json" "$tmp/unsigned.json" <<'PY'
+import json, pathlib, sys
+
+record = json.loads(pathlib.Path(sys.argv[1]).read_text())
+del record["sig"]
+pathlib.Path(sys.argv[2]).write_text(json.dumps(record))
+PY
+refused refused "$tmp/unsigned.json"
+has "$tmp/refused" "unsigned"
+refused refused "$tmp/foreign/record.json"
+has "$tmp/refused" "another identity"
+# A bare device key, which the server once took, is not a record.
+refused file "$device"
+if "$bin" identity show --account "$account" >"$tmp/keys" 2>&1; then
+  fail "the account has a recipient before any record: $(cat "$tmp/keys")"
+fi
+has "$tmp/keys" "[no_recipient_key]"
+
+"$bin" device add --account "$account" "$tmp/trial/record.json" >/dev/null
+"$bin" identity show --account "$account" >"$tmp/keys"
+has "$tmp/keys" "trial-device"
 
 random() { python3 -I -c 'import secrets; print(secrets.token_hex(12))'; }
 canary="owcanary$(random)"
@@ -116,7 +153,7 @@ pixel_host=pixel.tracker.example
 pixel="https://$pixel_host/o/$token.gif"
 
 step "sending a message over SMTP"
-python3 -I - "$smtp" "$canary" "$pixel" <<'PY'
+cat >"$tmp/send.py" <<'PY'
 import smtplib, sys
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
@@ -139,16 +176,22 @@ message.add_alternative(
 )
 assert message.as_bytes().count(canary.encode()) == 3
 with smtplib.SMTP(host, int(port), local_hostname="client.example.com", timeout=30) as smtp:
-    smtp.send_message(message)
+    try:
+        smtp.send_message(message)
+    except smtplib.SMTPRecipientsRefused as refused:
+        codes = sorted({code for code, _ in refused.recipients.values()})
+        sys.exit(f"refused {codes}")
 PY
+send() { python3 -I "$tmp/send.py" "$smtp" "$canary" "$pixel"; }
+send || fail "the message was not accepted"
 
 step "reading it back with the device key"
-"$bin" mail list --account "$account" --device "$tmp/device.key" >"$tmp/list"
+"$bin" mail list --account "$account" --device "$device" >"$tmp/list"
 [ "$(wc -l <"$tmp/list" | tr -d ' ')" = 1 ] || fail "expected one message: $(cat "$tmp/list")"
 has "$tmp/list" "Subject $canary"
 has "$tmp/list" "sender@sender.example"
 id=$(cut -f1 "$tmp/list")
-"$bin" mail show "$id" --account "$account" --device "$tmp/device.key" \
+"$bin" mail show "$id" --account "$account" --device "$device" \
   --html "$tmp/safe.html" >"$tmp/show"
 grep -q "^From: .*sender@sender\.example" "$tmp/show" || fail "the sender is not shown"
 grep -q "^Subject: .*$canary" "$tmp/show" || fail "the subject is not shown"
@@ -169,6 +212,21 @@ if "$bin" mail show "$id" --account "$account" --device "$tmp/stranger.key" \
 fi
 if grep -qF -- "$canary" "$tmp/stranger"; then fail "the refusal shows content"; fi
 
+step "revoking the device: new mail is deferred"
+cp "$tmp/trial/log.json" "$tmp/before-revocation.json"
+"$bin" trial revoke "$tmp/trial"
+"$bin" identity update --account "$account" --log "$tmp/trial/log.json" >/dev/null
+if send 2>"$tmp/deferred"; then fail "mail was accepted for a revoked device"; fi
+has "$tmp/deferred" "refused [451]"
+if "$bin" identity update --account "$account" --log "$tmp/before-revocation.json" \
+  >"$tmp/refused" 2>&1; then
+  fail "an older key log replaced the newer one"
+fi
+has "$tmp/refused" "older"
+refused refused "$tmp/trial/record.json"
+"$bin" mail list --account "$account" --device "$device" >"$tmp/list"
+[ "$(wc -l <"$tmp/list" | tr -d ' ')" = 1 ] || fail "expected still one message"
+
 step "stopping the server"
 kill -TERM "$server"
 for _ in $(seq 1 400); do kill -0 "$server" 2>/dev/null || break; sleep 0.1; done
@@ -181,8 +239,10 @@ has "$tmp/server.log" "stopped"
 
 step "searching the database, the blobs and the log for plaintext"
 docker exec "$PG" pg_dump -U postgres "$db" >"$tmp/dump.sql"
-secret=$(sed 's/.*://' "$tmp/device.key")
-python3 -I - "$tmp/dump.sql" "$tmp/blobs" "$tmp/server.log" "$canary" "$token" "$pixel_host" "$secret" <<'PY'
+secret=$(sed 's/.*://' "$device")
+binding=$(cat "$tmp/binding.key")
+python3 -I - "$tmp/dump.sql" "$tmp/blobs" "$tmp/server.log" "$canary" "$token" "$pixel_host" \
+  "$secret" "$binding" <<'PY'
 import base64, gzip, pathlib, re, shutil, subprocess, sys, zlib
 
 dump, blobs, log, *words = sys.argv[1:]

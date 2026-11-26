@@ -8,12 +8,19 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use data_encoding::HEXLOWER;
+use openworkplace_mail::BindingKey;
 use openworkplace_types::address::is_domain;
+use reqwest::Url;
 use zeroize::Zeroizing;
 
 use crate::error::Error;
+use crate::hub;
 
 const DATABASE_URL: &str = "OPENWORKPLACE_DATABASE_URL";
+const BINDING_KEY_FILE: &str = "OPENWORKPLACE_BINDING_KEY_FILE";
+const HUB_URL: &str = "OPENWORKPLACE_KITH_HUB_URL";
+const MAX_AGE: &str = "OPENWORKPLACE_KEY_LOG_MAX_AGE_SECS";
 
 /// A source of settings: the process environment, or a map in tests.
 pub struct Env(HashMap<String, String>);
@@ -112,12 +119,72 @@ impl Env {
         }
     }
 
+    /// The secret that binds accounts to identities and addresses to accounts:
+    /// 64 hex digits in a file.
+    pub fn binding_key(&self) -> Result<BindingKey, Error> {
+        let path = self
+            .get(BINDING_KEY_FILE)
+            .ok_or_else(|| bad(format!("{BINDING_KEY_FILE} is required")))?;
+        let text = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| {
+            bad(format!(
+                "{BINDING_KEY_FILE}: cannot read the file: {}",
+                e.kind()
+            ))
+        })?);
+        let bytes = Zeroizing::new(
+            HEXLOWER
+                .decode(text.trim_end().as_bytes())
+                .unwrap_or_default(),
+        );
+        <[u8; 32]>::try_from(bytes.as_slice())
+            .map(BindingKey::from_bytes)
+            .map_err(|_| {
+                bad(format!(
+                    "{BINDING_KEY_FILE}: the file must hold 64 lower-case hex digits \
+                     (openworkplace binding-key new)"
+                ))
+            })
+    }
+
+    /// The Kith hub that key logs are fetched from, if one is configured.
+    pub fn hub(&self) -> Result<Option<HubConfig>, Error> {
+        let seconds = self
+            .get(MAX_AGE)
+            .unwrap_or("120")
+            .parse::<u64>()
+            .ok()
+            .filter(|s| (1..=86_400).contains(s))
+            .ok_or_else(|| bad(format!("{MAX_AGE} must be 1 to 86400 seconds")))?;
+        let Some(url) = self.get(HUB_URL) else {
+            return Ok(None);
+        };
+        let url = hub::base_url(url).ok_or_else(|| {
+            bad(format!(
+                "{HUB_URL} must be an https URL (http only to localhost), without \
+                 credentials or a query"
+            ))
+        })?;
+        Ok(Some(HubConfig {
+            url,
+            max_age: Duration::from_secs(seconds),
+        }))
+    }
+
     /// The directory of the blob store.
     pub fn blob_dir(&self) -> Result<PathBuf, Error> {
         self.get("OPENWORKPLACE_BLOB_DIR")
             .map(PathBuf::from)
             .ok_or_else(|| bad("OPENWORKPLACE_BLOB_DIR is required"))
     }
+}
+
+/// A hub to fetch key logs from.
+#[derive(Debug, Clone)]
+pub struct HubConfig {
+    /// Its base URL.
+    pub url: Url,
+    /// The age at which a log it has not confirmed again is stale.
+    pub max_age: Duration,
 }
 
 /// How senders are authenticated.
@@ -135,6 +202,10 @@ pub struct ServeConfig {
     pub database_url: Zeroizing<String>,
     /// The blob directory.
     pub blob_dir: PathBuf,
+    /// The binding secret.
+    pub binding_key: BindingKey,
+    /// The Kith hub.
+    pub hub: Option<HubConfig>,
     /// This server's name.
     pub hostname: String,
     /// The SMTP listener.
@@ -195,6 +266,8 @@ impl ServeConfig {
         Ok(ServeConfig {
             database_url: env.database_url()?,
             blob_dir: env.blob_dir()?,
+            binding_key: env.binding_key()?,
+            hub: env.hub()?,
             hostname: env.hostname()?,
             smtp_listen,
             http_listen,
@@ -213,8 +286,18 @@ mod tests {
         ("OPENWORKPLACE_BLOB_DIR", "/var/lib/ow"),
     ];
 
+    /// A binding key file of the test's own.
+    fn key_file(name: &str, content: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("ow-binding-{name}-{}", std::process::id()));
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
     fn with(extra: &[(&str, &str)]) -> Result<ServeConfig, Error> {
-        ServeConfig::read(&Env::from_pairs(&[&BASE[..], extra].concat()))
+        static KEY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        let key = KEY.get_or_init(|| key_file("config", &"ab".repeat(32)));
+        let binding = [(BINDING_KEY_FILE, key.to_str().unwrap())];
+        ServeConfig::read(&Env::from_pairs(&[&BASE[..], &binding, extra].concat()))
     }
 
     fn refusal(extra: &[(&str, &str)]) -> String {
@@ -268,6 +351,32 @@ mod tests {
     }
 
     #[test]
+    fn the_hub_is_optional_its_bound_is_120_seconds_and_plain_http_stays_local() {
+        assert!(with(&[]).unwrap().hub.is_none());
+        let url = (HUB_URL, "https://accounts.example.com");
+        let hub = with(&[url]).unwrap().hub.unwrap();
+        assert_eq!(hub.max_age, Duration::from_secs(120));
+        let hub = with(&[url, (MAX_AGE, "30")]).unwrap().hub.unwrap();
+        assert_eq!(hub.max_age, Duration::from_secs(30));
+        assert!(refusal(&[(HUB_URL, "http://accounts.example.com")]).contains(HUB_URL));
+        for bad in ["0", "86401", "soon"] {
+            assert!(refusal(&[url, (MAX_AGE, bad)]).contains(MAX_AGE), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_binding_key_comes_from_a_file_and_never_shows() {
+        let env = Env::from_pairs(&BASE);
+        let e = env.binding_key().map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains(BINDING_KEY_FILE));
+        let path = key_file("bad", "secretmarker");
+        let e = refusal(&[(BINDING_KEY_FILE, path.to_str().unwrap())]);
+        assert!(e.contains("64 lower-case hex"), "{e}");
+        assert!(!e.contains("secretmarker"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn unusable_values_are_refused() {
         for (name, value) in [
             ("OPENWORKPLACE_SMTP_LISTEN", "localhost:25"),
@@ -296,11 +405,14 @@ mod tests {
         let path = std::env::temp_dir().join(format!("ow-url-{}", std::process::id()));
         std::fs::write(&path, "postgres://ow:hunter2secret@localhost/ow\n").unwrap();
         let file = path.to_str().unwrap();
+        let binding = key_file("password", &"cd".repeat(32));
         let c = ServeConfig::read(&Env::from_pairs(&[
             ("OPENWORKPLACE_DATABASE_URL_FILE", file),
             ("OPENWORKPLACE_BLOB_DIR", "/var/lib/ow"),
+            (BINDING_KEY_FILE, binding.to_str().unwrap()),
         ]))
         .unwrap();
+        std::fs::remove_file(binding).unwrap();
         assert_eq!(
             c.database_url.as_str(),
             "postgres://ow:hunter2secret@localhost/ow"

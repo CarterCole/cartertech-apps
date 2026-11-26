@@ -78,3 +78,31 @@ fn dns_records_prints_a_zone_file() {
     assert!(text(&out.stdout).contains("$ORIGIN example.com."));
     assert!(text(&out.stdout).contains("_openworkplace-challenge"));
 }
+
+#[test]
+fn a_trial_identity_and_binding_key_are_made_without_printing_secrets() {
+    let base = std::env::temp_dir().join(format!("ow-cli-trial-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir(&base).unwrap();
+    let (dir, key) = (base.join("trial"), base.join("binding.key"));
+    let made = run(
+        &["trial", "new", dir.to_str().unwrap()],
+        &[("RUST_LOG", "trace")],
+    );
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    assert!(text(&made.stdout).starts_with("did:kith:"));
+    let signer = std::fs::read_to_string(dir.join("signer.json")).unwrap();
+    let device = std::fs::read_to_string(dir.join("device.key")).unwrap();
+    let bound = run(&["binding-key", "new", key.to_str().unwrap()], &[]);
+    assert!(bound.status.success() && bound.stdout.is_empty());
+    let binding = std::fs::read_to_string(&key).unwrap();
+    assert_eq!(binding.trim_end().len(), 64);
+    let printed = text(&made.stdout) + &text(&made.stderr) + &text(&bound.stderr);
+    let secret = signer.split('"').find(|s| s.len() == 43).unwrap();
+    for secret in [secret, device.trim().rsplit_once(':').unwrap().1] {
+        assert!(!printed.contains(secret));
+    }
+    let revoked = run(&["trial", "revoke", dir.to_str().unwrap()], &[]);
+    assert!(revoked.status.success(), "{}", text(&revoked.stderr));
+    std::fs::remove_dir_all(base).unwrap();
+}

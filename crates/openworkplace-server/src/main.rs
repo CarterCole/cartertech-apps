@@ -18,9 +18,12 @@ mod config;
 mod device;
 mod dns;
 mod error;
+mod hub;
+mod identity;
 mod mail;
 mod serve;
 mod terminal;
+mod trial;
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -38,6 +41,12 @@ Settings come from the environment:
   OPENWORKPLACE_DATABASE_URL_FILE   file holding the Postgres URL (OPENWORKPLACE_DATABASE_URL
                                     is accepted only for a URL without a password)
   OPENWORKPLACE_BLOB_DIR            directory of sealed raw messages (serve, mail)
+  OPENWORKPLACE_BINDING_KEY_FILE    secret binding accounts to identities and addresses to
+                                    accounts (serve, address, identity, device add)
+  OPENWORKPLACE_KITH_HUB_URL        Kith hub to fetch key logs from (none: file imports only)
+  OPENWORKPLACE_KEY_LOG_MAX_AGE_SECS
+                                    with a hub, defer mail if its log was not fetched within
+                                    this many seconds (120)
   OPENWORKPLACE_HOSTNAME            this server's mail host name (localhost)
   OPENWORKPLACE_SMTP_LISTEN         SMTP address (127.0.0.1:2525)
   OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC
@@ -75,9 +84,18 @@ enum Command {
     /// Delivery addresses.
     #[command(subcommand)]
     Address(AddressCommand),
-    /// Device keys.
+    /// The server's binding secret.
+    #[command(subcommand)]
+    BindingKey(BindingKeyCommand),
+    /// Accounts' Kith identities.
+    #[command(subcommand)]
+    Identity(IdentityCommand),
+    /// Device keys and their signed receive-key records.
     #[command(subcommand)]
     Device(DeviceCommand),
+    /// FOR TRIALS ONLY: a throwaway identity with its secrets in plain files.
+    #[command(subcommand)]
+    Trial(TrialCommand),
     /// Read mail with a device key. Decryption happens in this process.
     #[command(subcommand)]
     Mail(MailCommand),
@@ -124,16 +142,71 @@ enum DeviceCommand {
         /// The file to create.
         file: PathBuf,
     },
-    /// Register a device's public key, so that new mail is sealed to it.
+    /// Register signed Kith receive-key records, so that new mail is sealed to them.
+    /// Each must be signed by an active device of the account's identity.
     Add {
         /// The account.
         #[arg(long)]
         account: AccountId,
-        /// The device key file.
+        /// Files holding a record, or a list of them.
+        #[arg(required = true)]
+        records: Vec<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum BindingKeyCommand {
+    /// Make a binding secret in a new file readable only by you. Keep it out of the
+    /// database and its backups.
+    New {
+        /// The file to create.
         file: PathBuf,
-        /// The device's name (the file name).
+    },
+}
+
+#[derive(Subcommand)]
+enum IdentityCommand {
+    /// Bind an account to a Kith identity, for good.
+    Bind {
+        /// The account.
         #[arg(long)]
-        name: Option<String>,
+        account: AccountId,
+        /// The identity. Check it with its owner: its keys will read the mail.
+        #[arg(long)]
+        did: String,
+        /// Its key log (what `kith kel` prints). Without it, the hub's is fetched.
+        #[arg(long)]
+        log: Option<PathBuf>,
+    },
+    /// Take a newer key log, which must extend the one held.
+    Update {
+        /// The account.
+        #[arg(long)]
+        account: AccountId,
+        /// The key log. Without it, the hub's is fetched.
+        #[arg(long)]
+        log: Option<PathBuf>,
+    },
+    /// List the keys new mail is sealed to.
+    Show {
+        /// The account.
+        #[arg(long)]
+        account: AccountId,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrialCommand {
+    /// Make an identity in a new directory (log.json, record.json, device.key,
+    /// signer.json) and print its DID. For trials only.
+    New {
+        /// The directory to create.
+        dir: PathBuf,
+    },
+    /// Revoke the trial identity's device in its log.json. For trials only.
+    Revoke {
+        /// The directory.
+        dir: PathBuf,
     },
 }
 
@@ -209,11 +282,21 @@ async fn run(command: Command, env: &Env) -> Result<ExitCode, Error> {
             let public = device::create(&file)?;
             writeln!(out, "{}", device::public_name(&public))?;
         }
-        Command::Device(DeviceCommand::Add {
-            account,
-            file,
-            name,
-        }) => admin::add_device(env, account, &file, name, &mut out).await?,
+        Command::Device(DeviceCommand::Add { account, records }) => {
+            identity::add_records(env, account, &records, &mut out).await?;
+        }
+        Command::BindingKey(BindingKeyCommand::New { file }) => device::create_binding_key(&file)?,
+        Command::Identity(IdentityCommand::Bind { account, did, log }) => {
+            identity::bind(env, account, &did, log.as_deref(), &mut out).await?;
+        }
+        Command::Identity(IdentityCommand::Update { account, log }) => {
+            identity::update(env, account, log.as_deref(), &mut out).await?;
+        }
+        Command::Identity(IdentityCommand::Show { account }) => {
+            identity::show(env, account, &mut out).await?;
+        }
+        Command::Trial(TrialCommand::New { dir }) => writeln!(out, "{}", trial::create(&dir)?)?,
+        Command::Trial(TrialCommand::Revoke { dir }) => trial::revoke(&dir)?,
         Command::Mail(MailCommand::List {
             reader,
             limit,
@@ -273,7 +356,27 @@ mod tests {
             vec!["serve"],
             vec!["tenant", "create"],
             vec!["device", "new", "key"],
-            vec!["device", "add", "--account", &account, "key"],
+            vec!["device", "add", "--account", &account, "record.json"],
+            vec!["binding-key", "new", "file"],
+            vec![
+                "identity",
+                "bind",
+                "--account",
+                &account,
+                "--did",
+                "did:kith:a",
+            ],
+            vec![
+                "identity",
+                "update",
+                "--account",
+                &account,
+                "--log",
+                "log.json",
+            ],
+            vec!["identity", "show", "--account", &account],
+            vec!["trial", "new", "dir"],
+            vec!["trial", "revoke", "dir"],
             vec!["mail", "list", "--account", &account, "--device", "key"],
             vec![
                 "mail",
