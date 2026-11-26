@@ -1,0 +1,62 @@
+# For trying OpenWorkplace on your own machine. Not a production deployment: SMTP has no
+# STARTTLS, so it is published on loopback only, and sender authentication is off so test
+# mail works without public DNS.
+#
+#   docker compose up --build -d        (needs ../../kith-openworkplace; see Dockerfile)
+#   docker compose exec openworkplace openworkplace --help
+name: openworkplace
+services:
+  secrets:
+    image: postgres:17-alpine
+    # Writes a random database password once, readable by Postgres and by uid 65532.
+    entrypoint: ["sh", "-eu", "-c"]
+    command:
+      - |
+        cd /secrets
+        [ -s password ] || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > password
+        printf 'postgres://openworkplace:%s@postgres:5432/openworkplace' "$$(cat password)" > database-url.new
+        chown 65532:65532 database-url.new
+        chmod 0400 database-url.new
+        mv -f database-url.new database-url
+    volumes: [secrets:/secrets]
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: openworkplace
+      POSTGRES_DB: openworkplace
+      POSTGRES_PASSWORD_FILE: /secrets/password
+    volumes:
+      - secrets:/secrets:ro
+      - database:/var/lib/postgresql/data
+    depends_on:
+      secrets: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "openworkplace", "-h", "127.0.0.1"]
+      interval: 2s
+      retries: 30
+  openworkplace:
+    build:
+      context: .
+      additional_contexts:
+        kith: ../../kith-openworkplace
+    image: openworkplace:dev
+    environment:
+      OPENWORKPLACE_DATABASE_URL_FILE: /secrets/database-url
+      OPENWORKPLACE_HOSTNAME: localhost
+      OPENWORKPLACE_SMTP_LISTEN: 0.0.0.0:2525
+      OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC: "true"
+      OPENWORKPLACE_SMTP_AUTH: none
+    ports: ["127.0.0.1:${OPENWORKPLACE_SMTP_PORT:-2525}:2525"]
+    volumes:
+      - secrets:/secrets:ro
+      - data:/var/lib/openworkplace
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      postgres: {condition: service_healthy}
+    restart: unless-stopped
+volumes:
+  secrets:
+  database:
+  data:

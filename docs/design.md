@@ -58,4 +58,11 @@ it too.
   a device's public key from an authenticated caller. Kith's signed receive-key records
   (spec §6) close this in M1b, before any real account.
 - **Grants, hub charters and DPoP** are not enforced by the server yet.
-- **No outbound mail, spam filtering, JMAP push, web client or Docker image.**
+- **No outbound mail, spam filtering, JMAP, web client or STARTTLS.** The Docker image has no
+  health check yet (the image has no shell, and the server needs a `healthcheck` command).
+- Slow SMTP clients can hold all message slots; S3, tenant row-level security and threading
+  are not built.
+
+## Status
+
+M1a is done: `scripts/smoke.sh` passes, and the Docker image receives and reads mail.
