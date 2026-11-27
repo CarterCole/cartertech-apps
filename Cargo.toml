@@ -13,6 +13,8 @@ repository = "https://github.com/CarterCole/openworkplace"
 # Kith's openworkplace-phase1 branch, from the local worktree until it is pushed and tagged
 # (docs/design.md, "Kith dependency").
 kith-core = { path = "../../kith-openworkplace/crates/kith-core", default-features = false }
+# The hub that the server's `embedded-hub` feature mounts. Without its Postgres store.
+kith-hub = { path = "../../kith-openworkplace/crates/kith-hub", default-features = false }
 openworkplace-types = { path = "crates/openworkplace-types" }
 openworkplace-sanitizer = { path = "crates/openworkplace-sanitizer" }
 openworkplace-dns = { path = "crates/openworkplace-dns" }

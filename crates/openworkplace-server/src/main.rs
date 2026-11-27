@@ -24,6 +24,7 @@ mod mail;
 mod serve;
 mod terminal;
 mod trial;
+mod web;
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -63,7 +64,16 @@ Settings come from the environment:
   OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC
                                     true to bind SMTP beyond loopback without a certificate
   OPENWORKPLACE_SMTP_AUTH           dns (SPF, DKIM, DMARC; the default) or none
-  OPENWORKPLACE_HTTP_LISTEN         loopback health endpoint (127.0.0.1:8080)
+  OPENWORKPLACE_APP_LISTEN          web app, API and health endpoints (127.0.0.1:8080)
+  OPENWORKPLACE_PUBLIC_URL          the origin browsers use (http://localhost:8080)
+  OPENWORKPLACE_APP_ALLOW_INSECURE_PUBLIC
+                                    true to bind the app beyond loopback with an http URL
+  OPENWORKPLACE_WEB_DIR             built files of the web client (none)
+  OPENWORKPLACE_HUB_DATA_DIR        data of the embedded Kith hub, which turns on sign-in
+                                    and the mail API (builds with feature embedded-hub)
+  OPENWORKPLACE_TRIAL               true: a first sign-in makes an account and address
+  OPENWORKPLACE_TRIAL_DOMAIN        the domain of those addresses (openworkplace.test)
+  OPENWORKPLACE_HTTP_LISTEN         a further loopback listener for health alone (none)
   OPENWORKPLACE_SWEEP_INTERVAL_SECS how often abandoned blobs are removed (3600)
   OPENWORKPLACE_DNS_MX              MX records, as '10 mx1.example.net,20 mx2.example.net'
                                     (10 and the host name)
@@ -87,7 +97,7 @@ enum Command {
     /// Bring the database schema up to date, as its owner, and give the runtime role
     /// its privileges. Run this before serve, and again after an upgrade.
     Migrate,
-    /// Run the SMTP receiver and the health endpoint.
+    /// Run the SMTP receiver and the web listener.
     Serve,
     /// Tenants.
     #[command(subcommand)]

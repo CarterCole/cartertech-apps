@@ -28,6 +28,13 @@ const MAX_AGE: &str = "OPENWORKPLACE_KEY_LOG_MAX_AGE_SECS";
 const TLS_CERT_FILE: &str = "OPENWORKPLACE_TLS_CERT_FILE";
 const TLS_KEY_FILE: &str = "OPENWORKPLACE_TLS_KEY_FILE";
 const TLS_SELF_SIGNED: &str = "OPENWORKPLACE_TLS_SELF_SIGNED";
+const APP_LISTEN: &str = "OPENWORKPLACE_APP_LISTEN";
+const APP_INSECURE: &str = "OPENWORKPLACE_APP_ALLOW_INSECURE_PUBLIC";
+const PUBLIC_URL: &str = "OPENWORKPLACE_PUBLIC_URL";
+const WEB_DIR: &str = "OPENWORKPLACE_WEB_DIR";
+const HUB_DATA_DIR: &str = "OPENWORKPLACE_HUB_DATA_DIR";
+const TRIAL: &str = "OPENWORKPLACE_TRIAL";
+const TRIAL_DOMAIN: &str = "OPENWORKPLACE_TRIAL_DOMAIN";
 
 /// A source of settings: the process environment, or a map in tests.
 pub struct Env(HashMap<String, String>);
@@ -171,13 +178,7 @@ impl Env {
 
     /// The Kith hub that key logs are fetched from, if one is configured.
     pub fn hub(&self) -> Result<Option<HubConfig>, Error> {
-        let seconds = self
-            .get(MAX_AGE)
-            .unwrap_or("120")
-            .parse::<u64>()
-            .ok()
-            .filter(|s| (1..=86_400).contains(s))
-            .ok_or_else(|| bad(format!("{MAX_AGE} must be 1 to 86400 seconds")))?;
+        let max_age = self.key_log_max_age()?;
         let Some(url) = self.get(HUB_URL) else {
             return Ok(None);
         };
@@ -187,10 +188,73 @@ impl Env {
                  credentials or a query"
             ))
         })?;
-        Ok(Some(HubConfig {
-            url,
-            max_age: Duration::from_secs(seconds),
-        }))
+        Ok(Some(HubConfig { url, max_age }))
+    }
+
+    /// The age at which a key log the hub has not confirmed again is stale.
+    pub fn key_log_max_age(&self) -> Result<Duration, Error> {
+        self.get(MAX_AGE)
+            .unwrap_or("120")
+            .parse::<u64>()
+            .ok()
+            .filter(|s| (1..=86_400).contains(s))
+            .map(Duration::from_secs)
+            .ok_or_else(|| bad(format!("{MAX_AGE} must be 1 to 86400 seconds")))
+    }
+
+    /// The web listener and the app on it.
+    pub fn web(&self) -> Result<WebConfig, Error> {
+        let listen = self.address(APP_LISTEN, "127.0.0.1:8080")?;
+        let public = PublicUrl::parse(self.get(PUBLIC_URL).unwrap_or("http://localhost:8080"))
+            .ok_or_else(|| {
+                bad(format!(
+                    "{PUBLIC_URL} must be an http or https origin, such as \
+                         https://mail.example.com, with no path, query or credentials"
+                ))
+            })?;
+        let insecure = self.flag(APP_INSECURE)?;
+        if !is_loopback(listen) && !public.is_https() && !insecure {
+            return Err(bad(format!(
+                "{APP_LISTEN} is not a loopback address, so the app needs an https \
+                 {PUBLIC_URL} (behind a TLS proxy), or set {APP_INSECURE}=true to serve \
+                 sign-in and session cookies in plain HTTP to whoever can reach it"
+            )));
+        }
+        let hub_data = self.get(HUB_DATA_DIR).map(PathBuf::from);
+        if hub_data.is_some() {
+            if !cfg!(feature = "embedded-hub") {
+                return Err(bad(format!(
+                    "{HUB_DATA_DIR} is set, but this build has no embedded hub (cargo \
+                     feature embedded-hub)"
+                )));
+            }
+            if self.get(HUB_URL).is_some() {
+                return Err(bad(format!(
+                    "set either {HUB_DATA_DIR} (the embedded hub) or {HUB_URL}, not both"
+                )));
+            }
+        }
+        let domain = self.get(TRIAL_DOMAIN).unwrap_or("openworkplace.test");
+        if !is_domain(domain) {
+            return Err(bad(format!("{TRIAL_DOMAIN} must be a host name")));
+        }
+        let trial = if self.flag(TRIAL)? {
+            if hub_data.is_none() {
+                return Err(bad(format!(
+                    "{TRIAL} needs the embedded hub: set {HUB_DATA_DIR}"
+                )));
+            }
+            Some(domain.to_ascii_lowercase())
+        } else {
+            None
+        };
+        Ok(WebConfig {
+            listen,
+            public,
+            files: self.get(WEB_DIR).map(PathBuf::from),
+            hub_data,
+            trial,
+        })
     }
 
     /// The certificate and key of STARTTLS: both files, a self-signed one for trials, or
@@ -243,6 +307,54 @@ pub struct HubConfig {
     pub max_age: Duration,
 }
 
+/// The origin browsers reach the app at: the issuer of the embedded hub, and what
+/// cookies, redirects and absolute URLs are made for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicUrl(String);
+
+impl PublicUrl {
+    /// An `http` or `https` origin.
+    pub fn parse(text: &str) -> Option<PublicUrl> {
+        let url = Url::parse(text).ok()?;
+        let origin_only = matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.path() == "/";
+        origin_only.then(|| PublicUrl(url.origin().ascii_serialization()))
+    }
+
+    /// `scheme://host[:port]`, with no slash at the end, as browsers write an origin.
+    #[cfg_attr(not(feature = "embedded-hub"), allow(dead_code))]
+    pub fn origin(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether browsers reach the app over TLS.
+    pub fn is_https(&self) -> bool {
+        self.0.starts_with("https://")
+    }
+}
+
+/// The web listener and the app on it.
+#[derive(Debug, Clone)]
+// Without the embedded hub there is no app to use the last three.
+#[cfg_attr(not(feature = "embedded-hub"), allow(dead_code))]
+pub struct WebConfig {
+    /// Where it listens.
+    pub listen: SocketAddr,
+    /// Its public origin.
+    pub public: PublicUrl,
+    /// The web client's built files.
+    pub files: Option<PathBuf>,
+    /// The embedded hub's data directory; none, no hub, and so no sign-in and no API.
+    pub hub_data: Option<PathBuf>,
+    /// In trial mode, the domain a first sign-in gets an address on.
+    pub trial: Option<String>,
+}
+
 /// How senders are authenticated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SenderAuth {
@@ -268,8 +380,13 @@ pub struct ServeConfig {
     pub smtp_listen: SocketAddr,
     /// The certificate of STARTTLS.
     pub tls: Option<Arc<TlsCertificate>>,
-    /// The health listener, on loopback.
-    pub http_listen: SocketAddr,
+    /// A further listener for the health endpoints alone, on loopback.
+    pub health_listen: Option<SocketAddr>,
+    /// The web listener.
+    pub web: WebConfig,
+    /// The age at which a key log is stale.
+    #[cfg_attr(not(feature = "embedded-hub"), allow(dead_code))]
+    pub key_log_max_age: Duration,
     /// Sender authentication.
     pub auth: SenderAuth,
     /// Between sweeps of abandoned blobs.
@@ -282,7 +399,8 @@ impl fmt::Debug for ServeConfig {
             .field("hostname", &self.hostname)
             .field("smtp_listen", &self.smtp_listen)
             .field("tls", &self.tls)
-            .field("http_listen", &self.http_listen)
+            .field("health_listen", &self.health_listen)
+            .field("web", &self.web)
             .finish_non_exhaustive()
     }
 }
@@ -325,8 +443,11 @@ impl ServeConfig {
                  plaintext from the network"
             )));
         }
-        let http_listen = env.address("OPENWORKPLACE_HTTP_LISTEN", "127.0.0.1:8080")?;
-        if !is_loopback(http_listen) {
+        let health_listen = env
+            .get("OPENWORKPLACE_HTTP_LISTEN")
+            .map(|_| env.address("OPENWORKPLACE_HTTP_LISTEN", ""))
+            .transpose()?;
+        if health_listen.is_some_and(|a| !is_loopback(a)) {
             return Err(bad("OPENWORKPLACE_HTTP_LISTEN must be a loopback address"));
         }
         let auth = match env.get("OPENWORKPLACE_SMTP_AUTH").unwrap_or("dns") {
@@ -351,7 +472,9 @@ impl ServeConfig {
             hostname: env.hostname()?,
             smtp_listen,
             tls,
-            http_listen,
+            health_listen,
+            web: env.web()?,
+            key_log_max_age: env.key_log_max_age()?,
             auth,
             sweep_interval: Duration::from_secs(seconds),
         })
@@ -389,7 +512,10 @@ mod tests {
     fn the_defaults_listen_on_loopback_and_authenticate_over_dns() {
         let c = with(&[]).unwrap();
         assert_eq!(c.smtp_listen.to_string(), "127.0.0.1:2525");
-        assert_eq!(c.http_listen.to_string(), "127.0.0.1:8080");
+        assert_eq!(c.web.listen.to_string(), "127.0.0.1:8080");
+        assert_eq!(c.web.public.origin(), "http://localhost:8080");
+        assert_eq!(c.health_listen, None);
+        assert!(c.web.hub_data.is_none() && c.web.trial.is_none());
         assert_eq!(c.auth, SenderAuth::Dns);
         assert_eq!(c.hostname, "localhost");
         assert!(with(&[("OPENWORKPLACE_SMTP_LISTEN", "[::1]:25")]).is_ok());
@@ -498,6 +624,61 @@ mod tests {
             ("OPENWORKPLACE_SMTP_ALLOW_PLAINTEXT_PUBLIC", "true"),
         ]);
         assert!(text.contains("OPENWORKPLACE_HTTP_LISTEN"));
+    }
+
+    #[test]
+    fn the_app_leaves_loopback_only_behind_https_or_when_told_to() {
+        let insecure = (APP_INSECURE, "true");
+        for address in ["0.0.0.0:8080", "[::]:8080", "192.0.2.1:80"] {
+            let listen = (APP_LISTEN, address);
+            let text = refusal(&[listen]);
+            assert!(
+                text.contains(PUBLIC_URL) && text.contains(APP_INSECURE),
+                "{text}"
+            );
+            refusal(&[listen, (PUBLIC_URL, "http://mail.example.com")]);
+            refusal(&[listen, (APP_INSECURE, "false")]);
+            assert!(with(&[listen, insecure]).is_ok());
+            assert!(with(&[listen, (PUBLIC_URL, "https://mail.example.com")]).is_ok());
+        }
+        assert!(with(&[(APP_LISTEN, "[::1]:9000")]).is_ok());
+    }
+
+    #[test]
+    fn the_public_url_is_an_origin() {
+        for (given, origin) in [
+            ("http://localhost:8080/", "http://localhost:8080"),
+            ("https://Mail.Example.com:443", "https://mail.example.com"),
+        ] {
+            let c = with(&[(PUBLIC_URL, given)]).unwrap();
+            assert_eq!(c.web.public.origin(), origin);
+        }
+        for bad in [
+            "mail.example.com",
+            "ftp://example.com",
+            "https://example.com/app",
+            "https://user@example.com",
+            "https://example.com/?a",
+            "https://example.com/#a",
+        ] {
+            assert!(refusal(&[(PUBLIC_URL, bad)]).contains(PUBLIC_URL), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_embedded_hub_and_trial_mode_need_each_other_in_order() {
+        let data = (HUB_DATA_DIR, "/var/lib/ow/hub");
+        assert!(refusal(&[(TRIAL, "true")]).contains(HUB_DATA_DIR));
+        assert!(refusal(&[(TRIAL_DOMAIN, "a b")]).contains(TRIAL_DOMAIN));
+        if cfg!(feature = "embedded-hub") {
+            let c = with(&[data, (TRIAL, "true")]).unwrap();
+            assert_eq!(c.web.trial.as_deref(), Some("openworkplace.test"));
+            assert!(with(&[data]).unwrap().web.trial.is_none());
+            let text = refusal(&[data, (HUB_URL, "https://accounts.example.com")]);
+            assert!(text.contains(HUB_DATA_DIR) && text.contains(HUB_URL));
+        } else {
+            assert!(refusal(&[data]).contains("embedded-hub"));
+        }
     }
 
     #[test]

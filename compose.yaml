@@ -1,9 +1,12 @@
 # For trying OpenWorkplace on your own machine. Not a production deployment: SMTP offers
-# STARTTLS with a throwaway certificate that senders cannot verify, it is published on
-# loopback only, and sender authentication is off so test mail works without public DNS.
+# STARTTLS with a throwaway certificate that senders cannot verify, sender authentication
+# is off so test mail works without public DNS, the web app speaks plain HTTP, and trial
+# mode gives everyone who signs up an account. Both ports are published on loopback only.
+# Nothing is downloaded while it runs.
 #
 #   docker compose up --build -d        (needs ../../kith-openworkplace; see Dockerfile)
 #   docker compose exec openworkplace openworkplace --help
+#   http://localhost:8080          (that name, not 127.0.0.1: passkeys are bound to it)
 #
 # Two database roles: `openworkplace` owns the schema and only migrates;
 # `openworkplace_app`, which row-level security binds, is what the server runs as. The
@@ -106,17 +109,28 @@ services:
     environment:
       OPENWORKPLACE_DATABASE_URL_FILE: /secrets/database-url
       OPENWORKPLACE_BINDING_KEY_FILE: /secrets/binding-key
-      # Empty: no hub, so a revocation counts only once the newer key log is imported.
-      OPENWORKPLACE_KITH_HUB_URL: ${OPENWORKPLACE_KITH_HUB_URL:-}
       OPENWORKPLACE_HOSTNAME: localhost
       OPENWORKPLACE_SMTP_LISTEN: 0.0.0.0:2525
       # For trials only: a certificate made at each start, which senders cannot verify.
       OPENWORKPLACE_TLS_SELF_SIGNED: "true"
       OPENWORKPLACE_SMTP_AUTH: none
-    ports: ["127.0.0.1:${OPENWORKPLACE_SMTP_PORT:-2525}:2525"]
+      # The web app, with the Kith hub in it. Its signing keys, sign-ups and key logs are
+      # in the data volume.
+      OPENWORKPLACE_APP_LISTEN: 0.0.0.0:8080
+      OPENWORKPLACE_PUBLIC_URL: http://localhost:${OPENWORKPLACE_APP_PORT:-8080}
+      # Inside the container only; the port below is published on loopback.
+      OPENWORKPLACE_APP_ALLOW_INSECURE_PUBLIC: "true"
+      OPENWORKPLACE_HUB_DATA_DIR: /var/lib/openworkplace/hub
+      OPENWORKPLACE_TRIAL: "true"
+      OPENWORKPLACE_TRIAL_DOMAIN: openworkplace.test
+    ports:
+      - "127.0.0.1:${OPENWORKPLACE_SMTP_PORT:-2525}:2525"
+      - "127.0.0.1:${OPENWORKPLACE_APP_PORT:-8080}:8080"
     volumes:
       - runtime-secrets:/secrets:ro
       - data:/var/lib/openworkplace
+    # SQLite, in the hub, may want a temporary file.
+    tmpfs: [/tmp]
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

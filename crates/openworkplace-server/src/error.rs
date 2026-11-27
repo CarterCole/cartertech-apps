@@ -49,6 +49,10 @@ pub enum Error {
     /// The DNS resolver could not be set up.
     #[error("cannot set up the DNS resolver")]
     Resolver,
+    /// The embedded hub did not start.
+    #[cfg(feature = "embedded-hub")]
+    #[error("embedded hub: {0}")]
+    Hub(String),
     /// A listener or server failed.
     #[error("{what}: {source}")]
     Server {
@@ -78,6 +82,8 @@ impl Error {
             Error::DnsConfig(e) => e.code(),
             Error::Token(e) => e.code(),
             Error::Resolver => "resolver.setup",
+            #[cfg(feature = "embedded-hub")]
+            Error::Hub(_) => "hub",
             Error::Server { .. } => "server",
             Error::Io(_) => "io",
         }

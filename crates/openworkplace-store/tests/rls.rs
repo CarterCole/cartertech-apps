@@ -30,7 +30,8 @@ use support::{APP, OWNER, Scratch, connect, execute, role};
 use uuid::Uuid;
 
 /// Every table of tenant data, in an order in which their rows may be deleted.
-const TABLES: [&str; 11] = [
+const TABLES: [&str; 12] = [
+    "web_session",
     "change_log",
     "object_wrap",
     "message_mailbox",
@@ -104,6 +105,11 @@ async fn tenant(db: &Scratch, store: &PgStore, name: &str) -> Tenant {
         record: format!("\"{name}\""),
     };
     store.add_receive_keys(scope, 1, &[record]).await.unwrap();
+    let hour = Duration::from_secs(3600);
+    store
+        .create_session(scope, &[1; 32], "did:kith:x", hour)
+        .await
+        .unwrap();
     let delivered = message(scope.account);
     let pending = ObjectId::random().unwrap();
     store
@@ -182,11 +188,20 @@ fn owned(table: &str, t: &Tenant) -> String {
     }
 }
 
-/// Every row of every table, for comparing before and after.
+/// Every row of every table there is, for comparing before and after.
 async fn snapshot(db: &Scratch) -> Vec<String> {
     let mut c = connect(&db.url).await;
     let mut all = Vec::new();
     for table in TABLES {
+        // An older schema has fewer tables.
+        let present: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+            .bind(table)
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+        if !present {
+            continue;
+        }
         let rows: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT to_jsonb(t)::text FROM {table} t ORDER BY 1"
         )))
@@ -412,6 +427,9 @@ async fn the_runtime_role_has_only_the_privileges_the_store_uses() {
         "UPDATE account SET id = gen_random_uuid()",
         "UPDATE address SET account_no = 0",
         "UPDATE mailbox SET name = 'x'",
+        "UPDATE web_session SET did = 'did:kith:y'",
+        "UPDATE web_session SET account_no = 0",
+        "UPDATE web_session SET expires_at = now() + interval '1 year'",
         "TRUNCATE message CASCADE",
         "ALTER TABLE message DISABLE ROW LEVEL SECURITY",
         "DROP POLICY tenant_isolation ON message",
@@ -482,6 +500,40 @@ async fn the_store_of_one_tenant_cannot_touch_another() {
     none(s.message(wrong, b.email).await.unwrap_err());
     none(s.wraps(wrong, &objects, None).await.unwrap_err());
     none(s.changes(wrong, 0, 10).await.unwrap_err());
+    none(s.message_page(wrong, None, 0, 10).await.unwrap_err());
+    none(
+        s.message_by_blob(wrong, b.delivered.raw.blob_id)
+            .await
+            .unwrap_err(),
+    );
+    let hour = Duration::from_secs(3600);
+    none(
+        s.create_session(wrong, &[2; 32], "did:kith:x", hour)
+            .await
+            .unwrap_err(),
+    );
+    // B's message and session are not found from A, by any name.
+    let found = s.message_by_blob(a.scope, b.delivered.raw.blob_id).await;
+    assert!(found.unwrap().is_none());
+    // `two` gave both sessions one hash: each tenant finds only its own.
+    let mine = s.session(a.scope.tenant, &[1; 32]).await.unwrap().unwrap();
+    assert_eq!(mine.account, a.scope.account);
+    // Ending or binding A's leaves B's alone.
+    s.set_session_nonce(a.scope.tenant, &[1; 32], &[3; 32], hour)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.take_session_nonce(b.scope.tenant, &[1; 32])
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        s.take_session_nonce(a.scope.tenant, &[1; 32])
+            .await
+            .unwrap(),
+        Some([3; 32])
+    );
     let fresh = ObjectId::random().unwrap();
     none(
         s.reserve_objects(a.scope.tenant, &[(b.scope.account, fresh)])
@@ -592,6 +644,10 @@ async fn the_definer_functions_give_only_what_they_are_for() {
             ),
             ("openworkplace_hosts_domain", "boolean"),
             (
+                "openworkplace_identity_accounts",
+                "TABLE(tenant uuid, account uuid, binding bytea)"
+            ),
+            (
                 "openworkplace_route",
                 "TABLE(tenant uuid, account uuid, mailbox_id integer, also_inbox boolean, \
                  binding bytea)"
@@ -607,6 +663,7 @@ async fn the_definer_functions_give_only_what_they_are_for() {
         "SELECT * FROM openworkplace_route('bob@a.example')",
         "SELECT openworkplace_hosts_domain('a.example')",
         "SELECT * FROM openworkplace_claim_abandoned_objects(0, 10)",
+        "SELECT * FROM openworkplace_identity_accounts('did:kith:x')",
     ];
     // A role that was given nothing cannot call them.
     role(&db.admin, "openworkplace_test_stranger", "").await;
@@ -657,6 +714,19 @@ async fn the_definer_functions_give_only_what_they_are_for() {
         store.account_scope(AccountId([0; 16])).await,
         Err(Error::NotFound("account"))
     ));
+    // Both accounts are bound to one identity; nothing but the exact name finds it.
+    for wanted in ["'%'", "'did:kith:%'", "''", "NULL"] {
+        let accounts = format!("openworkplace_identity_accounts({wanted})");
+        assert_eq!(count(&mut c, &accounts).await, 0, "{wanted}");
+    }
+    let accounts: Vec<AccountScope> = store
+        .identity_accounts("did:kith:x")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| a.scope)
+        .collect();
+    assert_eq!(accounts, [a.scope, b.scope]);
     // The sweep: only abandoned objects, of any tenant, and only their names.
     for nothing in ["0, 0", "0, -5", "NULL, 10", "0, NULL", "3600, 10"] {
         let claim = format!("openworkplace_claim_abandoned_objects({nothing})");

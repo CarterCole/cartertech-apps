@@ -29,8 +29,8 @@ use sqlx::{AssertSqlSafe, ConnectOptions, PgConnection, PgPool, Postgres, Row, T
 use uuid::Uuid;
 
 use crate::{
-    Change, ChangeKind, ChangeOp, Committed, CrossTenant, Error, MessageQuery, NewMessage, Result,
-    Route, Store, StoredIdentity, StoredReceiveKey,
+    Change, ChangeKind, ChangeOp, Committed, CrossTenant, Error, IdentityAccount, MessageQuery,
+    NewMessage, Page, Result, Route, Store, StoredIdentity, StoredReceiveKey, WebSession,
 };
 
 /// The Postgres store.
@@ -517,6 +517,24 @@ impl CrossTenant for PgStore {
             .await?)
     }
 
+    async fn identity_accounts(&self, did: &str) -> Result<Vec<IdentityAccount>> {
+        sqlx::query("SELECT tenant, account, binding FROM openworkplace_identity_accounts($1)")
+            .bind(did)
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(IdentityAccount {
+                    scope: AccountScope {
+                        tenant: TenantId(row.try_get::<Uuid, _>("tenant")?.into_bytes()),
+                        account: AccountId(row.try_get::<Uuid, _>("account")?.into_bytes()),
+                    },
+                    binding: row.try_get("binding")?,
+                })
+            })
+            .collect()
+    }
+
     async fn claim_abandoned_objects(
         &self,
         older_than: Duration,
@@ -859,6 +877,230 @@ impl Store for PgStore {
             .select(scope, MessageQuery::default(), Some(id))
             .await?
             .pop())
+    }
+
+    async fn message_by_blob(
+        &self,
+        scope: AccountScope,
+        blob: BlobId,
+    ) -> Result<Option<MessageRecord>> {
+        let (mut tx, keys) = self.open(scope).await?;
+        let id: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM message WHERE tenant_no = $1 AND account_no = $2 AND raw_blob = $3 \
+             ORDER BY id LIMIT 1",
+        )
+        .bind(keys.tenant)
+        .bind(keys.account)
+        .bind(blob.to_bytes())
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        match id {
+            Some(id) => self.message(scope, EmailId(id)).await,
+            None => Ok(None),
+        }
+    }
+
+    async fn message_page(
+        &self,
+        scope: AccountScope,
+        mailbox: Option<MailboxId>,
+        position: i64,
+        limit: u32,
+    ) -> Result<Page> {
+        /// `$3` is a mailbox or null.
+        const MATCHING: &str = "FROM message m WHERE m.tenant_no = $1 AND m.account_no = $2 \
+             AND ($3::int IS NULL OR EXISTS (SELECT 1 FROM message_mailbox mm \
+               WHERE mm.tenant_no = m.tenant_no AND mm.account_no = m.account_no \
+               AND mm.email_id = m.id AND mm.mailbox_id = $3))";
+        let (mut tx, keys) = self.open(scope).await?;
+        // Holds off writers of this account, so the three reads agree.
+        let modseq: i64 = sqlx::query_scalar(
+            "SELECT modseq FROM account WHERE tenant_no = $1 AND no = $2 FOR NO KEY UPDATE",
+        )
+        .bind(keys.tenant)
+        .bind(keys.account)
+        .fetch_one(&mut *tx)
+        .await?;
+        let total: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) {MATCHING}")))
+            .bind(keys.tenant)
+            .bind(keys.account)
+            .bind(mailbox.map(|m| m.0))
+            .fetch_one(&mut *tx)
+            .await?;
+        let position = if position < 0 {
+            total.saturating_add(position).max(0)
+        } else {
+            position
+        };
+        let ids: Vec<i64> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT m.id {MATCHING} ORDER BY m.id DESC OFFSET $4 LIMIT $5"
+        )))
+        .bind(keys.tenant)
+        .bind(keys.account)
+        .bind(mailbox.map(|m| m.0))
+        .bind(position)
+        .bind(i64::from(limit.min(500)))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Page {
+            ids: ids.into_iter().map(EmailId).collect(),
+            position: unsigned(position)?,
+            total: unsigned(total)?,
+            modseq: unsigned(modseq)?,
+        })
+    }
+
+    async fn create_session(
+        &self,
+        scope: AccountScope,
+        token_hash: &[u8; 32],
+        did: &str,
+        lifetime: Duration,
+    ) -> Result<()> {
+        let (mut tx, keys) = self.open(scope).await?;
+        sqlx::query(
+            "DELETE FROM web_session WHERE tenant_no = $1 AND account_no = $2 \
+             AND expires_at <= clock_timestamp()",
+        )
+        .bind(keys.tenant)
+        .bind(keys.account)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO web_session (tenant_no, account_no, token_hash, did, expires_at) \
+             VALUES ($1, $2, $3, $4, clock_timestamp() + make_interval(secs => $5))",
+        )
+        .bind(keys.tenant)
+        .bind(keys.account)
+        .bind(token_hash.as_slice())
+        .bind(did)
+        .bind(lifetime.as_secs_f64())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn session(&self, tenant: TenantId, token_hash: &[u8; 32]) -> Result<Option<WebSession>> {
+        let mut tx = self.begin(tenant).await?;
+        let row = sqlx::query(
+            "SELECT a.id AS account, s.did, s.device FROM web_session s \
+             JOIN account a ON a.tenant_no = s.tenant_no AND a.no = s.account_no \
+             WHERE s.tenant_no = openworkplace_tenant_no() AND s.token_hash = $1 \
+             AND s.expires_at > clock_timestamp()",
+        )
+        .bind(token_hash.as_slice())
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        row.map(|row| {
+            Ok(WebSession {
+                account: AccountId(row.try_get::<Uuid, _>("account")?.into_bytes()),
+                did: row.try_get("did")?,
+                device: row.try_get("device")?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn set_session_nonce(
+        &self,
+        tenant: TenantId,
+        token_hash: &[u8; 32],
+        nonce: &[u8; 32],
+        lifetime: Duration,
+    ) -> Result<()> {
+        let mut tx = self.begin(tenant).await?;
+        let set = sqlx::query(
+            "UPDATE web_session SET nonce = $2, \
+             nonce_expires = clock_timestamp() + make_interval(secs => $3) \
+             WHERE tenant_no = openworkplace_tenant_no() AND token_hash = $1 \
+             AND expires_at > clock_timestamp()",
+        )
+        .bind(token_hash.as_slice())
+        .bind(nonce.as_slice())
+        .bind(lifetime.as_secs_f64())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if set.rows_affected() != 1 {
+            return Err(Error::NotFound("session"));
+        }
+        Ok(())
+    }
+
+    async fn take_session_nonce(
+        &self,
+        tenant: TenantId,
+        token_hash: &[u8; 32],
+    ) -> Result<Option<[u8; 32]>> {
+        let mut tx = self.begin(tenant).await?;
+        // The row lock makes a second taker wait, and then find no nonce.
+        let row = sqlx::query(
+            "SELECT nonce, nonce_expires > clock_timestamp() AS fresh FROM web_session \
+             WHERE tenant_no = openworkplace_tenant_no() AND token_hash = $1 \
+             AND expires_at > clock_timestamp() AND nonce IS NOT NULL FOR UPDATE",
+        )
+        .bind(token_hash.as_slice())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        sqlx::query(
+            "UPDATE web_session SET nonce = NULL, nonce_expires = NULL \
+             WHERE tenant_no = openworkplace_tenant_no() AND token_hash = $1",
+        )
+        .bind(token_hash.as_slice())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if !row.try_get::<bool, _>("fresh")? {
+            return Ok(None);
+        }
+        <[u8; 32]>::try_from(row.try_get::<Vec<u8>, _>("nonce")?)
+            .map(Some)
+            .map_err(|_| Error::Invalid("stored nonce"))
+    }
+
+    async fn bind_session(
+        &self,
+        tenant: TenantId,
+        token_hash: &[u8; 32],
+        new_token_hash: &[u8; 32],
+        device: &str,
+    ) -> Result<()> {
+        let mut tx = self.begin(tenant).await?;
+        let bound = sqlx::query(
+            "UPDATE web_session SET token_hash = $2, device = $3 \
+             WHERE tenant_no = openworkplace_tenant_no() AND token_hash = $1 \
+             AND expires_at > clock_timestamp()",
+        )
+        .bind(token_hash.as_slice())
+        .bind(new_token_hash.as_slice())
+        .bind(device)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if bound.rows_affected() != 1 {
+            return Err(Error::NotFound("session"));
+        }
+        Ok(())
+    }
+
+    async fn delete_session(&self, tenant: TenantId, token_hash: &[u8; 32]) -> Result<()> {
+        let mut tx = self.begin(tenant).await?;
+        sqlx::query(
+            "DELETE FROM web_session WHERE tenant_no = openworkplace_tenant_no() \
+             AND token_hash = $1",
+        )
+        .bind(token_hash.as_slice())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn wraps(

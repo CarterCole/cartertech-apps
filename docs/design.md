@@ -124,12 +124,13 @@ exist. The few things done without a tenant are the trait `CrossTenant`:
 | Admin commands, which name an account | `openworkplace_account_tenant(account)` | its tenant |
 | Blob sweep | `openworkplace_claim_abandoned_objects(age, n)` | tenant and object id of abandoned reservations, which it marks; at most 1000 |
 | Creating a tenant | an insert under the new tenant's own name | nothing |
+| Web sign-in: whose is this identity | `openworkplace_identity_accounts(did)` | for that exact identity: tenant, account, binding tag; at most 16 |
 
-The four functions are `SECURITY DEFINER`, owned by the migrating role, with
+The five functions are `SECURITY DEFINER`, owned by the migrating role, with
 `search_path = pg_catalog, pg_temp`, bodies bound to their tables when created, and no
 `EXECUTE` for `PUBLIC`. `FORCE` binds their owner too, so that role alone has extra
-policies: read `tenant`, `account`, `address` and `object`, and move an object that is not
-live to `deleting`. The sweeper then drops each row in a transaction of that row's tenant.
+policies: read `tenant`, `account`, `account_identity`, `address` and `object`, and move an
+object that is not live to `deleting`. The sweeper then drops each row in a transaction of that row's tenant.
 
 This replaces the "maintenance role with `BYPASSRLS`" of `storage.md` section 7.6: no
 connection bypasses the policies, and a managed Postgres without superuser or `BYPASSRLS`
@@ -159,7 +160,7 @@ table with a `tenant_no` does not force row-level security, or the schema is beh
 ### What it does not protect against
 
 The runtime role chooses the setting. A compromised server process, or SQL injection,
-can name any tenant it knows, call the four functions, and so reach every tenant's rows
+can name any tenant it knows, call the five functions, and so reach every tenant's rows
 within the role's privileges. Unique indexes span tenants, so the role can learn that an
 address is taken. Role attributes and policies are what is checked, not the text of
 `tenant_isolation`.
@@ -246,6 +247,31 @@ Known limits of this slice: device keys are stored in IndexedDB as bytes rather 
 non-extractable WebCrypto keys; a new browser sees only mail that arrives after it joins;
 no compose, no offline replica, one hub.
 
+## Web app and JMAP
+
+The server side of M1b. The HTTP API is in [web-api.md](web-api.md).
+
+| Part | How |
+|---|---|
+| Listener | `OPENWORKPLACE_APP_LISTEN` serves health, files and, with the hub, the app. Beyond loopback it needs an https `OPENWORKPLACE_PUBLIC_URL` or `OPENWORKPLACE_APP_ALLOW_INSECURE_PUBLIC=true`. It speaks plain HTTP; TLS is a proxy's. |
+| Headers | A strict CSP and the usual headers on the app's own responses. Hub responses pass unchanged, with the hub's per-page policy. |
+| Hub | `kith-hub` behind the feature `embedded-hub`, in the same process, called without a socket for the token, JWKS and key logs. Its data (SQLite, signing keys, logs) is a directory made with mode 0700. Only sign-up, sign-in, key log and join routes are served. |
+| Sign-in | Code flow with PKCE; the sign-in's `state`, `nonce` and verifier are derived from a secret in a short-lived cookie. ID tokens are EdDSA, checked against the JWKS. |
+| Sessions | Rows in `web_session` under row-level security, 12 hours, found by `TENANT.SECRET`; only the secret's hash is stored. Binding to a device replaces the secret. |
+| Mail routes | Every request checks that the bound device is still in the key log (seen within half of `OPENWORKPLACE_KEY_LOG_MAX_AGE_SECS`), and returns wraps only for receive keys that device signed. |
+| CSRF | `SameSite=Strict`, a custom header, and `Sec-Fetch-Site` and `Origin` must be this origin. |
+| Trial | A first sign-in creates a tenant and account, binds it to the identity and adds a random address on `OPENWORKPLACE_TRIAL_DOMAIN`. |
+
+A database writer could forge a session row and read what the database holds anyway
+(metadata and ciphertext); it still cannot open mail or add a recipient key.
+
+Not built: limits on sign-ins, sessions and sample messages per account; request header
+timeouts and connection limits on the web listener; `/readyz` runs the isolation check for
+whoever can reach the listener; the hub accepts `PUT /v1/kel` from anyone (logs prove
+themselves, but they take disk); the hub's limits count a proxy as one client; an account
+removed from the hub keeps its session until it expires if its log stays; no JMAP upload,
+push, `/changes` or `/set`.
+
 ## Known gaps in the first slice
 
 - **Recipient keys** (see "Recipient keys"): revoking a device stops new wraps but does not
@@ -254,7 +280,8 @@ no compose, no offline replica, one hub.
   them); one hub, no witnesses, and logs are fetched only when mail or a command needs
   them. The binding key cannot be rotated.
 - **Grants, hub charters and DPoP** are not enforced by the server yet.
-- **No outbound mail, spam filtering, JMAP or web client.** The Docker image has no
+- **No outbound mail, spam filtering or web client** (the web client's server side is
+  built). The Docker image has no
   health check yet (the image has no shell, and the server needs a `healthcheck` command).
 - **SMTP abuse.** Enough addresses can still fill the connections or message slots: four
   clients sending just above the minimum rate hold all 16 slots for up to 10 minutes, and

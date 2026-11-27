@@ -37,7 +37,7 @@ use openworkplace_types::meta::{
 };
 use openworkplace_types::vault::wrap::KeyId;
 use openworkplace_types::{
-    AccountId, AccountScope, EmailAddress, EmailId, MailboxId, ObjectId, TenantId,
+    AccountId, AccountScope, BlobId, EmailAddress, EmailId, MailboxId, ObjectId, TenantId,
 };
 use serde::{Deserialize, Serialize};
 
@@ -160,6 +160,40 @@ impl Default for MessageQuery {
     }
 }
 
+/// An account an identity is bound to, as stored. Not trusted: the caller checks the
+/// binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityAccount {
+    /// The account with its tenant.
+    pub scope: AccountScope,
+    /// The server's tag over the account and the identity.
+    pub binding: Vec<u8>,
+}
+
+/// A signed-in browser. The store knows its secret only by its SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebSession {
+    /// The account.
+    pub account: AccountId,
+    /// The identity that signed in.
+    pub did: String,
+    /// The device of that identity the session is bound to, once it proved its key.
+    pub device: Option<String>,
+}
+
+/// One page of a message query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    /// The ids, newest first.
+    pub ids: Vec<EmailId>,
+    /// The index of the first of them among all that match.
+    pub position: u64,
+    /// How many match.
+    pub total: u64,
+    /// The account's change counter when they were read.
+    pub modseq: u64,
+}
+
 /// What changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -214,6 +248,10 @@ pub trait CrossTenant: Send + Sync + 'static {
 
     /// Whether any address of this domain exists.
     async fn hosts_domain(&self, domain: &str) -> Result<bool>;
+
+    /// The accounts bound to an identity, oldest first, at most 16: for a sign-in,
+    /// which names only the identity.
+    async fn identity_accounts(&self, did: &str) -> Result<Vec<IdentityAccount>>;
 
     /// Mark as being deleted the reserved objects older than `older_than` that no commit
     /// took, and return them with those marked earlier, at most 1000. A commit can no
@@ -312,6 +350,65 @@ pub trait Store: CrossTenant {
 
     /// One message.
     async fn message(&self, scope: AccountScope, id: EmailId) -> Result<Option<MessageRecord>>;
+
+    /// The message whose raw object has this blob id.
+    async fn message_by_blob(
+        &self,
+        scope: AccountScope,
+        blob: BlobId,
+    ) -> Result<Option<MessageRecord>>;
+
+    /// The ids of an account's messages, or of one mailbox's, newest first: at most
+    /// `limit` (capped at 500) from `position`, which counts from the end when negative.
+    async fn message_page(
+        &self,
+        scope: AccountScope,
+        mailbox: Option<MailboxId>,
+        position: i64,
+        limit: u32,
+    ) -> Result<Page>;
+
+    /// Open a session of the account that lasts `lifetime`, unbound to any device, and
+    /// drop the account's expired ones.
+    async fn create_session(
+        &self,
+        scope: AccountScope,
+        token_hash: &[u8; 32],
+        did: &str,
+        lifetime: Duration,
+    ) -> Result<()>;
+
+    /// The unexpired session of this tenant with this secret.
+    async fn session(&self, tenant: TenantId, token_hash: &[u8; 32]) -> Result<Option<WebSession>>;
+
+    /// Give the session a nonce, in place of any it had.
+    async fn set_session_nonce(
+        &self,
+        tenant: TenantId,
+        token_hash: &[u8; 32],
+        nonce: &[u8; 32],
+        lifetime: Duration,
+    ) -> Result<()>;
+
+    /// Use up the session's nonce: it is given out once, and not after it expired.
+    async fn take_session_nonce(
+        &self,
+        tenant: TenantId,
+        token_hash: &[u8; 32],
+    ) -> Result<Option<[u8; 32]>>;
+
+    /// Bind an unexpired session to `device` and give it a new secret.
+    /// [`Error::NotFound`] if it is gone.
+    async fn bind_session(
+        &self,
+        tenant: TenantId,
+        token_hash: &[u8; 32],
+        new_token_hash: &[u8; 32],
+        device: &str,
+    ) -> Result<()>;
+
+    /// End a session, if it is there.
+    async fn delete_session(&self, tenant: TenantId, token_hash: &[u8; 32]) -> Result<()>;
 
     /// The wraps of these objects, all of them or only those for one key.
     async fn wraps(

@@ -385,3 +385,108 @@ async fn the_sweeper_takes_only_abandoned_objects() {
     std::fs::remove_dir_all(root).unwrap();
     db.drop().await;
 }
+
+#[tokio::test]
+async fn a_page_of_ids_is_newest_first_from_either_end() {
+    let Some(db) = Db::new().await else { return };
+    let s = &db.store;
+    let a = db.bound().await;
+    let key = ExchangeKey::generate();
+    let inbox = MailboxId(1);
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let m = message(a.id, &[&key], &[inbox]);
+        s.reserve_objects(a.tenant, &[(a.id, m.raw.object_id)])
+            .await
+            .unwrap();
+        let blob = m.raw.blob_id;
+        let done = s.commit_delivery(a.tenant, &[m]).await.unwrap();
+        let found = s.message_by_blob(a.scope(), blob).await.unwrap().unwrap();
+        assert_eq!(found.id, done[0].id);
+        ids.insert(0, done[0].id);
+    }
+    for (mailbox, position, limit, from, want) in [
+        (None, 0, 10, 0, &ids[..]),
+        (Some(inbox), 1, 1, 1, &ids[1..2]),
+        (Some(inbox), -2, 10, 1, &ids[1..]),
+        (Some(inbox), -9, 1, 0, &ids[..1]),
+        (Some(inbox), 7, 10, 7, &[]),
+        (Some(inbox), 0, 0, 0, &[]),
+    ] {
+        let page = s
+            .message_page(a.scope(), mailbox, position, limit)
+            .await
+            .unwrap();
+        assert_eq!(page.ids, want, "{position} {limit}");
+        assert_eq!((page.position, page.total), (from, 3));
+        assert_eq!(page.modseq, s.account(a.scope()).await.unwrap().modseq);
+    }
+    let empty = s
+        .message_page(a.scope(), Some(MailboxId(2)), 0, 10)
+        .await
+        .unwrap();
+    assert_eq!((empty.ids.len(), empty.total), (0, 0));
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_session_expires_its_nonce_is_taken_once_and_binding_renames_it() {
+    let Some(db) = Db::new().await else { return };
+    let s = &db.store;
+    let a = db.bound().await;
+    let (scope, tenant) = (a.scope(), a.tenant);
+    let hour = Duration::from_secs(3600);
+    s.create_session(scope, &[1; 32], "did:kith:x", hour)
+        .await
+        .unwrap();
+    let session = s.session(tenant, &[1; 32]).await.unwrap().unwrap();
+    assert_eq!((session.account, session.device), (a.id, None));
+    assert!(s.session(tenant, &[2; 32]).await.unwrap().is_none());
+
+    assert_eq!(s.take_session_nonce(tenant, &[1; 32]).await.unwrap(), None);
+    s.set_session_nonce(tenant, &[1; 32], &[7; 32], hour)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.take_session_nonce(tenant, &[1; 32]).await.unwrap(),
+        Some([7; 32])
+    );
+    assert_eq!(s.take_session_nonce(tenant, &[1; 32]).await.unwrap(), None);
+    // An expired nonce is used up and not given out.
+    s.set_session_nonce(tenant, &[1; 32], &[8; 32], Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(s.take_session_nonce(tenant, &[1; 32]).await.unwrap(), None);
+
+    s.bind_session(tenant, &[1; 32], &[2; 32], "browser")
+        .await
+        .unwrap();
+    assert!(s.session(tenant, &[1; 32]).await.unwrap().is_none());
+    let bound = s.session(tenant, &[2; 32]).await.unwrap().unwrap();
+    assert_eq!(bound.device.as_deref(), Some("browser"));
+
+    // One that is over at once is not found, cannot be bound, and goes with the next.
+    s.create_session(scope, &[3; 32], "did:kith:x", Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(s.session(tenant, &[3; 32]).await.unwrap().is_none());
+    for gone in [
+        s.bind_session(tenant, &[3; 32], &[4; 32], "browser").await,
+        s.set_session_nonce(tenant, &[3; 32], &[7; 32], hour).await,
+    ] {
+        assert!(matches!(gone, Err(Error::NotFound("session"))));
+    }
+    s.create_session(scope, &[5; 32], "did:kith:x", hour)
+        .await
+        .unwrap();
+    let mut su = support::connect(&db.scratch.url).await;
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM web_session")
+        .fetch_one(&mut su)
+        .await
+        .unwrap();
+    assert_eq!(rows, 2);
+    s.delete_session(tenant, &[2; 32]).await.unwrap();
+    assert!(s.session(tenant, &[2; 32]).await.unwrap().is_none());
+    assert!(s.session(tenant, &[5; 32]).await.unwrap().is_some());
+    db.drop().await;
+}

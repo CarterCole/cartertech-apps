@@ -124,7 +124,7 @@ has "$tmp/early" "[unsafe_database]"
 OPENWORKPLACE_DATABASE_OWNER_URL_FILE="$tmp/owner-database-url" "$bin" migrate >"$tmp/migrate"
 has "$tmp/migrate" "$app"
 if OPENWORKPLACE_DATABASE_URL_FILE="$tmp/owner-database-url" \
-  OPENWORKPLACE_SMTP_LISTEN=127.0.0.1:0 OPENWORKPLACE_HTTP_LISTEN=127.0.0.1:0 \
+  OPENWORKPLACE_SMTP_LISTEN=127.0.0.1:0 OPENWORKPLACE_APP_LISTEN=127.0.0.1:0 \
   "$bin" serve >"$tmp/as-owner" 2>&1; then
   fail "the server ran as the owner role"
 fi
@@ -133,12 +133,12 @@ has "$tmp/as-owner" "[unsafe_database]"
 step "starting the server"
 # Port 0: the system picks free ports, which the server logs. No sender authentication, so
 # that nothing asks DNS. TRACE, so that the log check below sees everything.
-OPENWORKPLACE_SMTP_LISTEN=127.0.0.1:0 OPENWORKPLACE_HTTP_LISTEN=127.0.0.1:0 \
+OPENWORKPLACE_SMTP_LISTEN=127.0.0.1:0 OPENWORKPLACE_APP_LISTEN=127.0.0.1:0 \
   OPENWORKPLACE_SMTP_AUTH=none RUST_LOG=trace "$bin" serve 2>"$tmp/server.log" &
 server=$!
 ports=""
 for _ in $(seq 1 150); do
-  ports=$(sed -n 's/.* listening smtp=\([^ ]*\) http=\([^ ]*\).*/\1 \2/p' "$tmp/server.log")
+  ports=$(sed -n 's/.* listening smtp=\([^ ]*\) app=\([^ ]*\).*/\1 \2/p' "$tmp/server.log")
   [ -n "$ports" ] && break
   kill -0 "$server" 2>/dev/null || fail "the server exited during start"
   sleep 0.2

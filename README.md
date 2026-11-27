@@ -20,7 +20,11 @@ notes follow.
 - Multi-tenant: Postgres row-level security limits every transaction to one tenant, and
   the server refuses to run as a database role that could get around it.
 - A setup check for a domain's mail DNS records, with a fix for each failure.
-- A Docker image (about 22 MB).
+- The server side of the web app: the Kith hub embedded on the app's origin (passkey
+  sign-up), sign-in, browser device enrolment and a JMAP mail API that returns sealed
+  mail with the signed-in device's keys only. See [docs/web-api.md](docs/web-api.md). The
+  web client itself is not built yet.
+- A Docker image.
 
 Design: [docs/design.md](docs/design.md). Requirements and decisions:
 [docs/requirements.md](docs/requirements.md).
@@ -41,6 +45,12 @@ docker compose exec openworkplace openworkplace --help
 Compose starts Postgres, creates the restricted database role the server runs as, migrates
 the schema as its owner (the `migrate` service), then starts the server, which is given no
 owner credential. A volume from an earlier version is upgraded in place by the same steps.
+
+The web app listens on `http://localhost:8080` (use that name: passkeys are bound to
+it), in **trial mode**: whoever signs up at `/signup` and then signs in at `/auth/login`
+gets an account and an address on `openworkplace.test`. Until the web client is in the
+image, `/` serves nothing; the sign-up, sign-in and API routes work.
+`OPENWORKPLACE_APP_PORT` publishes another port.
 
 SMTP listens on `127.0.0.1:2525` and offers STARTTLS with a self-signed certificate made
 at each start (`OPENWORKPLACE_TLS_SELF_SIGNED=true`, for trials: a client can encrypt but
@@ -108,6 +118,23 @@ the other commands stop with `unsafe_database` if the schema is behind or the ro
 cross tenants, and `/readyz` answers `503` with `"isolation": false` if that changes while
 running. Before backing up or writing data migrations, read
 [docs/design.md](docs/design.md#tenant-isolation).
+
+## Web app
+
+Build with the hub: `cargo build -p openworkplace-server --features embedded-hub`.
+
+| Setting | Meaning |
+|---|---|
+| `OPENWORKPLACE_APP_LISTEN` | Web app, API, `/livez` and `/readyz` (`127.0.0.1:8080`). |
+| `OPENWORKPLACE_PUBLIC_URL` | The origin browsers use, and the hub's issuer (`http://localhost:8080`). Choose it before the first passkey. |
+| `OPENWORKPLACE_APP_ALLOW_INSECURE_PUBLIC` | `true` binds beyond loopback with an http public URL. Otherwise that needs https (from a TLS proxy). |
+| `OPENWORKPLACE_WEB_DIR` | The web client's built files. |
+| `OPENWORKPLACE_HUB_DATA_DIR` | Turns on the embedded hub and with it sign-in and the API. Back it up: it holds the hub's keys and the key logs. Not with `OPENWORKPLACE_KITH_HUB_URL`. |
+| `OPENWORKPLACE_TRIAL`, `OPENWORKPLACE_TRIAL_DOMAIN` | `true`: a first sign-in makes an account and an address on the domain (`openworkplace.test`). |
+| `OPENWORKPLACE_HTTP_LISTEN` | A further loopback listener for `/livez` and `/readyz` only (none). |
+
+Without trial mode an administrator binds an account to the identity (`identity bind`
+with its key log) before it can sign in.
 
 ## TLS and limits
 

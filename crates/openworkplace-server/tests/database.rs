@@ -125,7 +125,7 @@ async fn migrate_prepares_the_database_and_only_the_restricted_role_may_use_it()
                 ("OPENWORKPLACE_BINDING_KEY_FILE", &key),
                 ("OPENWORKPLACE_BLOB_DIR", blobs.to_str().unwrap()),
                 ("OPENWORKPLACE_SMTP_LISTEN", "127.0.0.1:0"),
-                ("OPENWORKPLACE_HTTP_LISTEN", "127.0.0.1:0"),
+                ("OPENWORKPLACE_APP_LISTEN", "127.0.0.1:0"),
             ],
         );
         refused(&served, "unsafe_database");
@@ -183,7 +183,7 @@ async fn readyz_reports_a_role_that_gains_a_way_past_row_level_security() {
                     ("OPENWORKPLACE_BINDING_KEY_FILE", &key),
                     ("OPENWORKPLACE_BLOB_DIR", blobs.to_str().unwrap()),
                     ("OPENWORKPLACE_SMTP_LISTEN", "127.0.0.1:0"),
-                    ("OPENWORKPLACE_HTTP_LISTEN", "127.0.0.1:0"),
+                    ("OPENWORKPLACE_APP_LISTEN", "127.0.0.1:0"),
                     ("OPENWORKPLACE_SMTP_AUTH", "none"),
                 ],
             )
@@ -194,7 +194,7 @@ async fn readyz_reports_a_role_that_gains_a_way_past_row_level_security() {
     let mut log = BufReader::new(server.0.stderr.take().unwrap()).lines();
     let address = loop {
         let line = log.next().expect("the server stopped").unwrap();
-        if let Some((_, address)) = line.split_once(" http=") {
+        if let Some((_, address)) = line.split_once(" app=") {
             break address.trim().to_owned();
         }
     };

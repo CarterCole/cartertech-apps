@@ -24,12 +24,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
-use kith_core::kel::{Event, KeyState, extends, verify_log};
+use kith_core::kel::{Device, Event, KeyState, extends, verify_log};
 use kith_core::keys::VerifyOptions;
 use openworkplace_store::{Route, Store, StoredReceiveKey};
 use openworkplace_types::meta::Mailbox;
 use openworkplace_types::vault::rkey::{self, HighWater, ReceiveKey, Recipient};
-use openworkplace_types::vault::wrap;
+use openworkplace_types::vault::wrap::{self, KeyId};
 use openworkplace_types::{AccountId, AccountScope, EmailAddress};
 use sha2::Sha256;
 use tokio::time::Instant;
@@ -362,6 +362,60 @@ impl Directory {
         })
     }
 
+    /// The account this server bound to `did`: the oldest, if there are several. For a
+    /// sign-in. Fails if the database names accounts but none of the bindings verifies,
+    /// so that a damaged one is not answered with a new account.
+    pub async fn account_of(&self, did: &str) -> Result<Option<AccountScope>, DirectoryError> {
+        let found = self.store.identity_accounts(did).await?;
+        if found.is_empty() {
+            return Ok(None);
+        }
+        found
+            .iter()
+            .find(|a| {
+                self.binding
+                    .check(&identity_parts(&a.scope.account, did), &a.binding)
+            })
+            .map(|a| Some(a.scope))
+            .ok_or(DirectoryError::Untrusted("identity binding"))
+    }
+
+    /// Ask the hub for the account's log now, however fresh the one held is, so that a
+    /// device that just joined, or was just revoked, is seen.
+    pub async fn refresh(&self, scope: AccountScope) -> Result<(), DirectoryError> {
+        self.current_after(scope, self.hub.as_ref(), true).await?;
+        Ok(())
+    }
+
+    /// The device `id` of the account's identity, if it is active in the key log (with
+    /// a hub, one confirmed recently enough).
+    pub async fn device(
+        &self,
+        scope: AccountScope,
+        id: &str,
+    ) -> Result<Option<Device>, DirectoryError> {
+        let current = self.current(scope, self.hub.as_ref()).await?;
+        Ok(current.state.device(id).cloned())
+    }
+
+    /// The ids of every receive key that an active device signed a record for, expired
+    /// ones included: the keys whose wraps are that device's.
+    pub async fn device_key_ids(
+        &self,
+        scope: AccountScope,
+        id: &str,
+    ) -> Result<Vec<KeyId>, DirectoryError> {
+        let current = self.current(scope, self.hub.as_ref()).await?;
+        let keys: BTreeSet<[u8; 32]> = self
+            .records(scope)
+            .await?
+            .iter()
+            .filter(|r| r.device == id && r.verify_signed(&current.state).is_ok())
+            .filter_map(|r| r.key().ok())
+            .collect();
+        Ok(keys.iter().map(KeyId::of).collect())
+    }
+
     /// The stored identity, verified against the binding, and the newest log known:
     /// the database's, this process's, or `hub`'s. With a hub, fails unless it
     /// confirmed the log recently enough.
@@ -369,6 +423,35 @@ impl Directory {
         &self,
         scope: AccountScope,
         hub: Option<&Hub>,
+    ) -> Result<Current, DirectoryError> {
+        self.current_after(scope, hub, false).await
+    }
+
+    /// [`Directory::current`]; with `ask`, the hub is asked even if the log is fresh.
+    /// Another caller may store the same newer log at the same time, so a lost race
+    /// for the revision is tried again.
+    async fn current_after(
+        &self,
+        scope: AccountScope,
+        hub: Option<&Hub>,
+        ask: bool,
+    ) -> Result<Current, DirectoryError> {
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            match self.read_current(scope, hub, ask).await {
+                Err(DirectoryError::Store(openworkplace_store::Error::RecipientsChanged))
+                    if tries < 4 => {}
+                other => return other,
+            }
+        }
+    }
+
+    async fn read_current(
+        &self,
+        scope: AccountScope,
+        hub: Option<&Hub>,
+        ask: bool,
     ) -> Result<Current, DirectoryError> {
         let account = scope.account;
         let stored = self
@@ -401,7 +484,7 @@ impl Directory {
 
         let mut fresh_until = None;
         if let Some(hub) = hub {
-            if fetched.is_none_or(|at| at.elapsed() >= hub.max_age / 2) {
+            if ask || fetched.is_none_or(|at| at.elapsed() >= hub.max_age / 2) {
                 let started = Instant::now();
                 let answer = hub.source.fetch(&stored.did).await;
                 match answer.and_then(|new| newer(&log, new, &stored.did)) {

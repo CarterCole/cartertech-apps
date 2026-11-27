@@ -10,7 +10,8 @@ WORKDIR /src/ai/openworkplace
 COPY --from=kith Cargo.toml Cargo.lock /src/kith-openworkplace/
 COPY --from=kith crates /src/kith-openworkplace/crates
 COPY . .
-RUN cargo build --release --locked -p openworkplace-server && cp target/release/openworkplace /openworkplace
+RUN cargo build --release --locked -p openworkplace-server --features embedded-hub \
+  && cp target/release/openworkplace /openworkplace
 RUN mkdir -p /var-lib/openworkplace/blobs
 
 FROM gcr.io/distroless/static-debian13:nonroot

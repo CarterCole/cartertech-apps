@@ -1,95 +1,32 @@
-//! `serve`: check that the database role cannot cross tenants, receive mail, sweep
-//! abandoned blobs, answer health checks, and stop cleanly. `migrate` prepares the
-//! database; this process never holds its owner's credentials.
+//! `serve`: check that the database role cannot cross tenants, receive mail, serve the
+//! web app and health checks, sweep abandoned blobs, and stop cleanly. `migrate`
+//! prepares the database; this process never holds its owner's credentials.
 
-use std::path::PathBuf;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::Json;
-use axum::routing::get;
 use openworkplace_mail::mailauth::DnsAuthentication;
 use openworkplace_mail::{
     Authenticator, Directory, MailConfig, MailService, NoAuthentication, SmtpConfig, SmtpServer,
     TlsCertificate,
 };
-use openworkplace_store::{BlobStore, CrossTenant, DirBlobStore, PENDING_GRACE, PgStore, sweep};
-use serde::Serialize;
+use openworkplace_store::{BlobStore, DirBlobStore, PENDING_GRACE, PgStore, sweep};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::config::{Env, SenderAuth, ServeConfig, is_loopback};
 use crate::error::Error;
 use crate::identity;
+use crate::web::{self, Health, PROBE_TIMEOUT};
 
 /// Database connections of the server.
 const CONNECTIONS: u32 = 20;
-/// How long a readiness probe waits for the database.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// The most objects one call to the sweeper's store takes.
 const SWEEP_BATCH: u64 = 1000;
 /// Between looks at the certificate files for a change.
 const TLS_RELOAD_INTERVAL: Duration = Duration::from_secs(60);
-
-#[derive(Clone)]
-struct Health {
-    store: PgStore,
-    blob_dir: PathBuf,
-    starttls: bool,
-}
-
-#[derive(Serialize)]
-struct Readiness {
-    database: bool,
-    blobs: bool,
-    /// Whether row-level security still binds the database role. False too when the
-    /// database does not answer.
-    isolation: bool,
-    /// Whether SMTP offers STARTTLS. Not a dependency: it does not change the status.
-    starttls: bool,
-}
-
-/// One boolean per dependency. Never writes.
-async fn readyz(State(health): State<Health>) -> (StatusCode, Json<Readiness>) {
-    let probe = health.store.hosts_domain("readyz.invalid");
-    let database = matches!(tokio::time::timeout(PROBE_TIMEOUT, probe).await, Ok(Ok(_)));
-    let blobs = tokio::fs::metadata(&health.blob_dir)
-        .await
-        .is_ok_and(|m| m.is_dir());
-    let isolation = match tokio::time::timeout(PROBE_TIMEOUT, health.store.verify_isolation()).await
-    {
-        Ok(Ok(())) => true,
-        Ok(Err(e)) => {
-            // Role and table names, nothing secret.
-            tracing::error!(code = e.code(), "tenant isolation check failed: {e}");
-            false
-        }
-        Err(_) => false,
-    };
-    let status = if database && blobs && isolation {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    };
-    let body = Readiness {
-        database,
-        blobs,
-        isolation,
-        starttls: health.starttls,
-    };
-    (status, Json(body))
-}
-
-fn router(health: Health) -> Router {
-    Router::new()
-        // Touches nothing.
-        .route("/livez", get(|| async { "ok\n" }))
-        .route("/readyz", get(readyz))
-        .with_state(health)
-}
 
 /// Completes when shutdown is asked.
 async fn stopped(mut stop: watch::Receiver<bool>) {
@@ -212,10 +149,31 @@ fn signals() -> std::io::Result<impl Future<Output = ()>> {
     })
 }
 
-async fn bind(what: &'static str, address: std::net::SocketAddr) -> Result<TcpListener, Error> {
+async fn bind(what: &'static str, address: SocketAddr) -> Result<TcpListener, Error> {
     TcpListener::bind(address)
         .await
         .map_err(|source| Error::Server { what, source })
+}
+
+/// Serve `router` until asked to stop.
+async fn serve_http(
+    listener: TcpListener,
+    router: Router,
+    stop: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    // The hub limits some requests per client address.
+    let service = router.into_make_service_with_connect_info::<SocketAddr>();
+    let http = axum::serve(listener, service)
+        .with_graceful_shutdown(stopped(stop.clone()))
+        .into_future();
+    // A client holding its connection open must not delay the exit.
+    tokio::select! {
+        result = http => result,
+        () = async {
+            stopped(stop).await;
+            tokio::time::sleep(PROBE_TIMEOUT * 2).await;
+        } => Ok(()),
+    }
 }
 
 /// Run until asked to stop.
@@ -232,16 +190,25 @@ pub async fn run(env: &Env) -> Result<(), Error> {
     // Refuse to receive a byte as a role that could read or write across tenants.
     store.verify_isolation().await?;
     let blobs = DirBlobStore::open(&config.blob_dir)?;
-    if config.hub.is_none() {
+    let embedded = config.web.hub_data.is_some();
+    if config.hub.is_none() && !embedded {
         tracing::warn!(
             "no Kith hub is configured: a revocation takes effect only once the newer key \
              log is imported (identity update)"
         );
     }
-    let directory = identity::with_hub(
-        Directory::new(Arc::new(store.clone()), config.binding_key),
-        config.hub,
-    )?;
+    let directory = Directory::new(Arc::new(store.clone()), config.binding_key);
+    #[cfg(feature = "embedded-hub")]
+    let hub = match &config.web.hub_data {
+        Some(data) => Some(web::app::EmbeddedHub::open(&config.web.public, data).await?),
+        None => None,
+    };
+    #[cfg(feature = "embedded-hub")]
+    let directory = match &hub {
+        Some(hub) => directory.with_hub(hub.log_source(), config.key_log_max_age),
+        None => directory,
+    };
+    let directory = Arc::new(identity::with_hub(directory, config.hub)?);
     let auth: Arc<dyn Authenticator> = match config.auth {
         SenderAuth::Dns => Arc::new(DnsAuthentication::system().map_err(|_| Error::Resolver)?),
         SenderAuth::None => {
@@ -252,7 +219,7 @@ pub async fn run(env: &Env) -> Result<(), Error> {
     let service = MailService::new(
         Arc::new(store.clone()),
         Arc::new(blobs.clone()),
-        Arc::new(directory),
+        directory.clone(),
         auth,
         MailConfig::new(config.hostname.clone()),
     );
@@ -260,10 +227,45 @@ pub async fn run(env: &Env) -> Result<(), Error> {
     smtp_config.tls = config.tls.clone();
     let smtp = SmtpServer::new(Arc::new(service), smtp_config);
 
+    let health = Health::new(store.clone(), config.blob_dir.clone(), config.tls.is_some());
+    #[cfg(feature = "embedded-hub")]
+    let (app, hub_sweeping) = match hub {
+        Some(hub) => {
+            let sweeping = hub.clone();
+            let app = web::app::App::new(
+                &config.web,
+                hub,
+                store.clone(),
+                blobs.clone(),
+                directory.clone(),
+                &config.hostname,
+            )?;
+            (Some(app), Some(sweeping))
+        }
+        None => (None, None),
+    };
+    #[cfg(feature = "embedded-hub")]
+    let web_router = web::router(&config.web, health.clone(), app);
+    #[cfg(not(feature = "embedded-hub"))]
+    let web_router = {
+        drop(directory);
+        web::router(&config.web, health.clone())
+    };
+
     let smtp_listener = bind("cannot listen for SMTP", config.smtp_listen).await?;
-    let http_listener = bind("cannot listen for HTTP", config.http_listen).await?;
+    let web_listener = bind("cannot listen for the web app", config.web.listen).await?;
+    let health_listener = match config.health_listen {
+        Some(address) => Some(bind("cannot listen for health checks", address).await?),
+        None => None,
+    };
     let smtp_address = smtp_listener.local_addr()?;
-    let http_address = http_listener.local_addr()?;
+    let web_address = web_listener.local_addr()?;
+    if let Some(listener) = &health_listener {
+        tracing::info!(health = %listener.local_addr()?, "health checks have their own listener");
+    }
+    if !config.web.public.is_https() && !is_loopback(web_address) {
+        tracing::warn!("the web app answers the network in plain HTTP");
+    }
     if config.tls.is_some() {
         tracing::info!("SMTP offers STARTTLS; senders that do not ask for it send in plaintext");
     } else {
@@ -274,7 +276,7 @@ pub async fn run(env: &Env) -> Result<(), Error> {
             tracing::warn!("SMTP accepts plaintext connections from the network");
         }
     }
-    tracing::info!(smtp = %smtp_address, http = %http_address, "listening");
+    tracing::info!(smtp = %smtp_address, app = %web_address, "listening");
 
     let (ask, stop) = watch::channel(false);
     let sweeping = tokio::spawn(sweeper(
@@ -284,14 +286,18 @@ pub async fn run(env: &Env) -> Result<(), Error> {
         stop.clone(),
     ));
     let reloading = tokio::spawn(reloader(config.tls.clone(), hangups, stop.clone()));
-    let health = router(Health {
-        starttls: config.tls.is_some(),
-        store: store.clone(),
-        blob_dir: config.blob_dir.clone(),
-    });
-    let http = axum::serve(http_listener, health)
-        .with_graceful_shutdown(stopped(stop.clone()))
-        .into_future();
+    #[cfg(feature = "embedded-hub")]
+    let hub_sweeping = hub_sweeping.map(|hub| tokio::spawn(hub.sweeper(stopped(stop.clone()))));
+    let http = serve_http(web_listener, web_router, stop.clone());
+    let probes = async {
+        match health_listener {
+            Some(listener) => serve_http(listener, web::health_router(health), stop.clone()).await,
+            None => {
+                stopped(stop.clone()).await;
+                Ok(())
+            }
+        }
+    };
     let mail = smtp.serve(smtp_listener, stopped(stop.clone()));
     let signalled = async {
         tokio::select! {
@@ -301,26 +307,30 @@ pub async fn run(env: &Env) -> Result<(), Error> {
         ask.send_replace(true);
     };
     // A listener that fails takes the others down with it.
-    let (mail, http, ()) = tokio::join!(
+    let (mail, http, probes, ()) = tokio::join!(
         async {
             let result = mail.await;
             ask.send_replace(true);
             result
         },
         async {
-            // A health probe holding its connection open must not delay the exit.
-            let result = tokio::select! {
-                result = http => result,
-                () = async {
-                    stopped(stop.clone()).await;
-                    tokio::time::sleep(PROBE_TIMEOUT * 2).await;
-                } => Ok(()),
-            };
+            let result = http.await;
+            ask.send_replace(true);
+            result
+        },
+        async {
+            let result = probes.await;
             ask.send_replace(true);
             result
         },
         signalled,
     );
+    #[cfg(feature = "embedded-hub")]
+    if let Some(sweeping) = hub_sweeping
+        && sweeping.await.is_err()
+    {
+        tracing::error!("the hub sweeper failed");
+    }
     if sweeping.await.is_err() {
         tracing::error!("the blob sweeper failed");
     }
@@ -332,7 +342,7 @@ pub async fn run(env: &Env) -> Result<(), Error> {
         what: "the SMTP listener failed",
         source,
     })?;
-    http.map_err(|source| Error::Server {
+    http.and(probes).map_err(|source| Error::Server {
         what: "the HTTP listener failed",
         source,
     })?;

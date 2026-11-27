@@ -10,7 +10,7 @@ use crate::{Error, PgStore, Result};
 static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// Every table of tenant data, and the privileges of the runtime role on it.
-const TABLES: [(&str, &str); 11] = [
+const TABLES: [(&str, &str); 12] = [
     ("tenant", "SELECT, INSERT (id)"),
     (
         "account",
@@ -28,19 +28,24 @@ const TABLES: [(&str, &str); 11] = [
     ("message_mailbox", "SELECT, INSERT"),
     ("object_wrap", "SELECT, INSERT"),
     ("change_log", "SELECT, INSERT"),
+    (
+        "web_session",
+        "SELECT, INSERT, UPDATE (token_hash, device, nonce, nonce_expires), DELETE",
+    ),
 ];
 
 /// The record of applied migrations, which the runtime role reads and nothing more.
 const HISTORY: &str = "_sqlx_migrations";
 
 /// The functions the runtime role calls.
-const FUNCTIONS: [&str; 6] = [
+const FUNCTIONS: [&str; 7] = [
     "openworkplace_tenant()",
     "openworkplace_tenant_no()",
     "openworkplace_account_tenant(uuid)",
     "openworkplace_route(text)",
     "openworkplace_hosts_domain(text)",
     "openworkplace_claim_abandoned_objects(double precision, int)",
+    "openworkplace_identity_accounts(text)",
 ];
 
 /// A role name as an SQL identifier.

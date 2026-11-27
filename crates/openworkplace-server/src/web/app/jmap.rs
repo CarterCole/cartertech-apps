@@ -1,0 +1,926 @@
+//! JMAP (RFC 8620) for sealed accounts: the session resource, `Core/echo`,
+//! `Mailbox/get`, `Email/query`, `Email/get` with the `sealed` property, and blob
+//! download. Every route asks for a device-bound session; an account other than the
+//! session's does not exist for it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use axum::body::{Body, to_bytes};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Json, Response};
+use data_encoding::BASE64URL_NOPAD;
+use mail_parser::DateTime;
+use openworkplace_store::{BlobStore, Store};
+use openworkplace_types::meta::{Mailbox, MessageRecord, ObjectWrap, Role};
+use openworkplace_types::vault::wrap::KeyId;
+use openworkplace_types::{AccountId, BlobId, EmailId, MailboxId};
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value, json};
+
+use super::session::{self, Bound, bound};
+use super::{App, MAX_BODY, Problem, same_origin, sha256};
+
+/// RFC 8620.
+const CORE: &str = "urn:ietf:params:jmap:core";
+/// Mail whose content only the account's devices can read.
+const SEALED: &str = "https://apps.cartercole.net/ns/jmap/sealed";
+
+const MAX_CALLS: usize = 16;
+const MAX_GET: usize = 100;
+/// The most octets of JSON that result references may copy in one request. Without a
+/// bound, references to references multiply.
+const MAX_REFERENCED: usize = 4 * MAX_BODY;
+/// The most ids one `Email/query` returns.
+const MAX_QUERY: u32 = 100;
+/// The largest number JMAP allows, 2^53 - 1.
+const MAX_INT: i64 = (1 << 53) - 1;
+
+const MAILBOX_PROPERTIES: [&str; 12] = [
+    "id",
+    "name",
+    "parentId",
+    "role",
+    "sortOrder",
+    "totalEmails",
+    "unreadEmails",
+    "totalThreads",
+    "unreadThreads",
+    "myRights",
+    "isSubscribed",
+    "deliveryAddress",
+];
+const EMAIL_PROPERTIES: [&str; 10] = [
+    "id",
+    "blobId",
+    "threadId",
+    "mailboxIds",
+    "keywords",
+    "size",
+    "receivedAt",
+    "deliveredTo",
+    "auth",
+    "sealed",
+];
+
+// ------------------------------------------------------------------ session
+
+/// The session resource, with its `state` (RFC 8620 section 2).
+async fn resource(app: &App, who: &Bound) -> Result<Value, Problem> {
+    let account = who.scope.account.to_string();
+    let address = session::address(app, who.scope).await?.unwrap_or_default();
+    let origin = app.public.origin();
+    let mut session = json!({
+        "capabilities": {
+            CORE: {
+                "maxSizeUpload": 0,
+                "maxConcurrentUpload": 1,
+                "maxSizeRequest": MAX_BODY,
+                "maxConcurrentRequests": 4,
+                "maxCallsInRequest": MAX_CALLS,
+                "maxObjectsInGet": MAX_GET,
+                "maxObjectsInSet": 0,
+                "collationAlgorithms": [],
+            },
+            SEALED: {},
+        },
+        "accounts": {
+            account.as_str(): {
+                "name": address,
+                "isPersonal": true,
+                "isReadOnly": true,
+                "accountCapabilities": {
+                    CORE: {},
+                    SEALED: {"deviceId": who.device},
+                },
+            },
+        },
+        "primaryAccounts": {SEALED: account},
+        "username": address,
+        "apiUrl": format!("{origin}/jmap/api"),
+        "downloadUrl": format!("{origin}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?type={{type}}"),
+        // Neither is offered yet; the properties are required.
+        "uploadUrl": format!("{origin}/jmap/upload/{{accountId}}/"),
+        "eventSourceUrl": format!(
+            "{origin}/jmap/eventsource/?types={{types}}&closeafter={{closeafter}}&ping={{ping}}"
+        ),
+    });
+    let state = BASE64URL_NOPAD.encode(&sha256(&[session.to_string().as_bytes()]));
+    if let Some(object) = session.as_object_mut() {
+        object.insert("state".into(), state.get(..16).unwrap_or(&state).into());
+    }
+    Ok(session)
+}
+
+/// `GET /.well-known/jmap`.
+pub async fn session(State(app): State<App>, headers: HeaderMap) -> Result<Response, Problem> {
+    let who = bound(&app, &headers).await?;
+    let mut response = Json(resource(&app, &who).await?).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store, must-revalidate"),
+    );
+    Ok(response)
+}
+
+// ------------------------------------------------------------------ requests
+
+/// Reads JSON as I-JSON (RFC 7493): no object names a member twice.
+struct Strict;
+
+impl<'de> DeserializeSeed<'de> for Strict {
+    type Value = Value;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Strict {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JSON")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(Number::from_f64(v).map_or(Value::Null, Value::Number))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(v.into())
+    }
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut all = Vec::new();
+        while let Some(value) = seq.next_element_seed(Strict)? {
+            all.push(value);
+        }
+        Ok(Value::Array(all))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut all = Map::new();
+        while let Some(name) = map.next_key::<String>()? {
+            let value = map.next_value_seed(Strict)?;
+            if all.insert(name, value).is_some() {
+                return Err(serde::de::Error::custom("a member is named twice"));
+            }
+        }
+        Ok(Value::Object(all))
+    }
+}
+
+fn parse_json(bytes: &[u8]) -> Option<Value> {
+    let mut d = serde_json::Deserializer::from_slice(bytes);
+    let value = Strict.deserialize(&mut d).ok()?;
+    d.end().ok()?;
+    Some(value)
+}
+
+/// A request-level error (RFC 8620 section 3.6.1).
+fn refuse(kind: &'static str, code: &'static str, detail: impl Into<String>) -> Problem {
+    Problem {
+        kind,
+        ..Problem::new(StatusCode::BAD_REQUEST, code, detail)
+    }
+}
+
+fn limit(name: &'static str) -> Problem {
+    Problem {
+        limit: Some(name),
+        ..refuse(
+            "urn:ietf:params:jmap:error:limit",
+            "limit",
+            format!("the request exceeds {name}"),
+        )
+    }
+}
+
+struct Invocation {
+    name: String,
+    arguments: Map<String, Value>,
+    id: String,
+}
+
+struct Request {
+    using: BTreeSet<String>,
+    calls: Vec<Invocation>,
+    created_ids: Option<Value>,
+}
+
+fn request(value: Value) -> Option<Request> {
+    let Value::Object(mut object) = value else {
+        return None;
+    };
+    let using = serde_json::from_value(object.remove("using")?).ok()?;
+    let calls: Vec<(String, Map<String, Value>, String)> =
+        serde_json::from_value(object.remove("methodCalls")?).ok()?;
+    let created_ids = object.remove("createdIds");
+    if created_ids.as_ref().is_some_and(|c| !c.is_object()) {
+        return None;
+    }
+    Some(Request {
+        using,
+        calls: calls
+            .into_iter()
+            .map(|(name, arguments, id)| Invocation {
+                name,
+                arguments,
+                id,
+            })
+            .collect(),
+        created_ids,
+    })
+}
+
+/// `POST /jmap/api`.
+pub async fn api(
+    State(app): State<App>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<Value>, Problem> {
+    same_origin(&headers, &app.public)?;
+    let who = bound(&app, &headers).await?;
+    let not_json = || {
+        refuse(
+            "urn:ietf:params:jmap:error:notJSON",
+            "notJSON",
+            "the request is not application/json holding I-JSON",
+        )
+    };
+    let json_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+    if !json_type {
+        return Err(not_json());
+    }
+    let bytes = to_bytes(body, MAX_BODY)
+        .await
+        .map_err(|_| limit("maxSizeRequest"))?;
+    let value = parse_json(&bytes).ok_or_else(not_json)?;
+    let asked = request(value).ok_or_else(|| {
+        refuse(
+            "urn:ietf:params:jmap:error:notRequest",
+            "notRequest",
+            "the JSON is not a JMAP Request",
+        )
+    })?;
+    if asked.using.iter().any(|u| u != CORE && u != SEALED) {
+        return Err(refuse(
+            "urn:ietf:params:jmap:error:unknownCapability",
+            "unknownCapability",
+            "`using` names a capability this server does not have",
+        ));
+    }
+    if asked.calls.len() > MAX_CALLS {
+        return Err(limit("maxCallsInRequest"));
+    }
+    let mut responses: Vec<(String, Value, String)> = Vec::new();
+    let mut budget = MAX_REFERENCED;
+    for call in asked.calls {
+        let result = match resolve(call.arguments, &responses, &mut budget) {
+            Ok(arguments) => invoke(&app, &who, &asked.using, &call.name, arguments).await,
+            Err(e) => Err(e),
+        };
+        responses.push(match result {
+            Ok(response) => (call.name, response, call.id),
+            Err(e) => ("error".into(), e.to_json(), call.id),
+        });
+    }
+    let state = resource(&app, &who).await?;
+    let mut response = json!({
+        "methodResponses": responses,
+        "sessionState": state.get("state"),
+    });
+    if let (Some(created), Some(object)) = (asked.created_ids, response.as_object_mut()) {
+        object.insert("createdIds".into(), created);
+    }
+    Ok(Json(response))
+}
+
+// ------------------------------------------------------------------ methods
+
+/// A method-level error (RFC 8620 section 3.6.2).
+#[derive(Debug)]
+struct MethodError {
+    kind: &'static str,
+    description: Option<String>,
+}
+
+impl MethodError {
+    fn new(kind: &'static str) -> Self {
+        MethodError {
+            kind,
+            description: None,
+        }
+    }
+
+    fn arguments(why: impl Into<String>) -> Self {
+        MethodError {
+            kind: "invalidArguments",
+            description: Some(why.into()),
+        }
+    }
+
+    /// Something failed here. The cause goes to the log, by its code only.
+    fn server(code: &str) -> Self {
+        tracing::error!(code, "a JMAP method failed");
+        MethodError::new("serverFail")
+    }
+
+    fn to_json(&self) -> Value {
+        let mut error = json!({"type": self.kind});
+        if let (Some(d), Some(object)) = (&self.description, error.as_object_mut()) {
+            object.insert("description".into(), d.clone().into());
+        }
+        error
+    }
+}
+
+impl From<openworkplace_store::Error> for MethodError {
+    fn from(e: openworkplace_store::Error) -> Self {
+        MethodError::server(e.code())
+    }
+}
+
+/// The values at `path` in `value`: a JSON Pointer in which `*` stands for every
+/// element of an array (RFC 8620 section 3.7).
+fn pointer(value: &Value, path: &[String]) -> Option<Value> {
+    let Some((token, rest)) = path.split_first() else {
+        return Some(value.clone());
+    };
+    match value {
+        Value::Array(all) if token == "*" => {
+            let mut out = Vec::new();
+            for item in all {
+                match pointer(item, rest)? {
+                    Value::Array(inner) => out.extend(inner),
+                    one => out.push(one),
+                }
+                // However references multiply, nothing larger is of use.
+                if out.len() > 10_000 {
+                    return None;
+                }
+            }
+            Some(Value::Array(out))
+        }
+        Value::Array(all) => {
+            let canonical = token == "0" || !token.starts_with(['0', '+']);
+            let index: usize = token.parse().ok().filter(|_| canonical)?;
+            pointer(all.get(index)?, rest)
+        }
+        Value::Object(object) => pointer(object.get(token)?, rest),
+        _ => None,
+    }
+}
+
+/// Replace each `#name` argument with what its result reference points at.
+fn resolve(
+    arguments: Map<String, Value>,
+    responses: &[(String, Value, String)],
+    budget: &mut usize,
+) -> Result<Map<String, Value>, MethodError> {
+    let mut out = Map::new();
+    for (name, value) in &arguments {
+        let Some(target) = name.strip_prefix('#') else {
+            out.insert(name.clone(), value.clone());
+            continue;
+        };
+        if arguments.contains_key(target) {
+            return Err(MethodError::arguments(format!(
+                "both {target} and #{target}"
+            )));
+        }
+        let failed = || MethodError::new("invalidResultReference");
+        let text = |key| value.get(key).and_then(Value::as_str).ok_or_else(failed);
+        let (of, method, path) = (text("resultOf")?, text("name")?, text("path")?);
+        let (found, result, _) = responses
+            .iter()
+            .find(|(_, _, id)| id == of)
+            .ok_or_else(failed)?;
+        let tokens: Vec<String> = match path.strip_prefix('/') {
+            Some(rest) => rest
+                .split('/')
+                .map(|t| t.replace("~1", "/").replace("~0", "~"))
+                .collect(),
+            None if path.is_empty() => Vec::new(),
+            None => return Err(failed()),
+        };
+        if found != method {
+            return Err(failed());
+        }
+        let found = pointer(result, &tokens).ok_or_else(failed)?;
+        *budget = budget
+            .checked_sub(found.to_string().len())
+            .ok_or_else(|| MethodError::new("requestTooLarge"))?;
+        out.insert(target.to_owned(), found);
+    }
+    Ok(out)
+}
+
+/// The arguments of a method on an account: `accountId` is the session's, and nothing
+/// but `known` besides.
+fn account_arguments(
+    who: &Bound,
+    arguments: &Map<String, Value>,
+    known: &[&str],
+) -> Result<AccountId, MethodError> {
+    let account = arguments
+        .get("accountId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MethodError::arguments("accountId is required"))?;
+    if account.parse().ok() != Some(who.scope.account) {
+        return Err(MethodError::new("accountNotFound"));
+    }
+    if let Some(unknown) = arguments
+        .keys()
+        .find(|k| *k != "accountId" && !known.contains(&k.as_str()))
+    {
+        return Err(MethodError::arguments(format!(
+            "unknown argument {unknown}"
+        )));
+    }
+    Ok(who.scope.account)
+}
+
+/// An argument that may be left out or null.
+fn optional<'a>(arguments: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
+    arguments.get(name).filter(|v| !v.is_null())
+}
+
+/// An argument that is a list of strings, if it is there.
+fn strings(arguments: &Map<String, Value>, name: &str) -> Result<Option<Vec<String>>, MethodError> {
+    optional(arguments, name)
+        .map(|v| {
+            serde_json::from_value(v.clone())
+                .map_err(|_| MethodError::arguments(format!("{name} must be a list of strings")))
+        })
+        .transpose()
+}
+
+/// The `properties` of a `/get`: all of `known` if left out; `id` always.
+fn properties(
+    arguments: &Map<String, Value>,
+    known: &[&'static str],
+) -> Result<BTreeSet<&'static str>, MethodError> {
+    let Some(asked) = strings(arguments, "properties")? else {
+        return Ok(known.iter().copied().collect());
+    };
+    let mut out = BTreeSet::from(["id"]);
+    for name in asked {
+        let property = known
+            .iter()
+            .find(|k| **k == name)
+            .ok_or_else(|| MethodError::arguments(format!("unknown property {name}")))?;
+        out.insert(property);
+    }
+    Ok(out)
+}
+
+fn only(object: Value, wanted: &BTreeSet<&str>) -> Value {
+    let Value::Object(mut object) = object else {
+        return object;
+    };
+    object.retain(|k, _| wanted.contains(k.as_str()));
+    Value::Object(object)
+}
+
+async fn invoke(
+    app: &App,
+    who: &Bound,
+    using: &BTreeSet<String>,
+    name: &str,
+    arguments: Map<String, Value>,
+) -> Result<Value, MethodError> {
+    let needs = match name {
+        "Core/echo" => CORE,
+        "Mailbox/get" | "Email/query" | "Email/get" => SEALED,
+        _ => return Err(MethodError::new("unknownMethod")),
+    };
+    if !using.contains(needs) {
+        return Err(MethodError::new("unknownMethod"));
+    }
+    match name {
+        "Core/echo" => Ok(Value::Object(arguments)),
+        "Mailbox/get" => mailbox_get(app, who, &arguments).await,
+        "Email/query" => email_query(app, who, &arguments).await,
+        _ => email_get(app, who, &arguments).await,
+    }
+}
+
+fn mailbox(m: &Mailbox) -> Value {
+    let order = match m.role {
+        Some(Role::Inbox) => 1,
+        Some(Role::Drafts) => 2,
+        Some(Role::Sent) => 3,
+        Some(Role::Junk) => 4,
+        Some(Role::Trash) => 5,
+        None => 10,
+    };
+    json!({
+        "id": m.id,
+        "name": m.name,
+        "parentId": m.parent_id,
+        "role": m.role.map(Role::as_str),
+        "sortOrder": order,
+        "totalEmails": m.total_emails,
+        "unreadEmails": m.unread_emails,
+        // Every message is a thread of its own so far.
+        "totalThreads": m.total_emails,
+        "unreadThreads": m.unread_emails,
+        "myRights": {
+            "mayReadItems": true, "mayAddItems": false, "mayRemoveItems": false,
+            "maySetSeen": false, "maySetKeywords": false, "mayCreateChild": false,
+            "mayRename": false, "mayDelete": false, "maySubmit": false,
+        },
+        "isSubscribed": true,
+        "deliveryAddress": m.delivery_address,
+    })
+}
+
+/// The account's change counter, as a JMAP state.
+async fn state(app: &App, who: &Bound) -> Result<String, MethodError> {
+    Ok(app.store.account(who.scope).await?.modseq.to_string())
+}
+
+async fn mailbox_get(
+    app: &App,
+    who: &Bound,
+    arguments: &Map<String, Value>,
+) -> Result<Value, MethodError> {
+    let account = account_arguments(who, arguments, &["ids", "properties"])?;
+    let wanted = properties(arguments, &MAILBOX_PROPERTIES)?;
+    let ids = strings(arguments, "ids")?;
+    if ids.as_ref().is_some_and(|ids| ids.len() > MAX_GET) {
+        return Err(MethodError::new("requestTooLarge"));
+    }
+    // Read first: a change in between then shows as a newer state later.
+    let state = state(app, who).await?;
+    let all = app.store.mailboxes(who.scope).await?;
+    let mut list = Vec::new();
+    let mut not_found = Vec::new();
+    match ids {
+        None => list = all.iter().map(|m| only(mailbox(m), &wanted)).collect(),
+        Some(ids) => {
+            for id in ids.into_iter().collect::<BTreeSet<_>>() {
+                let wanted_id = id.parse::<MailboxId>().ok();
+                match all.iter().find(|m| Some(m.id) == wanted_id) {
+                    Some(m) => list.push(only(mailbox(m), &wanted)),
+                    None => not_found.push(id),
+                }
+            }
+        }
+    }
+    Ok(json!({"accountId": account, "state": state, "list": list, "notFound": not_found}))
+}
+
+/// The one filter there is: `{"inMailbox": id}`, or none. An id no mailbox can have
+/// matches nothing.
+fn filter(arguments: &Map<String, Value>) -> Result<Option<MailboxId>, MethodError> {
+    let Some(filter) = optional(arguments, "filter") else {
+        return Ok(None);
+    };
+    let object = filter
+        .as_object()
+        .ok_or_else(|| MethodError::arguments("filter must be an object"))?;
+    if object.keys().any(|k| k != "inMailbox") {
+        return Err(MethodError::new("unsupportedFilter"));
+    }
+    object
+        .get("inMailbox")
+        .map(|id| {
+            id.as_str()
+                .map(|id| id.parse().unwrap_or(MailboxId(0)))
+                .ok_or_else(|| MethodError::arguments("inMailbox must be an id"))
+        })
+        .transpose()
+}
+
+/// The one order there is: newest first.
+fn sort(arguments: &Map<String, Value>) -> Result<(), MethodError> {
+    let Some(sort) = optional(arguments, "sort") else {
+        return Ok(());
+    };
+    let comparators = sort
+        .as_array()
+        .ok_or_else(|| MethodError::arguments("sort must be a list"))?;
+    let newest_first = |c: &Value| {
+        c.get("property").and_then(Value::as_str) == Some("receivedAt")
+            && c.get("isAscending") == Some(&Value::Bool(false))
+    };
+    if comparators.len() > 1 || !comparators.iter().all(newest_first) {
+        return Err(MethodError::new("unsupportedSort"));
+    }
+    Ok(())
+}
+
+fn flag(arguments: &Map<String, Value>, name: &str) -> Result<bool, MethodError> {
+    optional(arguments, name).map_or(Ok(false), |v| {
+        v.as_bool()
+            .ok_or_else(|| MethodError::arguments(format!("{name} must be a boolean")))
+    })
+}
+
+async fn email_query(
+    app: &App,
+    who: &Bound,
+    arguments: &Map<String, Value>,
+) -> Result<Value, MethodError> {
+    let account = account_arguments(
+        who,
+        arguments,
+        &[
+            "filter",
+            "sort",
+            "position",
+            "anchor",
+            "anchorOffset",
+            "limit",
+            "calculateTotal",
+            "collapseThreads",
+        ],
+    )?;
+    let mailbox = filter(arguments)?;
+    sort(arguments)?;
+    if optional(arguments, "anchor").is_some() {
+        return Err(MethodError::arguments("anchor is not supported"));
+    }
+    // Every thread is one message, so collapsing changes nothing.
+    flag(arguments, "collapseThreads")?;
+    let total = flag(arguments, "calculateTotal")?;
+    let position = optional(arguments, "position").map_or(Ok(0), |v| {
+        v.as_i64()
+            .filter(|p| (-MAX_INT..=MAX_INT).contains(p))
+            .ok_or_else(|| MethodError::arguments("position must be an integer"))
+    })?;
+    let asked = optional(arguments, "limit")
+        .map(|v| {
+            v.as_u64()
+                .ok_or_else(|| MethodError::arguments("limit must be an unsigned integer"))
+        })
+        .transpose()?;
+    let limit = asked
+        .and_then(|l| u32::try_from(l).ok())
+        .map_or(MAX_QUERY, |l| l.min(MAX_QUERY));
+    let page = app
+        .store
+        .message_page(who.scope, mailbox, position, limit)
+        .await?;
+    let mut response = json!({
+        "accountId": account,
+        "queryState": page.modseq.to_string(),
+        "canCalculateChanges": false,
+        "position": page.position,
+        "ids": page.ids,
+    });
+    if let Some(object) = response.as_object_mut() {
+        if total {
+            object.insert("total".into(), page.total.into());
+        }
+        // Said when the server chose it.
+        if asked != Some(u64::from(limit)) {
+            object.insert("limit".into(), limit.into());
+        }
+    }
+    Ok(response)
+}
+
+/// The `Email` object of a stored message, with the wraps for one device only.
+fn email(record: &MessageRecord, wraps: &[ObjectWrap]) -> Value {
+    let bytes = |b: &[u8]| BASE64URL_NOPAD.encode(b);
+    let objects = [
+        record.raw.object_id,
+        record.summary.object_id,
+        record.document.object_id,
+    ];
+    let wraps: Vec<Value> = wraps
+        .iter()
+        .filter(|w| objects.contains(&w.object_id))
+        .map(|w| json!({"objectId": w.object_id, "wrap": bytes(&w.wrap)}))
+        .collect();
+    let set = |items: Vec<String>| -> Value {
+        items
+            .into_iter()
+            .map(|i| (i, Value::Bool(true)))
+            .collect::<Map<_, _>>()
+            .into()
+    };
+    json!({
+        "id": record.id,
+        "blobId": record.raw.blob_id.to_string(),
+        "threadId": record.thread_id,
+        "mailboxIds": set(record.mailbox_ids.iter().map(ToString::to_string).collect()),
+        "keywords": set(record.keywords.clone()),
+        "size": record.size,
+        "receivedAt": DateTime::from_timestamp(record.received_at.div_euclid(1000)).to_rfc3339(),
+        "deliveredTo": record.delivered_to,
+        "auth": record.auth,
+        "sealed": {
+            "raw": {
+                "objectId": record.raw.object_id,
+                "size": record.raw.sealed_size,
+            },
+            "summary": {
+                "objectId": record.summary.object_id,
+                "data": bytes(&record.summary.sealed),
+            },
+            "document": {
+                "objectId": record.document.object_id,
+                "data": bytes(&record.document.sealed),
+            },
+            "wraps": wraps,
+        },
+    })
+}
+
+async fn email_get(
+    app: &App,
+    who: &Bound,
+    arguments: &Map<String, Value>,
+) -> Result<Value, MethodError> {
+    let account = account_arguments(who, arguments, &["ids", "properties"])?;
+    let wanted = properties(arguments, &EMAIL_PROPERTIES)?;
+    // Without ids it would be every message of the account.
+    let ids = strings(arguments, "ids")?.ok_or_else(|| MethodError::new("requestTooLarge"))?;
+    if ids.len() > MAX_GET {
+        return Err(MethodError::new("requestTooLarge"));
+    }
+    let state = state(app, who).await?;
+    let mut records = Vec::new();
+    let mut not_found = Vec::new();
+    let mut seen = BTreeSet::new();
+    for id in ids {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let record = match id.parse::<EmailId>() {
+            Ok(id) => app.store.message(who.scope, id).await?,
+            Err(_) => None,
+        };
+        match record {
+            Some(record) => records.push(record),
+            None => not_found.push(id),
+        }
+    }
+    let mut wraps: BTreeMap<_, Vec<ObjectWrap>> = BTreeMap::new();
+    if wanted.contains("sealed") && !records.is_empty() {
+        let mine: Vec<KeyId> = app
+            .directory
+            .device_key_ids(who.scope, &who.device)
+            .await
+            .map_err(|e| MethodError::server(e.code()))?;
+        let objects: Vec<_> = records
+            .iter()
+            .flat_map(|r| [r.raw.object_id, r.summary.object_id, r.document.object_id])
+            .collect();
+        for wrap in app.store.wraps(who.scope, &objects, None).await? {
+            if wrap.key_id().is_ok_and(|id| mine.contains(&id)) {
+                wraps.entry(wrap.object_id).or_default().push(wrap);
+            }
+        }
+    }
+    let list: Vec<Value> = records
+        .iter()
+        .map(|r| {
+            let mine: Vec<ObjectWrap> =
+                [r.raw.object_id, r.summary.object_id, r.document.object_id]
+                    .iter()
+                    .filter_map(|o| wraps.get(o))
+                    .flatten()
+                    .cloned()
+                    .collect();
+            only(email(r, &mine), &wanted)
+        })
+        .collect();
+    Ok(json!({"accountId": account, "state": state, "list": list, "notFound": not_found}))
+}
+
+// ------------------------------------------------------------------ download
+
+/// `GET /jmap/download/{accountId}/{blobId}/{name}`: the sealed raw object. Whatever
+/// name and type are asked for, it is served as opaque bytes to be saved: the content
+/// is ciphertext, and nothing from this origin should render what a URL says.
+pub async fn download(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path((account, blob, _name)): Path<(String, String, String)>,
+) -> Result<Response, Problem> {
+    let who = bound(&app, &headers).await?;
+    let missing = || Problem::not_found("no such blob");
+    if account.parse().ok() != Some(who.scope.account) {
+        return Err(missing());
+    }
+    let blob: BlobId = blob.parse().map_err(|_| missing())?;
+    let record = app
+        .store
+        .message_by_blob(who.scope, blob)
+        .await?
+        .ok_or_else(missing)?;
+    let bytes = app
+        .blobs
+        .get(who.scope.tenant, record.raw.object_id)
+        .await?;
+    if BlobId::of(&bytes).ok() != Some(blob) {
+        return Err(Problem::internal("corrupt_blob"));
+    }
+    let mut response = Response::new(Body::from(bytes));
+    for (name, value) in [
+        (header::CONTENT_TYPE, "application/octet-stream"),
+        (header::CONTENT_DISPOSITION, "attachment"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; sandbox",
+        ),
+        (header::CACHE_CONTROL, "private, no-store"),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, HeaderValue::from_static(value));
+    }
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_i_json_is_read() {
+        assert_eq!(
+            parse_json(br#"{"a":[1,2.5,null,true,"b"]}"#),
+            Some(json!({"a": [1, 2.5, null, true, "b"]}))
+        );
+        for bad in [
+            &br#"{"a":1,"a":2}"#[..],
+            br#"[{"b":{"c":1,"c":1}}]"#,
+            b"{} {}",
+            b"{",
+            b"\"\xff\"",
+        ] {
+            assert_eq!(parse_json(bad), None);
+        }
+        assert_eq!(parse_json("[".repeat(10_000).as_bytes()), None);
+    }
+
+    #[test]
+    fn result_references_follow_pointers_and_stars() {
+        let earlier = vec![(
+            "Email/query".to_owned(),
+            json!({"ids": ["a", "b"], "list": [{"x": ["1"]}, {"x": ["2", "3"]}], "a/b": 4}),
+            "q".to_owned(),
+        )];
+        let call = |path: &str, name: &str| {
+            let arguments = json!({"#ids": {"resultOf": "q", "name": name, "path": path}});
+            let mut budget = MAX_REFERENCED;
+            resolve(
+                arguments.as_object().unwrap().clone(),
+                &earlier,
+                &mut budget,
+            )
+        };
+        for (path, want) in [
+            ("/ids", json!(["a", "b"])),
+            ("/ids/1", json!("b")),
+            ("/list/*/x", json!(["1", "2", "3"])),
+            ("/a~1b", json!(4)),
+        ] {
+            assert_eq!(call(path, "Email/query").unwrap()["ids"], want, "{path}");
+        }
+        for (path, name) in [
+            ("/missing", "Email/query"),
+            ("/ids/01", "Email/query"),
+            ("ids", "Email/query"),
+            ("/ids", "Email/get"),
+        ] {
+            assert_eq!(
+                call(path, name).unwrap_err().kind,
+                "invalidResultReference",
+                "{path} {name}"
+            );
+        }
+        let both = json!({"ids": [], "#ids": {}});
+        let mut budget = MAX_REFERENCED;
+        let e = resolve(both.as_object().unwrap().clone(), &earlier, &mut budget).unwrap_err();
+        assert_eq!(e.kind, "invalidArguments");
+        let ids = json!({"#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"}});
+        let mut budget = 9;
+        let once = resolve(ids.as_object().unwrap().clone(), &earlier, &mut budget);
+        assert!(once.is_ok() && budget == 0);
+        let e = resolve(ids.as_object().unwrap().clone(), &earlier, &mut budget).unwrap_err();
+        assert_eq!(e.kind, "requestTooLarge");
+    }
+}
