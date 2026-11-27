@@ -22,7 +22,7 @@ temporary devices.
 
 ```text
 Tenant::"did:kith:<org>"
-├ Account::"shared"            no owner; grant: each tenant admin, Mailbox and Identity manager
+├ Account::"shared"            no owner, no grants for admins (the org key signs managers)
 │  ├ Mailbox::"a…"             one per shared mailbox; id = account id; ring name = the same id
 │  └ Identity::"i…"            its sending address
 └ Account::"a<person>"         owner: the person's DID (made when first delegating)
@@ -36,8 +36,8 @@ Tenant::"did:kith:<org>"
 - An identity node id is `"i" + base32(SHA-256(address))[..26]`, so a signing browser can check which address it
   names. It is not the JMAP `IdentityId` (a per-account mailbox number in the outbound work).
 - Node ids are unique across types within a tenant (`replica.rs:470-475`).
-- Owners are set on person containers only. An owner cannot be changed in Kith today, so the shared container
-  has admin grants instead.
+- Owners are set on person containers only. An owner cannot be changed in Kith today, and by the owner's
+  decision admins get no standing rights: the org key signs each new manager of a shared mailbox.
 
 Roles are Kith's (`rights.rs:13-40`). Mailbox `viewer` reads; `editor` adds, removes and flags; `manager` also
 creates, renames, deletes, shares and submits. Identity: `send_as`, `on_behalf`, `manager`.
@@ -162,8 +162,6 @@ History rounds to epochs, towards less. A steward's client also advances the epo
 and starts a scheduled lineage every 30 days. Mail between the old and new epoch's publication goes to the old one,
 which a "none" member never gets.
 
-An admin whose rights come from the container grant gets shares the same way, naming that grant; no
-`keys.attach` is possible on a container without a ring (`replica.rs:602-604`).
 
 ### 6.3 A member's new device
 
@@ -193,8 +191,7 @@ IndexedDB, since a share is accepted once. It checks each inbound record against
 The follower applies the entry before the answer, so access ends at once; 120 s is the ceiling.
 The removed person keeps downloads and old keys.
 
-Removing an admin revokes the container grant and rekeys **every** shared mailbox they could read. Kith does not
-mark child rings due for that (G4).
+Removing an admin removes only their grants on the mailboxes they were added to (a normal removal for each).
 
 ### 6.5 Rekey due
 
