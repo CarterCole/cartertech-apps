@@ -5,6 +5,7 @@
 
 mod accounts;
 mod auth;
+mod files;
 mod hub;
 mod jmap;
 pub mod orgs;
@@ -69,6 +70,8 @@ pub struct Inner {
     outbound: Option<Arc<Outbound>>,
     /// Uploads read into memory at once.
     uploads: tokio::sync::Semaphore,
+    /// Parts of files read into memory at once.
+    parts: tokio::sync::Semaphore,
     /// One first sign-in at a time, so that an identity gets one account.
     provisioning: tokio::sync::Mutex<()>,
 }
@@ -116,6 +119,7 @@ impl App {
             samples,
             outbound,
             uploads: tokio::sync::Semaphore::new(submission::MAX_CONCURRENT_UPLOADS),
+            parts: tokio::sync::Semaphore::new(files::MAX_CONCURRENT_PARTS),
             provisioning: tokio::sync::Mutex::new(()),
         })))
     }
@@ -161,6 +165,17 @@ impl App {
             .route(
                 "/jmap/download/{account}/{blob}/{name}",
                 get(jmap::download),
+            )
+            .route("/api/files/keys", get(files::keys))
+            .route("/api/files/share", post(files::share))
+            .route("/api/files/shared/{account}/ring", post(files::ring))
+            .route(
+                "/api/files/shared/{account}/wraps",
+                post(files::activate).layer(DefaultBodyLimit::max(files::MAX_REWRAP)),
+            )
+            .route(
+                "/jmap/files/{account}/{object}/{part}",
+                get(files::download).put(files::upload),
             )
             .route("/api/{*rest}", any(unknown))
             .route("/auth/{*rest}", any(unknown))

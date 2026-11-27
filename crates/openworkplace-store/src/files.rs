@@ -255,6 +255,13 @@ pub trait FileStore: Send + Sync + 'static {
         idx: u32,
     ) -> Result<Option<FilePartRow>>;
 
+    /// The file a content object is a version of, if any is.
+    async fn file_of_content(
+        &self,
+        scope: AccountScope,
+        content: ObjectId,
+    ) -> Result<Option<FileNodeId>>;
+
     /// Make a change. Fails with [`Error::StateChanged`] or [`Error::RecipientsChanged`]
     /// if it was made from what no longer holds.
     async fn commit_files(&self, scope: AccountScope, commit: &FileCommit) -> Result<FileDone>;
@@ -938,6 +945,25 @@ impl FileStore for PgStore {
             })
         })
         .transpose()
+    }
+
+    async fn file_of_content(
+        &self,
+        scope: AccountScope,
+        content: ObjectId,
+    ) -> Result<Option<FileNodeId>> {
+        let (mut tx, keys) = self.open(scope).await?;
+        let node: Option<i64> = sqlx::query_scalar(
+            "SELECT node_id FROM file_version \
+             WHERE tenant_no = $1 AND account_no = $2 AND content_object = $3 LIMIT 1",
+        )
+        .bind(keys.tenant)
+        .bind(keys.account)
+        .bind(content.0.as_slice())
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(node.map(FileNodeId))
     }
 
     async fn commit_files(&self, scope: AccountScope, commit: &FileCommit) -> Result<FileDone> {

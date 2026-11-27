@@ -14,7 +14,7 @@ use axum::response::Json;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use kith_core::grants::{NodeRef, OpBody, Replica, SignedOp, Subject, Target};
 use openworkplace_mail::grants::{Asking, GrantError, Route, ShareUpload, SharingRequest};
-use openworkplace_store::{CrossTenant, SharedStore, Store};
+use openworkplace_store::{CrossTenant, FileStore, SharedStore, Store};
 use openworkplace_types::shared::{
     InboundRecord, identity_node, mailbox_node, person_container, shared_container,
 };
@@ -41,7 +41,7 @@ const HOUR: Duration = Duration::from_secs(60 * 60);
 pub struct Limits(Mutex<HashMap<String, (Instant, u32, usize)>>);
 
 impl Limits {
-    fn take(&self, did: &str, bytes: usize) -> Result<(), Problem> {
+    pub(super) fn take(&self, did: &str, bytes: usize) -> Result<(), Problem> {
         let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         all.retain(|_, (since, ..)| since.elapsed() < HOUR);
         let entry = all.entry(did.to_owned()).or_insert((Instant::now(), 0, 0));
@@ -95,7 +95,7 @@ fn body<T: DeserializeOwned>(bytes: &Bytes, what: &str) -> Result<T, Problem> {
     serde_json::from_slice(bytes).map_err(|_| Problem::bad_request(format!("expected {what}")))
 }
 
-fn operations(values: &[Value]) -> Result<Vec<SignedOp>, Problem> {
+pub(super) fn operations(values: &[Value]) -> Result<Vec<SignedOp>, Problem> {
     if values.len() > kith_core::grants::MAX_OPS {
         return Err(Problem::bad_request("at most 256 operations"));
     }
@@ -152,7 +152,7 @@ fn keys_of(app: &App, tenant: TenantId, did: &str) -> Result<Org, Problem> {
         .ok_or_else(|| Problem::internal("org_keys_missing"))
 }
 
-async fn own_org(app: &App, tenant: TenantId) -> Result<(Org, Replica), Problem> {
+pub(super) async fn own_org(app: &App, tenant: TenantId) -> Result<(Org, Replica), Problem> {
     let did = app.grants.org_of(tenant).await?.ok_or_else(|| {
         Problem::new(
             StatusCode::CONFLICT,
@@ -390,7 +390,7 @@ pub async fn create(
     })))
 }
 
-/// A shared mailbox named in a path: its tenant is the account's. What the caller may do
+/// A shared mailbox, or a shared folder's container, named in a path: its tenant is the account's. What the caller may do
 /// there is for the grant log to say.
 async fn mailbox(app: &App, account: &str) -> Result<AccountScope, Problem> {
     let missing = || Problem::not_found("no such shared mailbox");
@@ -400,10 +400,19 @@ async fn mailbox(app: &App, account: &str) -> Result<AccountScope, Problem> {
         Err(openworkplace_store::Error::NotFound(_)) => return Err(missing()),
         Err(e) => return Err(e.into()),
     };
-    if !app.store.account(scope).await?.shared {
+    if !(app.store.account(scope).await?.shared || is_folder(app, scope).await?) {
         return Err(missing());
     }
     Ok(scope)
+}
+
+/// Whether the account is the container of a shared folder.
+async fn is_folder(app: &App, scope: AccountScope) -> Result<bool, Problem> {
+    Ok(app
+        .store
+        .folder_share(scope.tenant, scope.account)
+        .await?
+        .is_some())
 }
 
 #[derive(Deserialize)]
@@ -423,7 +432,8 @@ pub async fn add_manager(
     let asked: NewManager = body(&bytes, "{did}")?;
     let scope = mailbox(&app, &account).await?;
     // The administrator of another tenant knows nothing of it.
-    if scope.tenant != who.scope.tenant {
+    // A shared folder is its owner's: no organisation key makes anyone its manager.
+    if scope.tenant != who.scope.tenant || is_folder(&app, scope).await? {
         return Err(Problem::not_found("no such shared mailbox"));
     }
     admin(&app, &who).await?;
@@ -539,7 +549,11 @@ pub async fn keys_status(
     Ok(if held { "waiting" } else { "lost" })
 }
 
-async fn state_of(app: &App, who: &Bound, scope: AccountScope) -> Result<Value, Problem> {
+pub(super) async fn state_of(
+    app: &App,
+    who: &Bound,
+    scope: AccountScope,
+) -> Result<Value, Problem> {
     let missing = || Problem::not_found("no such shared mailbox");
     let node = mailbox_node(scope.account);
     let asking = who.asking();
@@ -635,7 +649,7 @@ pub async fn state(
 
 /// An identity's public keys, for a client to verify for itself: its key log, signed
 /// receive-key records and device scope records.
-async fn public_keys(app: &App, scope: AccountScope) -> Result<Value, Problem> {
+pub(super) async fn public_keys(app: &App, scope: AccountScope) -> Result<Value, Problem> {
     let keys = app.directory.identity_keys(scope).await?;
     let mut scopes = Vec::new();
     for device in keys.state.devices.keys() {
@@ -697,6 +711,9 @@ pub async fn directory(
                 break;
             }
         }
+    }
+    if !sharer && who.access == Access::All {
+        sharer = !app.store.file_tree(who.scope).await?.shares.is_empty();
     }
     if !sharer {
         return Err(Problem::forbidden(
@@ -762,31 +779,43 @@ async fn newest_scope(app: &App, did: &str, device: &str) -> Result<Option<Value
 
 // ------------------------------------------------------------------ shares
 
-/// The shared mailboxes this session may read, with their scopes.
+/// The shared mailboxes and shared folders this session may read, with their scopes:
+/// those a grant names the identity on, and the folders it shares itself.
 pub async fn readable(app: &App, who: &Bound) -> Result<Vec<AccountScope>, Problem> {
     let asking = who.asking();
-    let mut out = Vec::new();
+    let mut named = Vec::new();
     for (tenant, node) in app.grants.naming(&who.did).await? {
         if node.kind != "Mailbox" {
             continue;
         }
-        let Ok(account) = node.id.parse::<AccountId>() else {
-            continue;
-        };
-        let scope = AccountScope { tenant, account };
+        if let Ok(account) = node.id.parse::<AccountId>() {
+            named.push(AccountScope { tenant, account });
+        }
+    }
+    // An owner holds no grant on what is theirs.
+    for share in app.store.file_tree(who.scope).await?.shares {
+        named.push(AccountScope {
+            tenant: who.scope.tenant,
+            account: share.container,
+        });
+    }
+    let mut out = Vec::new();
+    for scope in named {
+        let node = mailbox_node(scope.account);
         if app
             .grants
-            .allows(tenant, &asking, "Mailbox.get", &Target::Node(&node))
+            .allows(scope.tenant, &asking, "Mailbox.get", &Target::Node(&node))
             .await
         {
             match app.store.account(scope).await {
-                Ok(a) if a.shared => out.push(scope),
+                Ok(a) if a.shared || is_folder(app, scope).await? => out.push(scope),
                 Ok(_) | Err(openworkplace_store::Error::NotFound(_)) => {}
                 Err(e) => return Err(e.into()),
             }
         }
     }
     out.sort_by_key(|s| s.account);
+    out.dedup_by_key(|s| s.account);
     Ok(out)
 }
 
@@ -863,15 +892,24 @@ pub async fn pending(State(app): State<App>, headers: HeaderMap) -> Result<Json<
             .await
             .contains("Mailbox.mayShare");
         let shares = app.store.ring_shares(scope).await?;
-        let readers: Vec<(String, String)> = replica
+        let mut readers: Vec<(String, Option<String>)> = replica
             .grants_on(&node)
             .filter(|g| g.rights.contains("Mailbox.mayReadItems") && g.cond.holds(3, at))
             .filter_map(|g| match &g.subject {
-                Subject::Did { did } => Some((did.clone(), g.version.clone())),
+                Subject::Did { did } => Some((did.clone(), Some(g.version.clone()))),
                 Subject::Set { .. } => None,
             })
             .filter(|(did, _)| steward || *did == who.did)
             .collect();
+        // The owner of a shared folder reads it by no grant: their own other devices.
+        if app
+            .store
+            .folder_share(scope.tenant, scope.account)
+            .await?
+            .is_some_and(|s| s.owner_did == who.did)
+        {
+            readers.push((who.did.clone(), None));
+        }
         for (did, version) in readers {
             let Some(state) = app.grants.key_state(&did) else {
                 continue;
@@ -1133,7 +1171,10 @@ pub async fn grant_log(
     let named = !replica.naming(&Subject::did(who.did.clone())).is_empty();
     // A session limited to some containers still needs the log to check its keys.
     let admin = tenant == who.scope.tenant && is_admin(&app, tenant, &who.did).await?;
-    if !(named || admin) {
+    let owns = replica
+        .nodes()
+        .any(|n| n.owner.as_deref() == Some(who.did.as_str()));
+    if !(named || owns || admin) {
         return Err(missing());
     }
     let entries = app
