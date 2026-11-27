@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use axum::body::{Body, to_bytes};
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use data_encoding::BASE64URL_NOPAD;
@@ -24,6 +24,8 @@ use super::accounts::{self, Seen};
 use super::session::{self, Bound, bound};
 use super::{App, MAX_BODY, Problem, same_origin, sha256};
 use super::{shared, submission};
+use crate::web::Client;
+use crate::web::limits::{Class, Who};
 
 /// RFC 8620.
 const CORE: &str = "urn:ietf:params:jmap:core";
@@ -341,6 +343,7 @@ fn request(value: Value) -> Option<Request> {
 /// `POST /jmap/api`.
 pub async fn api(
     State(app): State<App>,
+    Extension(client): Extension<Client>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Json<Value>, Problem> {
@@ -383,6 +386,14 @@ pub async fn api(
     }
     if asked.calls.len() > MAX_CALLS {
         return Err(limit("maxCallsInRequest"));
+    }
+    // What sends mail counts against the client too.
+    for call in &asked.calls {
+        if call.name == "EmailSubmission/set" && call.arguments.contains_key("create") {
+            app.limiter
+                .take(Class::Send, Who::Client(client.0))
+                .map_err(Problem::too_many)?;
+        }
     }
     let seen = accounts::all(&app, &who).await?;
     let mut responses: Vec<(String, Value, String)> = Vec::new();

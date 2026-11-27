@@ -58,6 +58,11 @@ const TABLES: [(&str, &str); 25] = [
     ("identity_node", "SELECT, INSERT"),
 ];
 
+/// Tables of the server itself, which hold nothing of any tenant, and the runtime role's
+/// privileges on them.
+const SERVER_TABLES: [(&str, &str); 1] =
+    [("signup_invitation", "SELECT, INSERT, UPDATE (used_at)")];
+
 /// The record of applied migrations, which the runtime role reads and nothing more.
 const HISTORY: &str = "_sqlx_migrations";
 
@@ -128,7 +133,8 @@ async fn grant(owner: &mut PgConnection, role: &str) -> Result<()> {
         "GRANT USAGE ON SCHEMA {} TO {role}",
         quoted(&schema)
     )];
-    for (table, privileges) in TABLES.into_iter().chain([(HISTORY, "SELECT")]) {
+    let tables = TABLES.into_iter().chain(SERVER_TABLES);
+    for (table, privileges) in tables.chain([(HISTORY, "SELECT")]) {
         statements.push(format!("REVOKE ALL ON TABLE {table} FROM {role}"));
         statements.push(format!("GRANT {privileges} ON TABLE {table} TO {role}"));
     }

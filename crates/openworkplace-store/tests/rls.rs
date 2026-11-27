@@ -317,7 +317,7 @@ async fn every_table_of_tenant_data_forces_row_level_security() {
            ARRAY(SELECT p.polname::text FROM pg_policy p WHERE p.polrelid = c.oid \
                  AND 0 = ANY (p.polroles)) AS public_policies \
          FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p') \
-         AND c.relname <> '_sqlx_migrations'",
+         AND c.relname NOT IN ('_sqlx_migrations', 'signup_invitation')",
     )
     .fetch_all(&mut c)
     .await
@@ -335,6 +335,15 @@ async fn every_table_of_tenant_data_forces_row_level_security() {
         names.insert(name);
     }
     assert_eq!(names, TABLES.iter().map(|t| (*t).to_owned()).collect());
+    // The one table left out is the server's own: nothing in it is a tenant's.
+    let tenanted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_attribute WHERE attrelid = 'signup_invitation'::regclass \
+         AND attname IN ('tenant_no', 'account_no')",
+    )
+    .fetch_one(&mut c)
+    .await
+    .unwrap();
+    assert_eq!(tenanted, 0);
     db.drop().await;
 }
 

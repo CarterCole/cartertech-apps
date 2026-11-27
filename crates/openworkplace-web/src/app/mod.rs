@@ -128,6 +128,7 @@ fn signin_error(query: &str) -> Option<String> {
     let why = match code {
         "state_mismatch" => "it was not started in this browser, or took over 10 minutes",
         "no_account" => "no account exists for this identity; ask your administrator",
+        "rate_limited" => "there were too many sign-ins; wait a few minutes",
         "wrong_issuer" | "refused_by_hub" | "token_exchange" | "invalid_id_token" => {
             "the identity service's answer was not accepted"
         }

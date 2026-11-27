@@ -22,6 +22,7 @@ use super::jmap::{
 };
 use super::session::{Bound, bound};
 use super::{App, Problem, same_origin};
+use crate::web::limits::Class;
 
 /// Uploads the server reads at once.
 pub const MAX_CONCURRENT_UPLOADS: usize = 4;
@@ -111,6 +112,7 @@ pub async fn upload(
 ) -> Result<Response, Problem> {
     same_origin(&headers, &app.public)?;
     let who = bound(&app, &headers).await?;
+    app.count(Class::Upload, who.scope.account)?;
     let missing = || Problem::not_found("no such upload endpoint");
     let account: Option<AccountId> = account.parse().ok();
     let seen = accounts::all(&app, &who).await?;
@@ -571,6 +573,12 @@ pub async fn set(
     let mut created = Map::new();
     let mut not_created = Map::new();
     for (key, value) in create {
+        // Each is one send, counted against whoever is signed in.
+        if app.count(Class::Send, who.scope.account).is_err() {
+            let error = json!({"type": "rateLimit", "description": "too many messages; wait"});
+            not_created.insert(key, error);
+            continue;
+        }
         let sent = match request(&value) {
             Ok(request) if one.own => outbound.submit(one.scope, &request).await.map_err(refusal),
             Ok(request) => outbound

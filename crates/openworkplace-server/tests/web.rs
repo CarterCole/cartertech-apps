@@ -15,6 +15,7 @@
 #[path = "../../openworkplace-store/tests/support/mod.rs"]
 mod support;
 
+mod hardening;
 mod shared;
 
 use std::collections::BTreeMap;
@@ -76,6 +77,13 @@ impl Server {
 
     /// With or without the outbound key, which is what offers submission.
     async fn start_with(trial: bool, outbound: bool) -> Option<Server> {
+        // Open sign-up, so that a test can make people without invitations.
+        let open = [("OPENWORKPLACE_SIGNUP", "open")];
+        Server::start_env(trial, outbound, &open).await
+    }
+
+    /// With further settings; sign-up is as the server chooses unless they say.
+    async fn start_env(trial: bool, outbound: bool, settings: &[(&str, &str)]) -> Option<Server> {
         let db = Scratch::migrated("web").await?;
         let dir = std::env::temp_dir().join(format!("ow-web-{}", db.name));
         std::fs::create_dir_all(dir.join("web")).unwrap();
@@ -112,6 +120,7 @@ impl Server {
         if outbound {
             command.env("OPENWORKPLACE_OUTBOUND_KEY_FILE", path("outbound-key"));
         }
+        command.envs(settings.iter().copied());
         let mut child = command.spawn().unwrap();
         let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
         let mut seen = Vec::new();
@@ -379,7 +388,10 @@ fn assertion(passkey: &LocalSigner, origin: &str, message: &str) -> Value {
 
 impl Person {
     async fn sign_up(server: &Server) -> Person {
-        let mut browser = Browser::new(server);
+        Person::sign_up_with(server, Browser::new(server)).await
+    }
+
+    async fn sign_up_with(server: &Server, mut browser: Browser) -> Person {
         let passkey = LocalSigner::generate(KeyType::P256);
         let recovery = LocalSigner::generate(KeyType::P256);
         let begun = browser.post("/v1/signup", &json!({})).await.ok();
@@ -713,9 +725,10 @@ async fn a_new_person_signs_in_adds_the_browser_and_reads_sealed_mail() {
     let discovery = anyone.get("/.well-known/openid-configuration").await.ok();
     assert_eq!(discovery["issuer"], server.origin.as_str());
     // The hub's operator and registry routes are not served.
-    // The path falls to the client's files like any other the app does not know.
-    let admin = anyone.get("/v1/admin/stats").await;
-    assert_eq!(admin.text(), "<p>the client</p>");
+    anyone
+        .get("/v1/admin/stats")
+        .await
+        .refused(404, "not_found");
 
     // Sign up, sign in, and be given an account and an address.
     let mut ada = Person::sign_up(&server).await;

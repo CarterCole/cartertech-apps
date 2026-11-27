@@ -17,6 +17,7 @@ use reqwest::Url;
 use zeroize::Zeroizing;
 
 use crate::error::Error;
+use crate::web::limits::Limits;
 use crate::{hub, outbound};
 
 const DATABASE_URL: &str = "OPENWORKPLACE_DATABASE_URL";
@@ -35,6 +36,9 @@ const WEB_DIR: &str = "OPENWORKPLACE_WEB_DIR";
 const HUB_DATA_DIR: &str = "OPENWORKPLACE_HUB_DATA_DIR";
 const TRIAL: &str = "OPENWORKPLACE_TRIAL";
 const TRIAL_DOMAIN: &str = "OPENWORKPLACE_TRIAL_DOMAIN";
+const APP_LIMITS: &str = "OPENWORKPLACE_APP_LIMITS";
+const BEHIND_PROXY: &str = "OPENWORKPLACE_APP_BEHIND_PROXY";
+const SIGNUP: &str = "OPENWORKPLACE_SIGNUP";
 
 /// A source of settings: the process environment, or a map in tests.
 pub struct Env(HashMap<String, String>);
@@ -203,16 +207,20 @@ impl Env {
             .ok_or_else(|| bad(format!("{MAX_AGE} must be 1 to 86400 seconds")))
     }
 
+    /// The origin browsers use.
+    pub fn public_url(&self) -> Result<PublicUrl, Error> {
+        PublicUrl::parse(self.get(PUBLIC_URL).unwrap_or("http://localhost:8080")).ok_or_else(|| {
+            bad(format!(
+                "{PUBLIC_URL} must be an http or https origin, such as \
+                 https://mail.example.com, with no path, query or credentials"
+            ))
+        })
+    }
+
     /// The web listener and the app on it.
     pub fn web(&self) -> Result<WebConfig, Error> {
         let listen = self.address(APP_LISTEN, "127.0.0.1:8080")?;
-        let public = PublicUrl::parse(self.get(PUBLIC_URL).unwrap_or("http://localhost:8080"))
-            .ok_or_else(|| {
-                bad(format!(
-                    "{PUBLIC_URL} must be an http or https origin, such as \
-                         https://mail.example.com, with no path, query or credentials"
-                ))
-            })?;
+        let public = self.public_url()?;
         let insecure = self.flag(APP_INSECURE)?;
         if !is_loopback(listen) && !public.is_https() && !insecure {
             return Err(bad(format!(
@@ -249,7 +257,19 @@ impl Env {
         } else {
             None
         };
+        let signup = match self.get(SIGNUP) {
+            // Anyone may try the server out; otherwise only whom the operator invites.
+            None if trial.is_some() => Signup::Open,
+            None | Some("invite") => Signup::Invite,
+            Some("open") => Signup::Open,
+            Some(_) => return Err(bad(format!("{SIGNUP} must be open or invite"))),
+        };
+        let limits = Limits::parse(self.get(APP_LIMITS).unwrap_or(""))
+            .map_err(|e| bad(format!("{APP_LIMITS}: {e}")))?;
         Ok(WebConfig {
+            behind_proxy: self.flag(BEHIND_PROXY)?,
+            signup,
+            limits,
             listen,
             public,
             files: self.get(WEB_DIR).map(PathBuf::from),
@@ -328,7 +348,6 @@ impl PublicUrl {
     }
 
     /// `scheme://host[:port]`, with no slash at the end, as browsers write an origin.
-    #[cfg_attr(not(feature = "embedded-hub"), allow(dead_code))]
     pub fn origin(&self) -> &str {
         &self.0
     }
@@ -337,6 +356,15 @@ impl PublicUrl {
     pub fn is_https(&self) -> bool {
         self.0.starts_with("https://")
     }
+}
+
+/// Who may make an identity on the embedded hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signup {
+    /// Anyone who reaches it.
+    Open,
+    /// Whoever holds an unused invitation.
+    Invite,
 }
 
 /// The web listener and the app on it.
@@ -354,6 +382,13 @@ pub struct WebConfig {
     pub hub_data: Option<PathBuf>,
     /// In trial mode, the domain a first sign-in gets an address on.
     pub trial: Option<String>,
+    /// Whether every request comes from one reverse proxy, which names the client last
+    /// in `X-Forwarded-For`.
+    pub behind_proxy: bool,
+    /// Who may sign up.
+    pub signup: Signup,
+    /// How often, how many and how long.
+    pub limits: Limits,
 }
 
 /// How senders are authenticated.

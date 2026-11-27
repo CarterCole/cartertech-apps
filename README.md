@@ -182,8 +182,13 @@ Build with the hub: `cargo build -p openworkplace-server --features embedded-hub
 | `OPENWORKPLACE_TRIAL`, `OPENWORKPLACE_TRIAL_DOMAIN` | `true`: a first sign-in makes an account and an address on the domain (`openworkplace.test`). |
 | `OPENWORKPLACE_HTTP_LISTEN` | A further loopback listener for `/livez` and `/readyz` only (none). |
 
-Without trial mode an administrator binds an account to the identity (`identity bind`
-with its key log) before it can sign in.
+| `OPENWORKPLACE_SIGNUP` | Who may sign up on the hub: `open` or `invite` (`open` in trial mode, otherwise `invite`). |
+| `OPENWORKPLACE_APP_BEHIND_PROXY` | `true` behind one reverse proxy, which names the client last in `X-Forwarded-For`. |
+| `OPENWORKPLACE_APP_LIMITS` | Changes to the rate, connection and time limits ([defaults](docs/design.md#web-listener-limits)). |
+
+Without trial mode a person signs up with an invitation (`openworkplace invite create`,
+which prints a link that works once), and an administrator then binds an account to the
+identity (`identity bind` with its key log, from `GET /v1/kel/DID`) before it can sign in.
 
 ## Sending mail
 

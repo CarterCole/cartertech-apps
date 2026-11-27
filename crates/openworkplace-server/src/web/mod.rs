@@ -4,13 +4,17 @@
 
 #[cfg(feature = "embedded-hub")]
 pub mod app;
+pub mod limits;
+pub mod listen;
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::get;
 use openworkplace_store::{CrossTenant, PgStore};
@@ -19,6 +23,7 @@ use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::config::WebConfig;
+use limits::{Class, Limiter, Who};
 
 /// How long a readiness probe waits for the database.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -125,7 +130,7 @@ async fn file(files: Option<PathBuf>, request: Request) -> Response {
 }
 
 /// Add the headers every response of the app carries, keeping what a handler set.
-fn secure(headers: &mut HeaderMap, https: bool) {
+pub fn secure(headers: &mut HeaderMap, https: bool) {
     let mut add = |name: HeaderName, value: &'static str| {
         headers
             .entry(name)
@@ -162,32 +167,123 @@ fn own(routes: Router, files: Option<PathBuf>, https: bool) -> Router {
         ))
 }
 
+/// What the guard in front of every route works with.
+#[derive(Clone)]
+struct Guard {
+    limiter: Limiter,
+    behind_proxy: bool,
+}
+
+/// Who a request came from, for the limits further in.
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(feature = "embedded-hub"), allow(dead_code))]
+pub struct Client(pub IpAddr);
+
+/// A refusal as problem details (RFC 9457), outside the app's own routes.
+pub fn refusal(status: StatusCode, code: &str, detail: &str) -> Response {
+    let body = serde_json::json!({
+        "type": "about:blank", "status": status.as_u16(), "code": code, "detail": detail,
+    });
+    let headers = [
+        (header::CONTENT_TYPE, "application/problem+json"),
+        (header::CACHE_CONTROL, "no-store"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ];
+    (status, headers, body.to_string()).into_response()
+}
+
+/// The refusal of a request that is one too many, to be tried again after `wait`.
+pub fn too_many(wait: Duration) -> Response {
+    let mut response = refusal(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        "too many requests; wait and try again",
+    );
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, retry_after(wait));
+    response
+}
+
+/// Whole seconds, rounded up.
+pub fn retry_after(wait: Duration) -> HeaderValue {
+    HeaderValue::from(wait.as_millis().div_ceil(1000).max(1) as u64)
+}
+
+/// Count the request against its client, and give it so long.
+async fn guard(State(guard): State<Guard>, mut request: Request, next: Next) -> Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |c| c.0.ip());
+    let client = limits::client_address(request.headers(), peer, guard.behind_proxy);
+    let path = request.uri().path();
+    let classes = [
+        Some(Class::Request),
+        limits::class_of(request.method(), path),
+    ];
+    for class in classes.into_iter().flatten() {
+        if let Err(wait) = guard.limiter.take(class, Who::Client(client)) {
+            return too_many(wait);
+        }
+    }
+    let time = if path.starts_with("/jmap/upload/") {
+        guard.limiter.limits.upload_timeout
+    } else {
+        guard.limiter.limits.request_timeout
+    };
+    request.extensions_mut().insert(Client(client));
+    tokio::time::timeout(time, next.run(request))
+        .await
+        .unwrap_or_else(|_| {
+            let mut response = refusal(
+                StatusCode::REQUEST_TIMEOUT,
+                "request_timeout",
+                "the request took too long",
+            );
+            // What is left of its body is not read.
+            response
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            response
+        })
+}
+
 /// Everything the web listener answers. With an app, paths of the hub go to the hub,
 /// whose responses are passed on as they are.
 pub fn router(
     config: &WebConfig,
     health: Health,
+    limiter: Limiter,
     #[cfg(feature = "embedded-hub")] app: Option<app::App>,
 ) -> Router {
+    let guarded = |router: Router| {
+        let with = Guard {
+            limiter,
+            behind_proxy: config.behind_proxy,
+        };
+        router.layer(axum::middleware::from_fn_with_state(with, guard))
+    };
     let routes = health_router(health);
     let https = config.public.is_https();
     #[cfg(feature = "embedded-hub")]
     if let Some(app) = app {
-        let hub = app.hub_router();
+        let front = app.front();
         let ours = own(routes.merge(app.routes()), config.files.clone(), https);
-        return Router::new().fallback(move |request: Request| {
-            let to = if app::is_hub_path(request.uri().path()) {
-                hub.clone()
-            } else {
-                ours.clone()
-            };
+        return guarded(Router::new().fallback(move |request: Request| {
+            let (front, ours) = (front.clone(), ours.clone());
             async move {
-                let Ok(response) = to.oneshot(request).await;
-                response
+                match app::hub_route(request.method(), request.uri().path()) {
+                    Some(route) => front.serve(route, request).await,
+                    None => {
+                        let Ok(response) = ours.oneshot(request).await;
+                        response
+                    }
+                }
             }
-        });
+        }));
     }
-    own(routes, config.files.clone(), https)
+    guarded(own(routes, config.files.clone(), https))
 }
 
 #[cfg(test)]

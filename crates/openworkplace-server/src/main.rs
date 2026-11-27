@@ -74,6 +74,12 @@ Settings come from the environment:
   OPENWORKPLACE_HUB_DATA_DIR        data of the embedded Kith hub, which turns on sign-in
                                     and the mail API (builds with feature embedded-hub)
   OPENWORKPLACE_TRIAL               true: a first sign-in makes an account and address
+  OPENWORKPLACE_SIGNUP              open or invite: who may sign up on the embedded hub
+                                    (open in trial mode, otherwise invite)
+  OPENWORKPLACE_APP_BEHIND_PROXY    true behind one reverse proxy, which names the client
+                                    last in X-Forwarded-For
+  OPENWORKPLACE_APP_LIMITS          changes to the web limits, as 'signin=60/600,
+                                    connections=512' (docs/design.md)
   OPENWORKPLACE_TRIAL_DOMAIN        the domain of those addresses (openworkplace.test)
   OPENWORKPLACE_HTTP_LISTEN         a further loopback listener for health alone (none)
   OPENWORKPLACE_SWEEP_INTERVAL_SECS how often abandoned blobs are removed (3600)
@@ -122,6 +128,9 @@ enum Command {
     /// Accounts.
     #[command(subcommand)]
     Account(AccountCommand),
+    /// Invitations to sign up on the embedded hub.
+    #[command(subcommand)]
+    Invite(InviteCommand),
     /// A tenant's organisation: who administers sharing, and who holds its keys.
     #[command(subcommand)]
     Org(OrgCommand),
@@ -158,6 +167,16 @@ enum Command {
 enum TenantCommand {
     /// Create a tenant and print its id.
     Create,
+}
+
+#[derive(Subcommand)]
+enum InviteCommand {
+    /// Print a link that lets one person sign up, once.
+    Create {
+        /// How many days it can be used.
+        #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u16).range(1..=90))]
+        days: u16,
+    },
 }
 
 #[derive(Subcommand)]
@@ -380,6 +399,9 @@ async fn run(command: Command, env: &Env) -> Result<ExitCode, Error> {
         Command::Migrate => admin::migrate(env, &mut out).await?,
         Command::Serve => serve::run(env).await?,
         Command::Tenant(TenantCommand::Create) => admin::create_tenant(env, &mut out).await?,
+        Command::Invite(InviteCommand::Create { days }) => {
+            admin::create_invitation(env, days, &mut out).await?;
+        }
         Command::Account(AccountCommand::Create { tenant }) => {
             admin::create_account(env, tenant, &mut out).await?;
         }
@@ -487,6 +509,7 @@ mod tests {
             vec!["migrate"],
             vec!["serve"],
             vec!["tenant", "create"],
+            vec!["invite", "create", "--days", "3"],
             vec!["org", "admin", "--account", &account],
             vec![
                 "org",

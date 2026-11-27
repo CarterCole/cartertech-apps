@@ -374,9 +374,9 @@ The server side of M1b. The HTTP API is in [web-api.md](web-api.md).
 
 | Part | How |
 |---|---|
-| Listener | `OPENWORKPLACE_APP_LISTEN` serves health, files and, with the hub, the app. Beyond loopback it needs an https `OPENWORKPLACE_PUBLIC_URL` or `OPENWORKPLACE_APP_ALLOW_INSECURE_PUBLIC=true`. It speaks plain HTTP; TLS is a proxy's. |
+| Listener | `OPENWORKPLACE_APP_LISTEN` serves health, files and, with the hub, the app. Beyond loopback it needs an https `OPENWORKPLACE_PUBLIC_URL` or `OPENWORKPLACE_APP_ALLOW_INSECURE_PUBLIC=true`. It speaks plain HTTP/1.1; TLS is a proxy's. [Limits](#web-listener-limits). |
 | Headers | A strict CSP and the usual headers on the app's own responses. Hub responses pass unchanged, with the hub's per-page policy. |
-| Hub | `kith-hub` behind the feature `embedded-hub`, in the same process, called without a socket for the token, JWKS and key logs. Its data (SQLite, signing keys, logs) is a directory made with mode 0700. Only sign-up, sign-in, key log and join routes are served. |
+| Hub | `kith-hub` behind the feature `embedded-hub`, in the same process, called without a socket for the token, JWKS and key logs. Its data (SQLite, signing keys, logs) is a directory made with mode 0700. Only the routes in [What the hub exposes](#what-the-hub-exposes) are served. |
 | Sign-in | Code flow with PKCE; the sign-in's `state`, `nonce` and verifier are derived from a secret in a short-lived cookie. ID tokens are EdDSA, checked against the JWKS. |
 | Sessions | Rows in `web_session` under row-level security, 12 hours, found by `TENANT.SECRET`; only the secret's hash is stored. Binding to a device replaces the secret. |
 | Mail routes | Every request checks that the bound device is still in the key log (seen within half of `OPENWORKPLACE_KEY_LOG_MAX_AGE_SECS`), and returns wraps only for receive keys that device signed. |
@@ -386,12 +386,73 @@ The server side of M1b. The HTTP API is in [web-api.md](web-api.md).
 A database writer could forge a session row and read what the database holds anyway
 (metadata and ciphertext); it still cannot open mail or add a recipient key.
 
-Not built: limits on sign-ins, sessions and sample messages per account; request header
-timeouts and connection limits on the web listener; `/readyz` runs the isolation check for
-whoever can reach the listener; the hub accepts `PUT /v1/kel` from anyone (logs prove
-themselves, but they take disk); the hub's limits count a proxy as one client; an account
-removed from the hub keeps its session until it expires if its log stays; no JMAP push,
-`/changes`, or `Email/set`.
+Not built: `/readyz` runs the isolation check for whoever can reach the listener (within
+the request limit); an account removed from the hub keeps its session until it expires if
+its log stays; no JMAP push, `/changes`, or `Email/set`.
+
+### Web listener limits
+
+`OPENWORKPLACE_APP_LIMITS` changes them, as `name=count/seconds` for a quota (`0`: off) and
+`name=number` otherwise, separated by commas. A quota allows that many at once and refills
+evenly; over it the answer is `429` `rate_limited` with `Retry-After`. A client is an IPv4
+address or an IPv6 /64.
+
+| Counted | Per client (name, default) | Per account (name, default) |
+|---|---|---|
+| Every request | `requests` 1200/60 | |
+| Starting or finishing a sign-in (`/auth/…`, the hub's passkey sign-in) | `signin` 60/600 | `account-signin` 30/600 |
+| Starting a sign-up, checking its recovery key, opening an invitation | `signup` 30/3600 | |
+| Reading and binding the session | `session` 300/60 | `account-session` 120/60 |
+| Publishing a key log | `keylog` 60/3600 | |
+| Uploads | `upload` 600/3600 | `account-upload` 200/3600 |
+| Messages sent (`EmailSubmission/set`), besides the [recipient limits](#envelope) | `send` 600/3600 | `account-send` 120/3600 |
+| Sample messages | `sample` 60/3600 | `account-sample` 20/3600 |
+
+| Limit | Name, default | Then |
+|---|---|---|
+| Sessions of an account at once | `sessions-per-account` 20 | the oldest ends |
+| Connections in all | `connections` 512 | `503`, closed |
+| Connections per client (not behind a proxy) | `connections-per-client` 64 | `503`, closed |
+| The head of a request, and an idle connection | `header-seconds` 15 | closed |
+| One request, its body included | `request-seconds` 60 | `408`, closed |
+| One upload | `upload-seconds` 600 | `408`, closed |
+| A connection's age, after which it takes no further request | `connection-seconds` 900 | closed |
+
+Behind a reverse proxy set `OPENWORKPLACE_APP_BEHIND_PROXY=true`: the client is then the
+last `X-Forwarded-For` entry, which that proxy appends, for these limits and the hub's. Set
+it only when every request comes through the proxy, or a client names itself.
+
+Counts live in the process: they start again with it, and two servers count apart. At most
+50,000 are kept; past that some are forgotten. The hub's own limits apply besides (sign-up
+5 an hour, sign-in 20 a minute, per address). Clients behind one address translator share
+its quotas. A response a client reads slowly is bounded only by the connection's age and
+the upload time after it.
+
+### Who may sign up
+
+`OPENWORKPLACE_SIGNUP` is `open` or `invite`; unset, it is `open` in trial mode and
+`invite` otherwise. With `invite`, `openworkplace invite create` (`--days`, 7, at most 90)
+prints a link. Opening it gives the browser a cookie that the hub's sign-up page and steps
+require; the step that makes the identity uses the invitation up, so one link makes one
+identity. Only the code's hash is stored (table `signup_invitation`, the server's, under no
+tenant). An invitation makes an identity, not an account: outside trial mode an
+administrator still binds the account (`identity bind`). There is no list or withdrawal
+yet; delete the row, or let it expire.
+
+### What the hub exposes
+
+Of the embedded hub only the routes its pages and the web client use are passed on:
+discovery and keys, sign-up, passkey sign-in and sign-out, the account page and its TOTP
+set-up, key logs, joining a device, signing in with a phone, and the proof-of-work the
+sign-up page sends. Every other path of the hub answers `404`: among them its token
+endpoint (the server calls it in process), client registration, terminal enrolment,
+challenge and token routes, profiles, grants, blocks and the operator's API. So the Kith
+command line cannot sign in or enrol against this hub.
+
+`PUT /v1/kel/{did}` is passed on only for an identity the hub already holds a log of (to
+publish a revocation or a new device) or that an account here is bound to. A log made
+elsewhere therefore reaches the hub after `identity bind`, not before. Someone who has an
+identity can still grow its log, within the request limit and the hub's size limit.
 
 ## Outbound mail
 

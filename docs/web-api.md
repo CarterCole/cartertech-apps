@@ -32,6 +32,7 @@ on the same origin.
 |---|---|---|
 | `ow_session` (`__Host-ow_session` over https) | `/auth/callback`, `/api/session/device` | `HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`; `Secure` over https |
 | `ow_login` | `/auth/login` (cleared by `/auth/callback`) | `HttpOnly; SameSite=Lax; Path=/auth; Max-Age=600`; `Secure` over https |
+| `ow_invite` | `/invite/{code}` | `HttpOnly; SameSite=Lax; Path=/; Max-Age=3600`; `Secure` over https |
 | `kith_session` | the hub, at sign-in | the hub's own: `HttpOnly; SameSite=Lax; Path=/` |
 
 A session lasts 12 hours from sign-in. Binding it to a device changes its value, not its
@@ -73,6 +74,10 @@ Every refusal outside a JMAP method response is `application/problem+json`:
 | 409 | `no_recipient_key` | The sample cannot be sealed: no valid receive key. |
 | 409 | `no_address` | The account has no delivery address. |
 | 413 | `too_large` | An upload over `maxSizeUpload`. |
+| 403 | `invitation_required` | Sign-up without an open invitation. |
+| 403 | `unknown_identity` | A key log of an identity nobody here knows. |
+| 408 | `request_timeout` | The request took too long. |
+| 429 | `rate_limited` | Too many of these from this client or account; `Retry-After` says when. A sign-in redirects to `/?signin_error=rate_limited`. A send over the account's rate is a `rateLimit` set error. |
 | 429 | `too_many_uploads` | The server is reading as many uploads as it takes at once; retry. |
 | 500 | `server_error` | Failed here. |
 | | | Shared mailboxes and delegation have [their own codes](#errors-of-these-routes). |
@@ -914,7 +919,8 @@ allowed), administrator-held org keys, hubs other than the embedded one, `Email/
 `OPENWORKPLACE_WEB_DIR` is served at `/`. A path without a `.` in its last segment that
 names no file gets `index.html`. These paths are taken and cannot be files or client
 routes: `/auth/`, `/api/`, `/jmap/`, `/.well-known/`, `/livez`, `/readyz`, and the hub's
-`/oauth/`, `/join/`, `/enroll/`, `/handoff/`, `/v1/…`, `/whoami`, `/login`, `/signup`.
+`/oauth/`, `/join/`, `/enroll/`, `/handoff/`, `/v1/…`, `/whoami`, `/login`, `/signup`,
+`/invite/`.
 
 Every file and API response carries:
 
@@ -938,9 +944,16 @@ loads. The hub's pages carry the hub's own policy.
 
 ## The hub's routes served
 
-Only sign-up, sign-in, the account page, key logs and device joining are served:
-`/.well-known/openid-configuration`, `/.well-known/oauth-authorization-server`,
-`/.well-known/jwks.json`, `/oauth/…`, `/signup`, `/login`, `/whoami`, `/join/…`,
-`/enroll/…`, `/handoff/…`, `/v1/{signup,join,enroll,handoff,kel,profile,whoami,auth,account,work}`.
-The hub's admin, directory, contact, domain, grant and policy routes are not. Sign-up is
-limited to 5 attempts per client address an hour.
+Only what the hub's pages and the client use:
+
+| Method | Paths |
+|---|---|
+| `GET` | `/.well-known/openid-configuration`, `/.well-known/oauth-authorization-server`, `/.well-known/jwks.json`, `/signup`, `/login`, `/whoami`, `/oauth/authorize`, `/oauth/logout`, `/oauth/consent`, `/join/{id}` (and `/qr.svg`), `/handoff/{id}` (and `/qr.svg`), `/v1/join/{id}`, `/v1/handoff/{id}`, `/v1/kel/{did}`, `/v1/work/{did}` |
+| `POST` | `/whoami`, `/oauth/login`, `/oauth/consent`, `/v1/signup`, `/v1/signup/check`, `/v1/signup/{id}/key`, `/v1/signup/{id}/sig`, `/v1/work`, `/v1/join`, `/v1/join/invite`, `/v1/join/{id}/{claim,device,approve,pop}`, `/v1/handoff`, `/v1/handoff/{id}/{approve,deny,finish}`, `/v1/account/totp`, `/v1/account/totp/confirm` |
+| `PUT` | `/v1/kel/{did}`, of an identity the hub holds or an account is bound to; else `403` `unknown_identity` |
+
+Everything else under the hub's paths is `404` `not_found`. Sign-up is limited to 5
+attempts per client address an hour by the hub, besides the
+[server's limits](design.md#web-listener-limits). Where sign-up is by invitation,
+`GET /signup` and the `POST /v1/signup…` calls need the cookie that `GET /invite/{code}`
+sets, else `403` (`invitation_required`).

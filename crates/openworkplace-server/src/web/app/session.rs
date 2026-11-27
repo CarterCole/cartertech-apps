@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use super::{App, Problem, random, same_origin, sha256};
 use crate::config::PublicUrl;
 use crate::error::Error;
+use crate::web::limits::Class;
 
 /// How long a session lasts, however much it is used.
 pub const LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
@@ -79,6 +80,10 @@ pub async fn open(app: &App, scope: AccountScope, did: &str) -> Result<HeaderVal
     app.store
         .create_session(scope, &hash, did, LIFETIME)
         .await?;
+    let keep = app.limiter.limits.sessions_per_account;
+    if keep > 0 {
+        app.store.trim_sessions(scope, keep).await?;
+    }
     set_cookie(&app.public, &value, LIFETIME.as_secs())
 }
 
@@ -205,6 +210,7 @@ pub async fn status(State(app): State<App>, headers: HeaderMap) -> Result<Json<V
 pub async fn nonce(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>, Problem> {
     same_origin(&headers, &app.public)?;
     let s = current(&app, &headers).await?;
+    app.count(Class::Session, s.scope.account)?;
     let nonce = random()?;
     app.store
         .set_session_nonce(s.scope.tenant, &s.hash, &nonce, NONCE_LIFETIME)
@@ -239,6 +245,7 @@ pub async fn bind_device(
 ) -> Result<Response, Problem> {
     same_origin(&headers, &app.public)?;
     let s = current(&app, &headers).await?;
+    app.count(Class::Session, s.scope.account)?;
     let asked: Binding = body(&bytes, "{deviceId, signature}")?;
     // Used up by this attempt, whatever comes of it.
     let nonce = app
