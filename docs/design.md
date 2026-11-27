@@ -232,6 +232,9 @@ server has no setting for them yet.
 |---|---|---|
 | Connections in all | 100 | `421 4.3.2`, closed |
 | Connections per client (IPv4 address or IPv6 /64) | 10 | `421 4.7.0`, closed |
+| Connections per network (IPv4 /24 or IPv6 /48) | 30 | `421 4.7.0`, closed |
+| New connections per client | 60 at once, then 60 a minute | `421 4.7.0`, closed |
+| New connections per network | 240 at once, then 240 a minute | `421 4.7.0`, closed |
 | A whole command line, however slowly typed (RFC 5321 section 4.5.3.2.7) | 5 min | `421 4.4.2`, closed |
 | TLS handshake | 60 s | closed |
 | Session age, after which no further command is taken | 1 h | `421 4.4.2`, closed |
@@ -240,11 +243,17 @@ server has no setting for them yet.
 | DATA rate, in each 60 s window on its own | 500 octets/s | `421 4.4.2`, closed |
 | Messages in memory | 16 | `451 4.3.2` at DATA |
 | Of those, per client | 4 | `451 4.7.0` at DATA |
+| Of those, per network | 8 | `451 4.7.0` at DATA |
 | Recipients per transaction | 100 | `452 4.5.3` |
 | `RCPT` commands per session | 1000 | `421 4.7.0`, closed |
 | Unknown recipients per session | 5 | `421 4.7.0`, closed |
 | Refused commands (`5xx`) per session | 20 | `421 4.7.0`, closed |
 | Commands other than `RCPT` and `QUIT` since the start or the last accepted message | 100 | `421 4.7.0`, closed |
+
+A refused connection costs nothing of the rate. Rates are counted in the process, for at
+most 20,000 clients and as many networks; past that some are forgotten. Behind something
+that hides the sender's address (a proxy, or Docker's port forwarding on some systems) all
+senders count as one client.
 
 ## Kith dependency
 
@@ -639,11 +648,11 @@ position.
   ([Shared mailboxes](#shared-mailboxes-and-send-as)).
 - **No spam filtering.** The Docker image has no health check yet (the
   image has no shell, and the server needs a `healthcheck` command).
-- **SMTP abuse.** Enough addresses can still fill the connections or message slots: four
-  clients sending just above the minimum rate hold all 16 slots for up to 10 minutes, and
-  ten clients can hold all 100 connections for up to an hour. Not built: limits per /24 or
-  /48, a connection-rate bucket, shorter timeouts under load, a greeting delay, and
-  per-hour limits across sessions.
+- **SMTP abuse.** Enough networks can still fill the connections or message slots: two
+  /24s or /48s sending just above the minimum rate hold all 16 message slots for up to 10
+  minutes, and four can hold all 100 connections for up to an hour. Not built: shorter
+  timeouts under load, a greeting delay, per-hour limits on messages across sessions, and
+  settings for these figures.
 - **TLS** is opportunistic only: no MTA-STS or DANE publication is served, no implicit-TLS
   or submission ports, one certificate for every name.
 - **Tenant isolation** is not yet tested behind a real transaction pooler (PgBouncer must

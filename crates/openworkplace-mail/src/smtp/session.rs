@@ -409,10 +409,7 @@ async fn dialogue<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     }
                     // Held to the end of delivery. Each refusal ends the transaction;
                     // the client retries later.
-                    let own = shared
-                        .messages_per_client
-                        .take(peer, config.max_messages_per_ip);
-                    let Some(own) = own else {
+                    let Some(own) = shared.message_places(peer) else {
                         let text = "Too many messages at once from your network, try again later";
                         c.reply(&Reply::new(451, "4.7.0", text)).await?;
                         continue;
