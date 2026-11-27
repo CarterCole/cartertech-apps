@@ -282,7 +282,6 @@ Known limits:
   from the same server.
 - No offline use (the manifest only makes the app installable), no translation, tested in
   Chrome only. The module is about 2.5 MB (0.96 MB gzipped); the server does not compress.
-- The Docker image with the web client has not been built yet.
 
 ## Web app and JMAP
 
@@ -335,6 +334,6 @@ push, `/changes` or `/set`.
 
 M1a is done: `scripts/smoke.sh` passes, and the Docker image receives and reads mail.
 
-M1b is built: `scripts/web-smoke.mjs` passes against the server run from source. Its
-condition also names the Docker image, which has not been rebuilt with the web client, so
-that part is open.
+M1b is done: `scripts/web-smoke.mjs` passes against the server run from source and against
+the Compose stack's Docker image (`WEB_SMOKE_URL=http://localhost:8080 WEB_SMOKE_SMTP=2525
+node scripts/web-smoke.mjs`).

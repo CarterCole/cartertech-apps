@@ -506,9 +506,17 @@ async function checkBlocked(page) {
 async function main() {
   const tmp = mkdtempSync(join(tmpdir(), "openworkplace-web-smoke."));
   cleanups.push(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
-  const built = build();
-  const shot = resolve(process.env.WEB_SMOKE_SHOT ?? join(built.target, "web-smoke/web-message.png"));
-  const app = await server(tmp, built);
+  // WEB_SMOKE_URL (with WEB_SMOKE_SMTP) tests a server already running, such as the
+  // Compose trial, instead of building and starting one.
+  const external = process.env.WEB_SMOKE_URL;
+  if (external) assert.ok(process.env.WEB_SMOKE_SMTP, "WEB_SMOKE_SMTP names its SMTP port");
+  const built = external ? undefined : build();
+  const shot = resolve(
+    process.env.WEB_SMOKE_SHOT ?? join(built?.target ?? tmp, "web-smoke/web-message.png"),
+  );
+  const app = external
+    ? { origin: new URL(external).origin, smtp: Number(process.env.WEB_SMOKE_SMTP), log: () => "(external server)" }
+    : await server(tmp, built);
   const chrome = await browser(tmp);
   const { page, seen } = chrome;
   try {

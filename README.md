@@ -24,7 +24,7 @@ notes follow.
   adding the browser as a device, and reading mail that is decrypted and sanitized in the
   browser (Rust compiled to WebAssembly), with remote content listed and never loaded. It
   reads only: no compose. The API is in [docs/web-api.md](docs/web-api.md).
-- A Docker image.
+- A Docker image (about 46 MB) with the web client.
 
 Design: [docs/design.md](docs/design.md). Requirements and decisions:
 [docs/requirements.md](docs/requirements.md).
