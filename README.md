@@ -23,7 +23,11 @@ notes follow.
 - A web app: the Kith hub embedded on the app's origin (passkey sign-up), sign-in,
   adding the browser as a device, and reading mail that is decrypted and sanitized in the
   browser (Rust compiled to WebAssembly), with remote content listed and never loaded. It
-  reads only: no compose. The API is in [docs/web-api.md](docs/web-api.md).
+  reads only: there is no compose screen yet. The API is in
+  [docs/web-api.md](docs/web-api.md).
+- Sending, on the server side: JMAP upload and `EmailSubmission`, a Postgres queue with
+  retries and bounces, DKIM (RSA and Ed25519), a sealed Sent copy, and three
+  [mail modes](#sending-mail). The default, `sandbox`, sends nothing off the machine.
 - A Docker image (about 46 MB) with the web client.
 
 Design: [docs/design.md](docs/design.md). Requirements and decisions:
@@ -166,6 +170,46 @@ Build with the hub: `cargo build -p openworkplace-server --features embedded-hub
 
 Without trial mode an administrator binds an account to the identity (`identity bind`
 with its key log) before it can sign in.
+
+## Sending mail
+
+The server sends once it has an outbound secret, which encrypts queued messages and DKIM
+private keys and is never stored in the database (Compose makes it):
+
+```bash
+openworkplace outbound-key new FILE    # then set OPENWORKPLACE_OUTBOUND_KEY_FILE
+```
+
+`OPENWORKPLACE_MAIL_MODE` chooses what leaves the machine. Recipients on this server are
+always delivered locally, sealed to their devices.
+
+| Mode | Mail for other servers |
+|---|---|
+| `sandbox` (default) | Nothing leaves. It is recorded as captured, and the sender sees that. |
+| `relay` | All to one smart host over verified TLS. |
+| `direct` | MX lookup and SMTP to each destination, STARTTLS when offered. Needs outbound port 25, a matching PTR record and DKIM keys. |
+
+| Setting | Meaning |
+|---|---|
+| `OPENWORKPLACE_RELAY_HOST`, `_PORT` | The smart host (port 587, or 465 with implicit TLS). |
+| `OPENWORKPLACE_RELAY_TLS` | `starttls` (default) or `implicit`. TLS is always required and the certificate verified. |
+| `OPENWORKPLACE_RELAY_CA_FILE` | PEM authorities trusted besides the public ones. |
+| `OPENWORKPLACE_RELAY_USERNAME_FILE`, `_PASSWORD_FILE` | `AUTH PLAIN` account; both or neither. |
+| `OPENWORKPLACE_OUTBOUND_REQUIRE_TLS` | `true`: `direct` never sends in cleartext. |
+| `OPENWORKPLACE_OUTBOUND_RECIPIENTS_PER_HOUR`, `_PER_DAY` | Per account (100, 500). |
+| `OPENWORKPLACE_OUTBOUND_MAX_SIZE` | Largest message in octets (37748736, 36 MiB). |
+
+DKIM keys are made per domain and published with the other records (trial mode makes the
+trial domain's at start):
+
+```bash
+openworkplace dkim generate --tenant TENANT example.com
+openworkplace dns records example.com     # with the database settings, includes the keys
+```
+
+A relay may sign for you; `direct` refuses to send for a domain without keys. Losing the
+outbound secret loses queued mail and the DKIM keys. Limits of this version are in
+[docs/design.md](docs/design.md#outbound-mail).
 
 ## TLS and limits
 

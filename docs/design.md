@@ -27,6 +27,7 @@ mailboxes through Kith grants, outbound mail).
 | `openworkplace-dns` | record generator, ownership proof, setup check against a resolver trait | no (resolver), records yes |
 | `openworkplace-store` | Postgres rows, blob store (directory or S3), change log | no |
 | `openworkplace-mail` | SMTP receive and STARTTLS, parse, authenticate, verify recipient keys, seal, store | no |
+| `openworkplace-outbound` | Submission checks, the queue's workers, SMTP client, MX, DKIM, bounces | no |
 | `openworkplace-server` | the `openworkplace` binary: HTTP API, SMTP listener, admin CLI | no |
 | `openworkplace-web` | The web client (Leptos): sign in, add the browser as a device, read mail | yes |
 
@@ -125,8 +126,10 @@ exist. The few things done without a tenant are the trait `CrossTenant`:
 | Blob sweep | `openworkplace_claim_abandoned_objects(age, n)` | tenant and object id of abandoned reservations, which it marks; at most 1000 |
 | Creating a tenant | an insert under the new tenant's own name | nothing |
 | Web sign-in: whose is this identity | `openworkplace_identity_accounts(did)` | for that exact identity: tenant, account, binding tag; at most 16 |
+| Queue workers: who has something to do | `openworkplace_outbound_work(n)` | tenant ids only, in random order; at most 1000 |
+| DKIM signing and DNS records | `openworkplace_dkim_keys(domain)` | for that exact domain: slot, public key, sealed private key |
 
-The five functions are `SECURITY DEFINER`, owned by the migrating role, with
+These functions (migrations `0003` to `0005`) are `SECURITY DEFINER`, owned by the migrating role, with
 `search_path = pg_catalog, pg_temp`, bodies bound to their tables when created, and no
 `EXECUTE` for `PUBLIC`. `FORCE` binds their owner too, so that role alone has extra
 policies: read `tenant`, `account`, `account_identity`, `address` and `object`, and move an
@@ -160,7 +163,7 @@ table with a `tenant_no` does not force row-level security, or the schema is beh
 ### What it does not protect against
 
 The runtime role chooses the setting. A compromised server process, or SQL injection,
-can name any tenant it knows, call the five functions, and so reach every tenant's rows
+can name any tenant it knows, call these functions, and so reach every tenant's rows
 within the role's privileges. Unique indexes span tenants, so the role can learn that an
 address is taken. Role attributes and policies are what is checked, not the text of
 `tenant_isolation`.
@@ -245,7 +248,7 @@ it too.
 
 Known limits of this slice: device keys are stored in IndexedDB as bytes rather than
 non-extractable WebCrypto keys; a new browser sees only mail that arrives after it joins;
-no compose, no offline replica, one hub. More under "Web client".
+no compose screen, no offline replica, one hub. More under "Web client".
 
 ## Web client
 
@@ -306,7 +309,97 @@ timeouts and connection limits on the web listener; `/readyz` runs the isolation
 whoever can reach the listener; the hub accepts `PUT /v1/kel` from anyone (logs prove
 themselves, but they take disk); the hub's limits count a proxy as one client; an account
 removed from the hub keeps its session until it expires if its log stays; no JMAP upload,
-push, `/changes` or `/set`.
+push, `/changes`, or `Email/set`.
+
+## Outbound mail
+
+The server side of sending (`mail.md` sections 5, 6 and 9; decisions D5 to D11, D15,
+D18 to D21 and D24). The compose screen is not built. The API is in
+[web-api.md](web-api.md#sending-mail).
+
+### What is sealed
+
+Outbound mail is not end-to-end encrypted: SMTP needs the server to read it. The server
+holds it in plaintext only in memory.
+
+| Kept | Form | How long |
+|---|---|---|
+| Upload | XChaCha20-Poly1305 under the key in `OPENWORKPLACE_OUTBOUND_KEY_FILE` | until submitted, at most 1 h |
+| Queued message (`Bcc` stripped) | same | until every recipient is final, then deleted in that transaction |
+| Its header section, for bounces | same | until no report is owed; a bounce that cannot be filed is given up after a day |
+| Remote reply texts | same (a peer may quote the message) | with the submission, 30 days after it is queued once finished |
+| DKIM private keys | same | until removed |
+| Sent copy and bounces | sealed to the account's devices, by the ingest path | as any mail |
+| Readable | envelope sender and recipients, sizes, times, states, reply codes, hosts, TLS state | with the submission |
+
+Each ciphertext is bound to its purpose, tenant, account and row. Deleted rows persist in
+Postgres's dead tuples and WAL until vacuumed and recycled, as ciphertext; someone with
+those **and** the outbound key can recover them. A compromised server reads all outbound
+mail, and with the key signs for every hosted domain.
+
+### Envelope
+
+`MailService::may_send_as(account, address)` is the one decision on who may send as what:
+the account's own delivery addresses, with `+tag`. Shared mailboxes and send-as replace
+its ownership test with a grant check. `From` is parsed strictly (one plain mailbox, so no
+receiver can read another author); `MAIL FROM` is the author (D9, personal stream);
+`Bcc` and server-only fields are removed; recipients are checked addresses, so nothing a
+client sends can add to a command line or header. Limits: 36 MiB (D24), 100 recipients per
+message, 100 per hour and 500 per day per account, counted under the account's row lock.
+
+A submission commits in one transaction: the sealed Sent copy, the queue rows and the
+removal of the upload, so a repeated request sends nothing twice.
+
+### Queue
+
+One row per recipient (D15). A worker claims the due recipients of one submission and
+domain (all domains in relay mode) with `FOR UPDATE SKIP LOCKED` and a 20-minute lease;
+tenants are served in random order, eight batches at once. Three lost leases freeze a
+delivery. Retries after an answer: 2, 5, 10, 15, 30 min, 1 h, 2 h, then every 4 h;
+unreachable: 5, 15, 30 min, 1 h, 2 h, then 4 h; both within a fifth either way. Delay
+reports at 4 and 24 hours, expiry (`4.4.7`) after 5 days. A crash after the peer's final
+reply and before it is recorded sends again (RFC 1047). Bounces (RFC 3464 in
+`multipart/report`, D19) are filed straight into the sender's mailbox, never sent.
+
+Tables `upload`, `submission`, `delivery` and `dkim_key` force row-level security like the
+others.
+
+### Delivery and modes
+
+Recipients on a hosted domain are delivered through the ingest path in every mode, sealed
+to their devices; an unknown one fails. For other domains:
+
+| Mode (`OPENWORKPLACE_MAIL_MODE`) | What happens |
+|---|---|
+| `sandbox` (default, D21) | Recorded as `captured`, with the DKIM selectors it was signed with. No DNS lookup, no connection. |
+| `relay` | STARTTLS or implicit TLS, always, with a verified certificate; `AUTH PLAIN` inside TLS only. A refused sign-in or TLS failure waits and never bounces. |
+| `direct` | MX by RFC 5321 section 5.1 (implicit MX, null MX, aliases followed); loopback, private and reserved addresses are never contacted; STARTTLS when offered, the certificate checked and the outcome recorded; one cleartext retry after a failed handshake unless `OPENWORKPLACE_OUTBOUND_REQUIRE_TLS`. |
+
+### DKIM
+
+`rsa-sha256` (2048 bits, signed with ring) and `ed25519-sha256`, `relaxed/relaxed`, the
+header set and oversigning of `mail.md` section 5.5, `t=` and a 7-day `x=`, slots
+`openworkplace-r1` and `-e1`, signed at each attempt. Destinations under `yahoodns.net`
+get RSA only (D8). Keys are made by `dkim generate`, or at start for the trial domain, and
+published by `dns records`. A domain's selectors have one owner; the lookup by domain
+crosses tenants because trial accounts, each a tenant, share one domain.
+
+### Not built
+
+- **TLS policy:** no MTA-STS, DANE, REQUIRETLS or TLS reports on sending (D10).
+  Opportunistic delivery can be stripped to cleartext by an active attacker.
+- **Direct mode:** IPv4 only; no per-destination concurrency, backoff or pause; no
+  connection reuse; no `mail doctor` preflight; no check that the domain's DNS records are
+  published before sending (the report's rule for hosted tenants).
+- **Domains:** ownership is not verified; whoever runs the admin commands assigns
+  addresses and keys. No key rotation into the second slots.
+- **Submission:** no ports 465 or 587 (D18), no `Email/set`, drafts, delayed send,
+  `/query`, `/changes` or push; no SMTPUTF8 addresses or header text.
+- **Reports:** incoming bounces from other servers arrive as ordinary mail and are not
+  matched to submissions; no DMARC or TLS aggregate reports (D20), forwarding or ARC (D6).
+- **Abuse:** the limits count recipients only; no domain warm-up, suspension or
+  authentication-rejection handling.
+- The Sent copy's thread is its own; local recipients see authentication results `none`.
 
 ## Known gaps in the first slice
 
@@ -316,7 +409,7 @@ push, `/changes` or `/set`.
   them); one hub, no witnesses, and logs are fetched only when mail or a command needs
   them. The binding key cannot be rotated.
 - **Grants, hub charters and DPoP** are not enforced by the server yet.
-- **No outbound mail or spam filtering.** The Docker image has no health check yet (the
+- **No spam filtering.** The Docker image has no health check yet (the
   image has no shell, and the server needs a `healthcheck` command).
 - **SMTP abuse.** Enough addresses can still fill the connections or message slots: four
   clients sending just above the minimum rate hold all 16 slots for up to 10 minutes, and
@@ -333,6 +426,10 @@ push, `/changes` or `/set`.
 ## Status
 
 M1a is done: `scripts/smoke.sh` passes, and the Docker image receives and reads mail.
+
+The server side of outbound mail (see "Outbound mail") is built and tested against a fake
+SMTP server on loopback; it has not delivered to a real one. Shared mailboxes (the rest of
+M1c) are not built.
 
 M1b is done: `scripts/web-smoke.mjs` passes against the server run from source and against
 the Compose stack's Docker image (`WEB_SMOKE_URL=http://localhost:8080 WEB_SMOKE_SMTP=2525

@@ -46,6 +46,9 @@ pub enum Error {
     /// An ownership token or domain key is not usable.
     #[error(transparent)]
     Token(#[from] openworkplace_dns::TokenError),
+    /// DKIM keys cannot be made or used.
+    #[error(transparent)]
+    Dkim(#[from] openworkplace_outbound::dkim::DkimError),
     /// The DNS resolver could not be set up.
     #[error("cannot set up the DNS resolver")]
     Resolver,
@@ -81,6 +84,7 @@ impl Error {
             Error::Domain(e) => e.code(),
             Error::DnsConfig(e) => e.code(),
             Error::Token(e) => e.code(),
+            Error::Dkim(e) => e.code(),
             Error::Resolver => "resolver.setup",
             #[cfg(feature = "embedded-hub")]
             Error::Hub(_) => "hub",

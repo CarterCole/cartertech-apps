@@ -30,7 +30,8 @@ use uuid::Uuid;
 
 use crate::{
     Change, ChangeKind, ChangeOp, Committed, CrossTenant, Error, IdentityAccount, MessageQuery,
-    NewMessage, Page, Result, Route, Store, StoredIdentity, StoredReceiveKey, WebSession,
+    NewDkimKey, NewMessage, Page, Result, Route, Store, StoredIdentity, StoredReceiveKey,
+    WebSession,
 };
 
 /// The Postgres store.
@@ -44,9 +45,9 @@ type Tx = Transaction<'static, Postgres>;
 
 /// An account's keys inside the database.
 #[derive(Debug, Clone, Copy)]
-struct Keys {
-    tenant: i32,
-    account: i64,
+pub(crate) struct Keys {
+    pub(crate) tenant: i32,
+    pub(crate) account: i64,
 }
 
 fn object_id(bytes: Vec<u8>) -> Result<ObjectId> {
@@ -55,11 +56,11 @@ fn object_id(bytes: Vec<u8>) -> Result<ObjectId> {
         .map_err(|_| Error::Invalid("stored object id"))
 }
 
-fn unsigned(n: i64) -> Result<u64> {
+pub(crate) fn unsigned(n: i64) -> Result<u64> {
     u64::try_from(n).map_err(|_| Error::Invalid("stored number"))
 }
 
-fn signed(n: u64) -> Result<i64> {
+pub(crate) fn signed(n: u64) -> Result<i64> {
     i64::try_from(n).map_err(|_| Error::Invalid("number"))
 }
 
@@ -131,7 +132,7 @@ async fn list_mailboxes(tx: &mut PgConnection, keys: Keys) -> Result<Vec<Mailbox
 }
 
 /// Advance the account's change counter, locking its row until the transaction ends.
-async fn bump(tx: &mut PgConnection, keys: Keys) -> Result<i64> {
+pub(crate) async fn bump(tx: &mut PgConnection, keys: Keys) -> Result<i64> {
     Ok(sqlx::query_scalar(
         "UPDATE account SET modseq = modseq + 1 WHERE tenant_no = $1 AND no = $2 RETURNING modseq",
     )
@@ -141,7 +142,7 @@ async fn bump(tx: &mut PgConnection, keys: Keys) -> Result<i64> {
     .await?)
 }
 
-async fn log(
+pub(crate) async fn log(
     tx: &mut PgConnection,
     keys: Keys,
     modseq: i64,
@@ -292,7 +293,7 @@ impl PgStore {
 
     /// Begin a transaction that sees `tenant` and nothing else. The setting ends with
     /// the transaction. `SET` takes no parameter; a UUID's text cannot leave the quotes.
-    async fn begin(&self, tenant: TenantId) -> Result<Tx> {
+    pub(crate) async fn begin(&self, tenant: TenantId) -> Result<Tx> {
         let begin = format!(
             "BEGIN; SET LOCAL openworkplace.tenant = '{}'",
             Uuid::from_bytes(tenant.0)
@@ -302,7 +303,7 @@ impl PgStore {
 
     /// [`PgStore::begin`], and the account's row numbers. Fails for an account that is
     /// not the tenant's.
-    async fn open(&self, scope: AccountScope) -> Result<(Tx, Keys)> {
+    pub(crate) async fn open(&self, scope: AccountScope) -> Result<(Tx, Keys)> {
         let mut tx = self.begin(scope.tenant).await?;
         let keys = keys(&mut tx, scope.account).await?;
         Ok((tx, keys))
@@ -328,7 +329,7 @@ impl PgStore {
         rows.iter().map(|row| record(scope.account, row)).collect()
     }
 
-    async fn commit_one(
+    pub(crate) async fn commit_one(
         tx: &mut PgConnection,
         keys: Keys,
         modseq: i64,
@@ -530,6 +531,34 @@ impl CrossTenant for PgStore {
                         account: AccountId(row.try_get::<Uuid, _>("account")?.into_bytes()),
                     },
                     binding: row.try_get("binding")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn outbound_work(&self, limit: u32) -> Result<Vec<TenantId>> {
+        let found: Vec<Uuid> =
+            sqlx::query_scalar("SELECT tenant FROM openworkplace_outbound_work($1)")
+                .bind(i32::try_from(limit).unwrap_or(i32::MAX))
+                .fetch_all(&self.pool)
+                .await?;
+        Ok(found
+            .into_iter()
+            .map(|t| TenantId(t.into_bytes()))
+            .collect())
+    }
+
+    async fn dkim_keys(&self, domain: &str) -> Result<Vec<NewDkimKey>> {
+        sqlx::query("SELECT slot, public_key, private FROM openworkplace_dkim_keys($1)")
+            .bind(domain.to_ascii_lowercase())
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(NewDkimKey {
+                    slot: row.try_get("slot")?,
+                    public_key: row.try_get("public_key")?,
+                    private: row.try_get("private")?,
                 })
             })
             .collect()
@@ -1157,6 +1186,7 @@ impl Store for PgStore {
                         "email" => ChangeKind::Email,
                         "mailbox" => ChangeKind::Mailbox,
                         "recipient-key" => ChangeKind::RecipientKey,
+                        "submission" => ChangeKind::Submission,
                         _ => return Err(Error::Invalid("stored change")),
                     },
                     object: row.try_get("object")?,

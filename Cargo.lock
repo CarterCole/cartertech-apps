@@ -3417,6 +3417,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "openworkplace-outbound"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chacha20poly1305",
+ "data-encoding",
+ "getrandom 0.2.17",
+ "kith-core",
+ "mail-auth",
+ "mail-parser",
+ "openworkplace-dns",
+ "openworkplace-mail",
+ "openworkplace-store",
+ "openworkplace-types",
+ "rcgen",
+ "ring",
+ "rsa",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "webpki-roots",
+ "zeroize",
+]
+
+[[package]]
 name = "openworkplace-sanitizer"
 version = "0.1.0"
 dependencies = [
@@ -3443,6 +3471,7 @@ dependencies = [
  "mail-parser",
  "openworkplace-dns",
  "openworkplace-mail",
+ "openworkplace-outbound",
  "openworkplace-sanitizer",
  "openworkplace-store",
  "openworkplace-types",

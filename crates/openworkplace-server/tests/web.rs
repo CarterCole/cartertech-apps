@@ -20,6 +20,7 @@ use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use data_encoding::BASE64URL_NOPAD;
@@ -42,6 +43,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 const SEALED: &str = "https://apps.cartercole.net/ns/jmap/sealed";
 const CORE: &str = "urn:ietf:params:jmap:core";
+const SUBMISSION: &str = "https://apps.cartercole.net/ns/jmap/sealed/submission";
+const CANARY: &str = "zebraquartz7319canary";
 
 // ------------------------------------------------------------------ the server
 
@@ -51,6 +54,8 @@ struct Server {
     dir: PathBuf,
     origin: String,
     smtp: SocketAddr,
+    /// What it logged after it started listening.
+    log: Arc<Mutex<Vec<String>>>,
 }
 
 impl Drop for Server {
@@ -64,6 +69,11 @@ impl Drop for Server {
 impl Server {
     /// A migrated database and a server on it, or `None` without a test database.
     async fn start(trial: bool) -> Option<Server> {
+        Server::start_with(trial, true).await
+    }
+
+    /// With or without the outbound key, which is what offers submission.
+    async fn start_with(trial: bool, outbound: bool) -> Option<Server> {
         let db = Scratch::migrated("web").await?;
         let dir = std::env::temp_dir().join(format!("ow-web-{}", db.name));
         std::fs::create_dir_all(dir.join("web")).unwrap();
@@ -78,7 +88,9 @@ impl Server {
             .port();
         let origin = format!("http://localhost:{port}");
         let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_openworkplace"))
+        std::fs::write(dir.join("outbound-key"), "cd".repeat(32)).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_openworkplace"));
+        command
             .arg("serve")
             .env_clear()
             .env("OPENWORKPLACE_DATABASE_URL_FILE", path("database-url"))
@@ -93,9 +105,12 @@ impl Server {
             .env("OPENWORKPLACE_TRIAL", trial.to_string())
             // A revocation is seen within half of this.
             .env("OPENWORKPLACE_KEY_LOG_MAX_AGE_SECS", "2")
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .env("RUST_LOG", "debug")
+            .stderr(Stdio::piped());
+        if outbound {
+            command.env("OPENWORKPLACE_OUTBOUND_KEY_FILE", path("outbound-key"));
+        }
+        let mut child = command.spawn().unwrap();
         let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
         let mut seen = Vec::new();
         let smtp = loop {
@@ -109,13 +124,18 @@ impl Server {
             seen.push(line);
         };
         // Keep reading, so the server never blocks on a full pipe.
-        std::thread::spawn(move || log.for_each(drop));
+        let kept = Arc::new(Mutex::new(seen));
+        let keeping = kept.clone();
+        std::thread::spawn(move || {
+            log.for_each(|line| keeping.lock().unwrap().extend(line.ok()));
+        });
         Some(Server {
             child,
             db: Some(db),
             dir,
             origin,
             smtp,
+            log: kept,
         })
     }
 
@@ -1306,5 +1326,348 @@ async fn without_trial_mode_a_sign_in_makes_no_account_and_gives_no_sample() {
     assert_eq!(done.header("location"), "/?signin_error=no_account");
     assert!(!browser.cookies.contains_key("ow_session"));
     assert_eq!(server.sql("DELETE FROM account").await, 0);
+    server.stop().await;
+}
+
+// ------------------------------------------------------------------ sending
+
+/// A signed-in person with a bound device, and their account and address.
+async fn member(server: &Server) -> (Person, Device, String, String) {
+    let mut person = Person::sign_up(server).await;
+    let mut browser = person.browser.clone();
+    person.sign_in(&mut browser).await;
+    person.browser = browser;
+    let device = enrol(&mut person).await;
+    let session = person.browser.get("/api/session").await.ok();
+    let account = session["accountId"].as_str().unwrap().to_owned();
+    let address = session["address"].as_str().unwrap().to_owned();
+    (person, device, account, address)
+}
+
+async fn upload(browser: &mut Browser, account: &str, message: &str) -> Reply {
+    let origin = browser.origin.clone();
+    browser
+        .send(
+            Method::POST,
+            &format!("/jmap/upload/{account}/"),
+            &[
+                ("content-type", "message/rfc822"),
+                ("x-openworkplace-request", "1"),
+                ("origin", &origin),
+            ],
+            Some(message.as_bytes().to_vec()),
+        )
+        .await
+}
+
+/// A JMAP request that uses submission.
+async fn submission(browser: &mut Browser, calls: Value) -> Value {
+    browser
+        .post(
+            "/jmap/api",
+            &json!({"using": [CORE, SEALED, SUBMISSION], "createdIds": {}, "methodCalls": calls}),
+        )
+        .await
+        .ok()
+}
+
+/// Submit an uploaded message; the method's response.
+async fn submit(browser: &mut Browser, account: &str, identity: &Value, blob: &Value) -> Value {
+    let create = json!({"accountId": account, "create": {"c1": {
+        "identityId": identity, "blobId": blob,
+    }}});
+    let reply = submission(browser, json!([["EmailSubmission/set", create, "s"]])).await;
+    let response = reply["methodResponses"][0].clone();
+    assert_eq!(response[0], "EmailSubmission/set", "{response}");
+    if let Some(id) = response[1]["created"]["c1"]["id"].as_str() {
+        assert_eq!(reply["createdIds"]["c1"], id);
+    }
+    response[1].clone()
+}
+
+/// Poll until the queue is done with every recipient.
+async fn settled(browser: &mut Browser, account: &str, id: &Value) -> Value {
+    for _ in 0..300 {
+        let get = json!({"accountId": account, "ids": [id]});
+        let reply = submission(browser, json!([["EmailSubmission/get", get, "g"]])).await;
+        let found = reply["methodResponses"][0][1]["list"][0].clone();
+        let queued = found["deliveryStatus"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|d| d["delivered"] == "queued");
+        if !queued {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the submission stayed queued");
+}
+
+async fn mailbox_of(browser: &mut Browser, account: &str, role: &str) -> Value {
+    let responses = browser
+        .jmap(json!([["Mailbox/get", {"accountId": account, "ids": null}, "m"]]))
+        .await;
+    responses[0][1]["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == role)
+        .unwrap()["id"]
+        .clone()
+}
+
+/// Download and decrypt an email's raw message.
+async fn read(browser: &mut Browser, device: &Device, account: &str, email: &Value) -> String {
+    let blob = email["blobId"].as_str().unwrap();
+    let raw = browser
+        .get(&format!("/jmap/download/{account}/{blob}/m"))
+        .await;
+    assert_eq!(raw.status, 200);
+    open(device, account.parse().unwrap(), email, &raw.body).2
+}
+
+#[tokio::test]
+async fn a_person_sends_mail_which_the_sandbox_keeps_here() {
+    let Some(server) = Server::start(true).await else {
+        return;
+    };
+    let (mut ada, ada_device, a, ada_address) = member(&server).await;
+    let (mut bob, bob_device, b, bob_address) = member(&server).await;
+
+    // What the session offers.
+    let session = ada.browser.get("/.well-known/jmap").await.ok();
+    let own = &session["accounts"][&a];
+    assert_eq!(own["isReadOnly"], false);
+    let offered = &own["accountCapabilities"][SUBMISSION];
+    assert_eq!(offered["mailMode"], "sandbox");
+    assert_eq!(offered["maxRecipients"], 100);
+    assert_eq!(session["primaryAccounts"][SUBMISSION], a.as_str());
+    assert_eq!(session["capabilities"][CORE]["maxSizeUpload"], 36 << 20);
+
+    let reply = submission(
+        &mut ada.browser,
+        json!([["Identity/get", {"accountId": a, "ids": null}, "i"]]),
+    )
+    .await;
+    let identity = reply["methodResponses"][0][1]["list"][0].clone();
+    assert_eq!(identity["email"], ada_address.as_str());
+    let identity = identity["id"].clone();
+    // Without the capability in `using`, the method is not there.
+    let responses = ada
+        .browser
+        .jmap(json!([["Identity/get", {"accountId": a}, "i"]]))
+        .await;
+    assert_eq!(responses[0][1]["type"], "unknownMethod");
+
+    let message = format!(
+        "From: Ada {CANARY} <{ada_address}>\r\nTo: outside@remote.example\r\n\
+         Bcc: {bob_address}\r\nSubject: sending {CANARY}\r\n\
+         In-Reply-To: <earlier@remote.example>\r\n\r\nHello {CANARY}.\r\n"
+    );
+
+    // The upload has the same checks as every other change.
+    let url = format!("/jmap/upload/{a}/");
+    let origin = server.origin.clone();
+    let header = ("x-openworkplace-request", "1");
+    for headers in [
+        vec![("origin", origin.as_str())],
+        vec![header, ("origin", "https://evil.example")],
+        vec![header, ("sec-fetch-site", "cross-site")],
+    ] {
+        ada.browser
+            .send(Method::POST, &url, &headers, Some(b"x".to_vec()))
+            .await
+            .refused(403, "csrf");
+    }
+    upload(&mut Browser::new(&server), &a, &message)
+        .await
+        .refused(401, "no_session");
+    upload(&mut bob.browser, &a, &message)
+        .await
+        .refused(404, "not_found");
+    let mut unbound = ada.browser.clone();
+    unbound.cookies.remove("ow_session");
+    ada.sign_in(&mut unbound).await;
+    upload(&mut unbound, &a, &message)
+        .await
+        .refused(403, "device_not_bound");
+    upload(&mut ada.browser, &a, &"x".repeat((36 << 20) + 1))
+        .await
+        .refused(413, "too_large");
+
+    let made = upload(&mut ada.browser, &a, &message).await;
+    assert_eq!(made.status, 201, "{}", made.text());
+    let made = made.json();
+    assert_eq!(made["accountId"], a.as_str());
+    assert_eq!(made["type"], "message/rfc822");
+    assert_eq!(made["size"], message.len());
+    let blob = made["blobId"].clone();
+    // Bob cannot submit Ada's upload, nor name her account.
+    let reply = submission(
+        &mut bob.browser,
+        json!([["Identity/get", {"accountId": b}, "i"]]),
+    )
+    .await;
+    let bob_identity = reply["methodResponses"][0][1]["list"][0]["id"].clone();
+    let refused = submit(&mut bob.browser, &b, &bob_identity, &blob).await;
+    assert_eq!(refused["notCreated"]["c1"]["properties"], json!(["blobId"]));
+    let reply = submission(
+        &mut bob.browser,
+        json!([["EmailSubmission/get", {"accountId": a}, "g"]]),
+    )
+    .await;
+    assert_eq!(reply["methodResponses"][0][1]["type"], "accountNotFound");
+
+    let sent = submit(&mut ada.browser, &a, &identity, &blob).await;
+    assert_eq!(sent["notCreated"], Value::Null, "{sent}");
+    let created = sent["created"]["c1"].clone();
+    assert_ne!(sent["oldState"], sent["newState"]);
+    // The same upload sends nothing twice.
+    let again = submit(&mut ada.browser, &a, &identity, &blob).await;
+    assert_eq!(again["notCreated"]["c1"]["type"], "invalidProperties");
+
+    let done = settled(&mut ada.browser, &a, &created["id"]).await;
+    assert_eq!(done["undoStatus"], "final");
+    assert_eq!(done["identityId"], identity);
+    assert_eq!(done["envelope"]["mailFrom"]["email"], ada_address.as_str());
+    let outside = &done["deliveryStatus"]["outside@remote.example"];
+    assert_eq!(outside["delivered"], "unknown");
+    assert!(outside["smtpReply"].as_str().unwrap().contains("sandbox"));
+    let detail = &done["sealedDelivery"]["outside@remote.example"];
+    assert_eq!(detail["state"], "captured");
+    // The trial domain was given keys at start.
+    assert_eq!(
+        detail["dkimSelectors"],
+        json!(["openworkplace-r1", "openworkplace-e1"])
+    );
+    assert_eq!(done["deliveryStatus"][&bob_address]["delivered"], "yes");
+
+    // Ada's copy is in Sent, sealed to her device; Bob got it without the blind copy.
+    let sent_box = mailbox_of(&mut ada.browser, &a, "sent").await;
+    let copies = list(&mut ada.browser, &a, &sent_box).await;
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0]["id"], created["emailId"]);
+    let copy = read(&mut ada.browser, &ada_device, &a, &copies[0]).await;
+    assert!(copy.contains(CANARY) && copy.contains(&format!("Bcc: {bob_address}")));
+    let bob_inbox = inbox(&mut bob.browser, &b).await;
+    let received = list(&mut bob.browser, &b, &bob_inbox).await;
+    let received = read(&mut bob.browser, &bob_device, &b, &received[0]).await;
+    assert!(received.contains(CANARY) && !received.contains("Bcc:"));
+    assert!(received.contains("In-Reply-To: <earlier@remote.example>"));
+
+    // Another's address, and a recipient nobody has.
+    let spoof = format!("From: {bob_address}\r\nTo: x@remote.example\r\n\r\n");
+    let blob = upload(&mut ada.browser, &a, &spoof).await.json()["blobId"].clone();
+    let refused = submit(&mut ada.browser, &a, &identity, &blob).await;
+    assert_eq!(refused["notCreated"]["c1"]["type"], "forbiddenFrom");
+    let lost =
+        format!("From: {ada_address}\r\nTo: nobody@openworkplace.test\r\nSubject: lost\r\n\r\n");
+    let blob = upload(&mut ada.browser, &a, &lost).await.json()["blobId"].clone();
+    let sent = submit(&mut ada.browser, &a, &identity, &blob).await;
+    let id = sent["created"]["c1"]["id"].clone();
+    let mut done = settled(&mut ada.browser, &a, &id).await;
+    for _ in 0..100 {
+        if done["dsnBlobIds"] != json!([]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        done = settled(&mut ada.browser, &a, &id).await;
+    }
+    assert_eq!(
+        done["deliveryStatus"]["nobody@openworkplace.test"]["delivered"],
+        "no"
+    );
+    let ada_inbox = inbox(&mut ada.browser, &a).await;
+    let bounces = list(&mut ada.browser, &a, &ada_inbox).await;
+    assert_eq!(done["dsnBlobIds"], json!([bounces[0]["blobId"]]));
+    let bounce = read(&mut ada.browser, &ada_device, &a, &bounces[0]).await;
+    assert!(bounce.contains("report-type=delivery-status") && bounce.contains("Status: 5.1.1"));
+
+    // Too late to cancel; nobody destroys; each sees only their own.
+    let change = json!({
+        "accountId": a,
+        "update": {id.as_str().unwrap(): {"undoStatus": "canceled"}, "snone": {"undoStatus": "canceled"}},
+        "destroy": [id],
+    });
+    let reply = submission(
+        &mut ada.browser,
+        json!([["EmailSubmission/set", change, "s"]]),
+    )
+    .await;
+    let response = &reply["methodResponses"][0][1];
+    assert_eq!(
+        response["notUpdated"][id.as_str().unwrap()]["type"],
+        "cannotUnsend"
+    );
+    assert_eq!(response["notUpdated"]["snone"]["type"], "notFound");
+    assert_eq!(
+        response["notDestroyed"][id.as_str().unwrap()]["type"],
+        "forbidden"
+    );
+    let reply = submission(
+        &mut bob.browser,
+        json!([
+            ["EmailSubmission/get", {"accountId": b}, "all"],
+            ["EmailSubmission/get", {"accountId": b, "ids": [id]}, "one"],
+            ["EmailSubmission/set", {"accountId": b, "ifInState": "0"}, "state"],
+            ["EmailSubmission/set", {"accountId": b, "onSuccessDestroyEmail": []}, "no"],
+        ]),
+    )
+    .await;
+    let responses = &reply["methodResponses"];
+    assert_eq!(responses[0][1]["list"], json!([]));
+    assert_eq!(responses[1][1]["notFound"], json!([id]));
+    assert_eq!(responses[2][1]["type"], "stateMismatch");
+    assert_eq!(responses[3][1]["type"], "invalidArguments");
+
+    // Nothing of what was written is readable at rest, or in the log.
+    let url = &server.db.as_ref().unwrap().url;
+    let mut c = support::connect(url).await;
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables WHERE table_schema = 'public'",
+    )
+    .fetch_all(&mut c)
+    .await
+    .unwrap();
+    assert!(tables.len() > 15);
+    let hex: String = CANARY.bytes().map(|b| format!("{b:02x}")).collect();
+    for table in tables {
+        let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT to_jsonb(t)::text FROM \"{table}\" t"
+        )))
+        .fetch_all(&mut c)
+        .await
+        .unwrap();
+        for row in rows {
+            let row = row.to_ascii_lowercase();
+            assert!(!row.contains(CANARY) && !row.contains(&hex), "{table}");
+        }
+    }
+    let log = server.log.lock().unwrap().join("\n");
+    assert!(log.contains("message queued"));
+    assert!(!log.contains(CANARY));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn without_an_outbound_key_no_submission_is_offered() {
+    let Some(server) = Server::start_with(true, false).await else {
+        return;
+    };
+    let (mut ada, _, a, _) = member(&server).await;
+    let session = ada.browser.get("/.well-known/jmap").await.ok();
+    assert_eq!(session["capabilities"].get(SUBMISSION), None);
+    assert_eq!(session["accounts"][&a]["isReadOnly"], true);
+    upload(&mut ada.browser, &a, "x")
+        .await
+        .refused(404, "not_found");
+    ada.browser
+        .post(
+            "/jmap/api",
+            &json!({"using": [SUBMISSION], "methodCalls": []}),
+        )
+        .await
+        .refused(400, "unknownCapability");
     server.stop().await;
 }

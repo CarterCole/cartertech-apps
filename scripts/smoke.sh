@@ -224,6 +224,21 @@ refused() {
   has "$tmp/refused" "[$1]"
 }
 
+step "DKIM keys are made, sealed, and published by the record generator"
+"$bin" outbound-key new "$tmp/outbound.key"
+OPENWORKPLACE_OUTBOUND_KEY_FILE="$tmp/outbound.key" \
+  "$bin" dkim generate --tenant "$tenant" example.com >"$tmp/dkim"
+has "$tmp/dkim" "openworkplace-r1._domainkey.example.com."
+has "$tmp/dkim" "openworkplace-e1._domainkey.example.com."
+"$bin" dns records example.com >"$tmp/records"
+has "$tmp/records" "openworkplace-r1._domainkey"
+has "$tmp/records" "k=ed25519"
+if OPENWORKPLACE_OUTBOUND_KEY_FILE="$tmp/outbound.key" \
+  "$bin" dkim generate --tenant "$tenant" example.com >"$tmp/refused" 2>&1; then
+  fail "a domain got a second set of keys"
+fi
+has "$tmp/refused" "[key_exists]"
+
 step "unsigned and foreign keys are refused"
 python3 -I - "$tmp/trial/record.json" "$tmp/unsigned.json" <<'PY'
 import json, pathlib, sys

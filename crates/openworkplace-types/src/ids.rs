@@ -166,6 +166,19 @@ number_id!(
     't'
 );
 
+number_id!(
+    /// An outbound submission: 63 random bits, so no two submissions share one.
+    SubmissionId,
+    i64,
+    's'
+);
+number_id!(
+    /// A sending identity: the number of the delivery address's mailbox.
+    IdentityId,
+    i32,
+    'i'
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

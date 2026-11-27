@@ -10,7 +10,7 @@ use crate::{Error, PgStore, Result};
 static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// Every table of tenant data, and the privileges of the runtime role on it.
-const TABLES: [(&str, &str); 12] = [
+const TABLES: [(&str, &str); 16] = [
     ("tenant", "SELECT, INSERT (id)"),
     (
         "account",
@@ -32,13 +32,25 @@ const TABLES: [(&str, &str); 12] = [
         "web_session",
         "SELECT, INSERT, UPDATE (token_hash, device, nonce, nonce_expires), DELETE",
     ),
+    ("upload", "SELECT, INSERT, DELETE"),
+    (
+        "submission",
+        "SELECT, INSERT, UPDATE (content, headers, dsn_blobs, report_lease_until), DELETE",
+    ),
+    (
+        "delivery",
+        "SELECT, INSERT, UPDATE (state, attempts, next_attempt, lease_token, lease_until, \
+         lease_losses, reply_code, reply_status, reply_text, mx, tls, signed, notice, notices, \
+         updated_at)",
+    ),
+    ("dkim_key", "SELECT, INSERT"),
 ];
 
 /// The record of applied migrations, which the runtime role reads and nothing more.
 const HISTORY: &str = "_sqlx_migrations";
 
 /// The functions the runtime role calls.
-const FUNCTIONS: [&str; 7] = [
+const FUNCTIONS: [&str; 9] = [
     "openworkplace_tenant()",
     "openworkplace_tenant_no()",
     "openworkplace_account_tenant(uuid)",
@@ -46,6 +58,8 @@ const FUNCTIONS: [&str; 7] = [
     "openworkplace_hosts_domain(text)",
     "openworkplace_claim_abandoned_objects(double precision, int)",
     "openworkplace_identity_accounts(text)",
+    "openworkplace_outbound_work(int)",
+    "openworkplace_dkim_keys(text)",
 ];
 
 /// A role name as an SQL identifier.

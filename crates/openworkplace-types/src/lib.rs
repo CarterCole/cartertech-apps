@@ -30,6 +30,9 @@ pub mod seal;
 pub use address::EmailAddress;
 pub use blob::BlobId;
 pub use error::{Error, Result};
-pub use ids::{AccountId, AccountScope, EmailId, MailboxId, ObjectId, TenantId, ThreadId};
+pub use ids::{
+    AccountId, AccountScope, EmailId, IdentityId, MailboxId, ObjectId, SubmissionId, TenantId,
+    ThreadId,
+};
 /// Kith's vault, the sealing layer, re-exported so callers use the same version.
 pub use kith_core::vault;

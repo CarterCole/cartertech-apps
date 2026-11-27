@@ -18,17 +18,21 @@ const MAX_OWN_RECEIVED: usize = 3;
 
 /// One field: its name and its exact bytes, folding and final CRLF included.
 #[derive(Clone, Copy)]
-pub(crate) struct Field<'a> {
+pub struct Field<'a> {
+    /// The name, as written.
     pub name: &'a [u8],
+    /// The whole field.
     pub raw: &'a [u8],
 }
 
 impl Field<'_> {
+    /// Whether this is the field `name`.
     pub fn is(&self, name: &str) -> bool {
         self.name.eq_ignore_ascii_case(name.as_bytes())
     }
 
-    pub fn value(&self) -> &[u8] {
+    /// What follows the colon, folding and CRLF included.
+    pub fn value(&self) -> &'_ [u8] {
         self.raw
             .iter()
             .position(|b| *b == b':')
@@ -39,17 +43,22 @@ impl Field<'_> {
 
 /// Why a header section is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Refused {
+pub enum Refused {
+    /// Too many octets or fields.
     TooLarge,
+    /// A line that is no field.
     Malformed,
+    /// Not exactly one `From`.
     NotOneFrom,
+    /// A field that may appear once appears twice.
     Repeated,
+    /// A routing loop.
     Loop,
 }
 
 /// Split a CRLF message into its header fields and what follows them (the blank line and
 /// the body).
-pub(crate) fn split(message: &[u8]) -> Result<(Vec<Field<'_>>, &[u8]), Refused> {
+pub fn split(message: &[u8]) -> Result<(Vec<Field<'_>>, &[u8]), Refused> {
     let mut fields: Vec<(usize, usize, usize)> = Vec::new(); // start, name end, end
     let mut at = 0;
     while at < message.len() {

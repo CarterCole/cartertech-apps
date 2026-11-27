@@ -30,7 +30,11 @@ use support::{APP, OWNER, Scratch, connect, execute, role};
 use uuid::Uuid;
 
 /// Every table of tenant data, in an order in which their rows may be deleted.
-const TABLES: [&str; 12] = [
+const TABLES: [&str; 16] = [
+    "dkim_key",
+    "delivery",
+    "submission",
+    "upload",
     "web_session",
     "change_log",
     "object_wrap",
@@ -132,6 +136,30 @@ async fn tenant(db: &Scratch, store: &PgStore, name: &str) -> Tenant {
         .fetch_one(&mut c)
         .await
         .unwrap();
+    // One row of the outbound queue's tables.
+    for sql in [
+        format!(
+            "INSERT INTO upload SELECT {no}, no, decode(repeat('01', 16), 'hex'), 'x', 1, 't', \
+             now(), now() + interval '1 hour' FROM account WHERE tenant_no = {no}"
+        ),
+        format!(
+            "INSERT INTO submission (tenant_no, account_no, id, identity, email_id, mail_from, \
+             size, content, headers, expires_at) SELECT {no}, no, 1, 1, {}, 'a@x.example', 1, \
+             'x', 'x', now() + interval '1 day' FROM account WHERE tenant_no = {no}",
+            done[0].id.0
+        ),
+        format!(
+            "INSERT INTO delivery (tenant_no, account_no, submission, address, rcpt, domain, \
+             state, next_attempt) SELECT {no}, no, 1, 'b@y.example', 'b@y.example', 'y.example', \
+             'queued', now() + interval '1 day' FROM account WHERE tenant_no = {no}"
+        ),
+        format!(
+            "INSERT INTO dkim_key (tenant_no, domain, slot, public_key, private) \
+             VALUES ({no}, '{name}.example', 'e1', 'p{name}', 's{name}')"
+        ),
+    ] {
+        execute(&db.url, &sql).await.unwrap();
+    }
     Tenant {
         scope,
         no,
@@ -428,6 +456,13 @@ async fn the_runtime_role_has_only_the_privileges_the_store_uses() {
         "UPDATE address SET account_no = 0",
         "UPDATE mailbox SET name = 'x'",
         "UPDATE web_session SET did = 'did:kith:y'",
+        "UPDATE submission SET mail_from = 'x@y.example'",
+        "UPDATE submission SET expires_at = now() + interval '1 year'",
+        "UPDATE delivery SET rcpt = 'x@y.example'",
+        "DELETE FROM delivery",
+        "UPDATE upload SET content = 'x'",
+        "DELETE FROM dkim_key",
+        "UPDATE dkim_key SET private = 'x'",
         "UPDATE web_session SET account_no = 0",
         "UPDATE web_session SET expires_at = now() + interval '1 year'",
         "TRUNCATE message CASCADE",
@@ -642,11 +677,16 @@ async fn the_definer_functions_give_only_what_they_are_for() {
                 "openworkplace_claim_abandoned_objects",
                 "TABLE(tenant uuid, object bytea)"
             ),
+            (
+                "openworkplace_dkim_keys",
+                "TABLE(slot text, public_key bytea, private bytea)"
+            ),
             ("openworkplace_hosts_domain", "boolean"),
             (
                 "openworkplace_identity_accounts",
                 "TABLE(tenant uuid, account uuid, binding bytea)"
             ),
+            ("openworkplace_outbound_work", "TABLE(tenant uuid)"),
             (
                 "openworkplace_route",
                 "TABLE(tenant uuid, account uuid, mailbox_id integer, also_inbox boolean, \
@@ -664,6 +704,8 @@ async fn the_definer_functions_give_only_what_they_are_for() {
         "SELECT openworkplace_hosts_domain('a.example')",
         "SELECT * FROM openworkplace_claim_abandoned_objects(0, 10)",
         "SELECT * FROM openworkplace_identity_accounts('did:kith:x')",
+        "SELECT * FROM openworkplace_outbound_work(10)",
+        "SELECT * FROM openworkplace_dkim_keys('a.example')",
     ];
     // A role that was given nothing cannot call them.
     role(&db.admin, "openworkplace_test_stranger", "").await;
@@ -727,6 +769,27 @@ async fn the_definer_functions_give_only_what_they_are_for() {
         .map(|a| a.scope)
         .collect();
     assert_eq!(accounts, [a.scope, b.scope]);
+    // DKIM keys: of exactly the domain named.
+    for wanted in ["'%'", "'%.example'", "''", "NULL"] {
+        let keys = format!("openworkplace_dkim_keys({wanted})");
+        assert_eq!(count(&mut c, &keys).await, 0, "{wanted}");
+    }
+    let keys = store.dkim_keys("b.example").await.unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].public_key, b"pb");
+    // The queue: the tenants with something due, and nothing else of theirs.
+    assert!(store.outbound_work(10).await.unwrap().is_empty());
+    execute(
+        &db.url,
+        &format!(
+            "UPDATE delivery SET next_attempt = now() WHERE tenant_no = {}",
+            b.no
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(store.outbound_work(10).await.unwrap(), [b.scope.tenant]);
+    assert!(store.outbound_work(0).await.unwrap().is_empty());
     // The sweep: only abandoned objects, of any tenant, and only their names.
     for nothing in ["0, 0", "0, -5", "NULL, 10", "0, NULL", "3600, 10"] {
         let claim = format!("openworkplace_claim_abandoned_objects({nothing})");

@@ -27,6 +27,7 @@
 mod blob;
 mod error;
 mod isolation;
+mod outbox;
 mod postgres;
 
 use std::time::Duration;
@@ -44,6 +45,11 @@ use serde::{Deserialize, Serialize};
 pub use blob::{BlobStore, DirBlobStore};
 pub use error::{Error, Result};
 pub use isolation::migrate;
+pub use outbox::{
+    Batch, DelayNotices, DeliveryRecord, DeliveryState, MAX_CLAIM, NewDkimKey, NewRecipient,
+    NewSubmission, Next, NoticeKind, Outbox, Outcome, RateLimit, Report, StoredReply,
+    SubmissionRecord, TlsState, Upload,
+};
 pub use postgres::PgStore;
 
 /// Where mail for an address goes.
@@ -204,6 +210,8 @@ pub enum ChangeKind {
     Mailbox,
     /// The recipient keys: the identity's log or its receive-key records.
     RecipientKey,
+    /// An outbound submission.
+    Submission,
 }
 
 /// How it changed.
@@ -252,6 +260,13 @@ pub trait CrossTenant: Send + Sync + 'static {
     /// The accounts bound to an identity, oldest first, at most 16: for a sign-in,
     /// which names only the identity.
     async fn identity_accounts(&self, did: &str) -> Result<Vec<IdentityAccount>>;
+
+    /// The tenants whose outbound queue has something to do, at most `limit`, in no
+    /// fixed order.
+    async fn outbound_work(&self, limit: u32) -> Result<Vec<TenantId>>;
+
+    /// The DKIM keys of exactly this domain, by slot, private parts sealed.
+    async fn dkim_keys(&self, domain: &str) -> Result<Vec<NewDkimKey>>;
 
     /// Mark as being deleted the reserved objects older than `older_than` that no commit
     /// took, and return them with those marked earlier, at most 1000. A commit can no

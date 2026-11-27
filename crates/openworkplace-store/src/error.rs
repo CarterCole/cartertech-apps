@@ -24,6 +24,15 @@ pub enum Error {
     /// The database or its roles would not keep tenants apart, or are not set up.
     #[error("tenant isolation: {0}")]
     Isolation(String),
+    /// The upload a submission names is gone.
+    #[error("the upload is gone")]
+    UploadGone,
+    /// The account has sent as much as it may for now.
+    #[error("the sending limit is reached")]
+    RateLimited,
+    /// A selector of the domain already has a key.
+    #[error("the domain already has a DKIM key in that slot")]
+    KeyExists,
     /// A value does not have the shape it should.
     #[error("invalid {0}")]
     Invalid(&'static str),
@@ -49,6 +58,9 @@ impl Error {
             Error::RecipientsChanged => "recipients_changed",
             Error::ObjectGone => "object_gone",
             Error::Isolation(_) => "unsafe_database",
+            Error::UploadGone => "upload_gone",
+            Error::RateLimited => "rate_limited",
+            Error::KeyExists => "key_exists",
             Error::Invalid(_) => "invalid",
             Error::Database(_) => "database",
             Error::Migrate(_) => "migration",

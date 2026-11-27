@@ -67,6 +67,24 @@ pub struct MailService {
     config: MailConfig,
 }
 
+/// A message the server itself files into one account's mailbox: the Sent copy of a
+/// submission, or a bounce.
+#[derive(Debug, Clone)]
+pub struct Filing {
+    /// The system mailbox it goes in.
+    pub role: Role,
+    /// The account's address it concerns, filed in that address's mailbox too if given.
+    pub address_mailbox: Option<MailboxId>,
+    /// What the record shows as delivered to.
+    pub delivered_to: String,
+    /// JMAP keywords.
+    pub keywords: Vec<String>,
+    /// How it got here, kept sealed.
+    pub via: &'static str,
+    /// The envelope sender, kept sealed; empty for the null reverse-path.
+    pub mail_from: String,
+}
+
 /// A route, and whether it took dropping a `+tag` to find it.
 #[derive(Debug, Clone)]
 struct Resolved {
@@ -113,6 +131,14 @@ fn refusal(r: Refused) -> Reply {
         ),
         Refused::Loop => Reply::new(554, "5.4.6", "Routing loop detected"),
     }
+}
+
+/// Unix milliseconds.
+fn now_millis() -> Option<i64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
 }
 
 /// Log a failure by its code only: error texts may quote data.
@@ -266,6 +292,84 @@ impl MailService {
             }))
     }
 
+    /// Whether the account may send as this address: it is one the server gave to this
+    /// account (or such an address with a `+tag`). Returns the address's route.
+    ///
+    /// This is the one place that decides who may send as what. Shared mailboxes and
+    /// send-as will replace the ownership test with a Kith grant check.
+    pub async fn may_send_as(
+        &self,
+        scope: AccountScope,
+        address: &EmailAddress,
+    ) -> openworkplace_store::Result<Option<Route>> {
+        Ok(self
+            .resolve(address)
+            .await?
+            .filter(|r| {
+                r.route.scope() == scope && self.directory.is_authentic(&r.address, &r.route)
+            })
+            .map(|r| r.route))
+    }
+
+    /// Seal a message the server files itself, to the account's verified keys, and put
+    /// its raw object in the blob store. Nothing refers to it until the returned record
+    /// is committed, which the store refuses if the keys changed meanwhile.
+    pub async fn seal_own(
+        &self,
+        scope: AccountScope,
+        raw: Zeroizing<Vec<u8>>,
+        filing: Filing,
+    ) -> Result<NewMessage, Reply> {
+        let boxes = self.store.mailboxes(scope).await.map_err(store_failed)?;
+        let role = boxes
+            .iter()
+            .find(|m| m.role == Some(filing.role))
+            .map(|m| m.id)
+            .ok_or_else(unavailable)?;
+        let mut mailbox_ids = vec![role];
+        mailbox_ids.extend(filing.address_mailbox.filter(|m| *m != role));
+        let recipients = self
+            .directory
+            .recipients(scope)
+            .await
+            .map_err(|e| keys_failed(scope.account, &e))?;
+        let received_at = now_millis().ok_or_else(unavailable)?;
+        let arrival = Arrival {
+            via: filing.via.into(),
+            at: received_at,
+            mail_from: Some(filing.mail_from),
+            rcpt: Vec::new(),
+            client: None,
+            auth: None,
+        };
+        let copy = Copy {
+            account: scope.account,
+            recipients: recipients.clone(),
+            mailbox_ids,
+            delivered_to: filing.delivered_to,
+            keywords: filing.keywords,
+            received_at,
+            arrival,
+            report: AuthReport::default(),
+        };
+        let prepared = tokio::task::spawn_blocking(move || prepare(raw, copy))
+            .await
+            .map_err(|_| unavailable())??;
+        let object = prepared.message.raw.object_id;
+        self.store
+            .reserve_objects(scope.tenant, &[(scope.account, object)])
+            .await
+            .map_err(store_failed)?;
+        self.blobs
+            .put(scope.tenant, object, prepared.raw)
+            .await
+            .map_err(store_failed)?;
+        if !recipients.is_fresh() {
+            return Err(no_key());
+        }
+        Ok(prepared.message)
+    }
+
     async fn targets(&self, recipients: &[EmailAddress]) -> Result<Vec<Target>, Reply> {
         let mut targets: Vec<Target> = Vec::new();
         let mut tenant = None;
@@ -416,11 +520,7 @@ impl MailService {
         drop(fields);
 
         let queue_id = ObjectId::random().map_err(|_| unavailable())?.to_string();
-        let received_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| i64::try_from(d.as_millis()).ok())
-            .ok_or_else(unavailable)?;
+        let received_at = now_millis().ok_or_else(unavailable)?;
 
         // One tenant for all of them: `targets` refuses a second.
         let tenant = targets.first().map(|t| t.tenant).ok_or_else(unavailable)?;

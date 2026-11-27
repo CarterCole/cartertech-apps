@@ -21,6 +21,7 @@ kith-hub = { workspace = true, optional = true }
 openworkplace-types.workspace = true
 openworkplace-store.workspace = true
 openworkplace-mail.workspace = true
+openworkplace-outbound.workspace = true
 openworkplace-dns.workspace = true
 openworkplace-sanitizer.workspace = true
 kith-core.workspace = true

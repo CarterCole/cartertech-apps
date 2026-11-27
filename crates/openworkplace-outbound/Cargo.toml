@@ -1,0 +1,41 @@
+[package]
+name = "openworkplace-outbound"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+openworkplace-types.workspace = true
+openworkplace-store.workspace = true
+openworkplace-mail.workspace = true
+openworkplace-dns.workspace = true
+async-trait = "0.1"
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+# Public roots that certificates of relays and MX hosts are checked against.
+webpki-roots = "1"
+# Content, reply texts and DKIM private keys at rest.
+chacha20poly1305 = "0.10"
+# DKIM: mail-auth signs. RSA signatures are made by ring (constant time); `rsa` only
+# generates the keys.
+mail-auth = { version = "0.16", default-features = false, features = ["rust-crypto", "dns-hickory"] }
+ring = "0.17"
+rsa = "0.9"
+mail-parser = { version = "1", features = ["full_encoding"] }
+data-encoding = "2"
+getrandom = "0.2"
+zeroize = "1"
+
+[dev-dependencies]
+kith-core.workspace = true
+rcgen.workspace = true
+# For the tests' fake server and DNS.
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[lints]
+workspace = true

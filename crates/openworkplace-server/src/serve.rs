@@ -12,14 +12,15 @@ use openworkplace_mail::{
     Authenticator, Directory, MailConfig, MailService, NoAuthentication, SmtpConfig, SmtpServer,
     TlsCertificate,
 };
+use openworkplace_outbound::Outbound;
 use openworkplace_store::{BlobStore, DirBlobStore, PENDING_GRACE, PgStore, sweep};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::config::{Env, SenderAuth, ServeConfig, is_loopback};
 use crate::error::Error;
-use crate::identity;
 use crate::web::{self, Health, PROBE_TIMEOUT};
+use crate::{identity, outbound};
 
 /// Database connections of the server.
 const CONNECTIONS: u32 = 20;
@@ -223,6 +224,35 @@ pub async fn run(env: &Env) -> Result<(), Error> {
         auth,
         MailConfig::new(config.hostname.clone()),
     );
+    let outbound = match config.outbound {
+        Some(settings) => {
+            if let Some(domain) = &config.web.trial {
+                outbound::trial_keys(&store, &settings.key, domain).await?;
+            }
+            // What stays here is filed by the same ingest path, from a signed-in sender.
+            let local = MailService::new(
+                Arc::new(store.clone()),
+                Arc::new(blobs.clone()),
+                directory.clone(),
+                Arc::new(NoAuthentication),
+                MailConfig::new(config.hostname.clone()),
+            );
+            tracing::info!(mode = settings.config.mode.as_str(), "outbound mail");
+            Some(Arc::new(Outbound::new(
+                store.clone(),
+                Arc::new(local),
+                settings.key,
+                settings.config,
+            )))
+        }
+        None => {
+            tracing::warn!(
+                "no OPENWORKPLACE_OUTBOUND_KEY_FILE: this server sends no mail and offers no \
+                 submission"
+            );
+            None
+        }
+    };
     let mut smtp_config = SmtpConfig::new(config.hostname.clone());
     smtp_config.tls = config.tls.clone();
     let smtp = SmtpServer::new(Arc::new(service), smtp_config);
@@ -239,6 +269,7 @@ pub async fn run(env: &Env) -> Result<(), Error> {
                 blobs.clone(),
                 directory.clone(),
                 &config.hostname,
+                outbound.clone(),
             )?;
             (Some(app), Some(sweeping))
         }
@@ -286,6 +317,7 @@ pub async fn run(env: &Env) -> Result<(), Error> {
         stop.clone(),
     ));
     let reloading = tokio::spawn(reloader(config.tls.clone(), hangups, stop.clone()));
+    let sending = outbound.map(|outbound| tokio::spawn(outbound.run(stopped(stop.clone()))));
     #[cfg(feature = "embedded-hub")]
     let hub_sweeping = hub_sweeping.map(|hub| tokio::spawn(hub.sweeper(stopped(stop.clone()))));
     let http = serve_http(web_listener, web_router, stop.clone());
@@ -330,6 +362,11 @@ pub async fn run(env: &Env) -> Result<(), Error> {
         && sweeping.await.is_err()
     {
         tracing::error!("the hub sweeper failed");
+    }
+    if let Some(sending) = sending
+        && sending.await.is_err()
+    {
+        tracing::error!("the outbound queue failed");
     }
     if sweeping.await.is_err() {
         tracing::error!("the blob sweeper failed");

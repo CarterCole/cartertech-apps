@@ -20,6 +20,7 @@ openworkplace-sanitizer = { path = "crates/openworkplace-sanitizer" }
 openworkplace-dns = { path = "crates/openworkplace-dns" }
 openworkplace-store = { path = "crates/openworkplace-store" }
 openworkplace-mail = { path = "crates/openworkplace-mail" }
+openworkplace-outbound = { path = "crates/openworkplace-outbound" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -42,6 +43,10 @@ indexing_slicing = "deny"
 dbg_macro = "deny"
 panic = "deny"
 todo = "deny"
+
+# RSA key generation, for DKIM, is unusably slow unoptimized.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
 
 [profile.release]
 overflow-checks = true

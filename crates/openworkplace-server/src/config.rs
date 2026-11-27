@@ -17,7 +17,7 @@ use reqwest::Url;
 use zeroize::Zeroizing;
 
 use crate::error::Error;
-use crate::hub;
+use crate::{hub, outbound};
 
 const DATABASE_URL: &str = "OPENWORKPLACE_DATABASE_URL";
 const OWNER_URL: &str = "OPENWORKPLACE_DATABASE_OWNER_URL";
@@ -84,7 +84,7 @@ impl Env {
     }
 
     /// A boolean: exactly `0`, `false`, `1` or `true`.
-    fn flag(&self, name: &str) -> Result<bool, Error> {
+    pub fn flag(&self, name: &str) -> Result<bool, Error> {
         match self.get(name) {
             None | Some("0" | "false") => Ok(false),
             Some("1" | "true") => Ok(true),
@@ -152,28 +152,29 @@ impl Env {
     /// The secret that binds accounts to identities and addresses to accounts:
     /// 64 hex digits in a file.
     pub fn binding_key(&self) -> Result<BindingKey, Error> {
+        self.secret_key(BINDING_KEY_FILE, "openworkplace binding-key new")
+            .map(BindingKey::from_bytes)
+    }
+
+    /// 32 secret bytes from the file `name` points at, written as 64 hex digits.
+    pub fn secret_key(&self, name: &str, made_by: &str) -> Result<[u8; 32], Error> {
         let path = self
-            .get(BINDING_KEY_FILE)
-            .ok_or_else(|| bad(format!("{BINDING_KEY_FILE} is required")))?;
-        let text = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| {
-            bad(format!(
-                "{BINDING_KEY_FILE}: cannot read the file: {}",
-                e.kind()
-            ))
-        })?);
+            .get(name)
+            .ok_or_else(|| bad(format!("{name} is required")))?;
+        let text = Zeroizing::new(
+            std::fs::read_to_string(path)
+                .map_err(|e| bad(format!("{name}: cannot read the file: {}", e.kind())))?,
+        );
         let bytes = Zeroizing::new(
             HEXLOWER
                 .decode(text.trim_end().as_bytes())
                 .unwrap_or_default(),
         );
-        <[u8; 32]>::try_from(bytes.as_slice())
-            .map(BindingKey::from_bytes)
-            .map_err(|_| {
-                bad(format!(
-                    "{BINDING_KEY_FILE}: the file must hold 64 lower-case hex digits \
-                     (openworkplace binding-key new)"
-                ))
-            })
+        <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| {
+            bad(format!(
+                "{name}: the file must hold 64 lower-case hex digits ({made_by})"
+            ))
+        })
     }
 
     /// The Kith hub that key logs are fetched from, if one is configured.
@@ -391,6 +392,8 @@ pub struct ServeConfig {
     pub auth: SenderAuth,
     /// Between sweeps of abandoned blobs.
     pub sweep_interval: Duration,
+    /// Outbound mail; none, nothing is sent.
+    pub outbound: Option<outbound::Settings>,
 }
 
 impl fmt::Debug for ServeConfig {
@@ -477,6 +480,7 @@ impl ServeConfig {
             key_log_max_age: env.key_log_max_age()?,
             auth,
             sweep_interval: Duration::from_secs(seconds),
+            outbound: outbound::settings(env)?,
         })
     }
 }

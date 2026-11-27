@@ -10,9 +10,11 @@ use openworkplace_dns::{
     generate, zone_file,
 };
 
+use openworkplace_outbound::dkim;
+
 use crate::config::Env;
 use crate::error::Error;
-use crate::terminal;
+use crate::{admin, terminal};
 
 /// The operator's settings, `OPENWORKPLACE_DNS_*`.
 fn provider(env: &Env) -> Result<ProviderConfig, Error> {
@@ -55,7 +57,6 @@ fn provider(env: &Env) -> Result<ProviderConfig, Error> {
     })
 }
 
-/// No DKIM keys: the server does not sign or send mail yet.
 fn claim(domain: &str, token: Option<&str>, key: Option<&str>) -> Result<DomainClaim, Error> {
     Ok(DomainClaim {
         domain: DomainName::parse(domain)?,
@@ -65,7 +66,18 @@ fn claim(domain: &str, token: Option<&str>, key: Option<&str>) -> Result<DomainC
     })
 }
 
-pub fn records(
+/// Add the domain's DKIM public keys, if a database is configured.
+async fn with_dkim(env: &Env, mut claim: DomainClaim) -> Result<DomainClaim, Error> {
+    if env.get("OPENWORKPLACE_DATABASE_URL_FILE").is_some()
+        || env.get("OPENWORKPLACE_DATABASE_URL").is_some()
+    {
+        let store = admin::store(env).await?;
+        claim.dkim = dkim::public_keys(&store, claim.domain.as_str()).await?;
+    }
+    Ok(claim)
+}
+
+pub async fn records(
     env: &Env,
     domain: &str,
     token: Option<&str>,
@@ -73,7 +85,7 @@ pub fn records(
     out: &mut impl Write,
 ) -> Result<(), Error> {
     let provider = provider(env)?;
-    let claim = claim(domain, token, key)?;
+    let claim = with_dkim(env, claim(domain, token, key)?).await?;
     let set = generate(&claim, &provider)?;
     writeln!(
         out,
@@ -82,10 +94,12 @@ pub fn records(
         claim.token.as_str(),
         claim.key.as_str()
     )?;
-    writeln!(
-        out,
-        "; No DKIM keys are listed: this server does not send mail yet."
-    )?;
+    if claim.dkim.is_empty() {
+        writeln!(
+            out,
+            "; No DKIM keys are listed: make them with `openworkplace dkim generate`."
+        )?;
+    }
     write!(out, "{}", zone_file(claim.domain.as_str(), &set.customer))?;
     if !set.hosted.is_empty() {
         writeln!(out, "\n; In the operator's zone:")?;
@@ -139,7 +153,8 @@ pub async fn check(
                 .to_owned(),
         ));
     }
-    let input = CheckInput::new(claim(domain, token, key)?, provider);
+    let claim = with_dkim(env, claim(domain, token, key)?).await?;
+    let input = CheckInput::new(claim, provider);
     // Unusable settings are the operator's error, not a verdict on the domain.
     generate(&input.claim, &input.provider)?;
     let resolver =
@@ -158,9 +173,16 @@ mod tests {
 
     const HOST: (&str, &str) = ("OPENWORKPLACE_HOSTNAME", "mx.example.net");
 
+    fn run<T>(future: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
     fn printed(env: &Env, token: Option<&str>) -> Result<String, Error> {
         let mut out = Vec::new();
-        records(env, "example.com", token, None, &mut out)?;
+        run(records(env, "example.com", token, None, &mut out))?;
         Ok(String::from_utf8(out).unwrap())
     }
 
@@ -197,7 +219,7 @@ mod tests {
         assert!(matches!(printed(&env, None), Err(Error::Config(_))));
         let mut out = Vec::new();
         let env = Env::from_pairs(&[HOST]);
-        assert!(records(&env, "localhost", None, None, &mut out).is_err());
+        assert!(run(records(&env, "localhost", None, None, &mut out)).is_err());
     }
 
     #[tokio::test]

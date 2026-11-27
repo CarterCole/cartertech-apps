@@ -21,6 +21,7 @@ mod error;
 mod hub;
 mod identity;
 mod mail;
+mod outbound;
 mod serve;
 mod terminal;
 mod trial;
@@ -75,6 +76,21 @@ Settings come from the environment:
   OPENWORKPLACE_TRIAL_DOMAIN        the domain of those addresses (openworkplace.test)
   OPENWORKPLACE_HTTP_LISTEN         a further loopback listener for health alone (none)
   OPENWORKPLACE_SWEEP_INTERVAL_SECS how often abandoned blobs are removed (3600)
+  OPENWORKPLACE_OUTBOUND_KEY_FILE   secret that encrypts queued mail and DKIM keys; with
+                                    it, serve sends mail (serve, dkim generate)
+  OPENWORKPLACE_MAIL_MODE           sandbox (the default: nothing leaves the machine),
+                                    relay or direct
+  OPENWORKPLACE_RELAY_HOST          the smart host of relay mode
+  OPENWORKPLACE_RELAY_PORT          its port (587, or 465 with implicit TLS)
+  OPENWORKPLACE_RELAY_TLS           starttls (the default) or implicit; always required
+  OPENWORKPLACE_RELAY_CA_FILE       PEM authorities trusted for it besides the public ones
+  OPENWORKPLACE_RELAY_USERNAME_FILE and OPENWORKPLACE_RELAY_PASSWORD_FILE
+                                    its AUTH PLAIN account (both or neither)
+  OPENWORKPLACE_OUTBOUND_REQUIRE_TLS
+                                    true: direct mode never sends in cleartext
+  OPENWORKPLACE_OUTBOUND_MAX_SIZE   the largest message in octets (37748736)
+  OPENWORKPLACE_OUTBOUND_RECIPIENTS_PER_HOUR, OPENWORKPLACE_OUTBOUND_RECIPIENTS_PER_DAY
+                                    sending limits per account (100, 500)
   OPENWORKPLACE_DNS_MX              MX records, as '10 mx1.example.net,20 mx2.example.net'
                                     (10 and the host name)
   OPENWORKPLACE_DNS_MODE            inline (the default) or delegated
@@ -111,6 +127,12 @@ enum Command {
     /// The server's binding secret.
     #[command(subcommand)]
     BindingKey(BindingKeyCommand),
+    /// The server's outbound secret.
+    #[command(subcommand)]
+    OutboundKey(OutboundKeyCommand),
+    /// DKIM signing keys.
+    #[command(subcommand)]
+    Dkim(DkimCommand),
     /// Accounts' Kith identities.
     #[command(subcommand)]
     Identity(IdentityCommand),
@@ -185,6 +207,33 @@ enum BindingKeyCommand {
     New {
         /// The file to create.
         file: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum OutboundKeyCommand {
+    /// Make an outbound secret in a new file readable only by you. Keep it out of the
+    /// database and its backups.
+    New {
+        /// The file to create.
+        file: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum DkimCommand {
+    /// Make the RSA-2048 and Ed25519 keys of a domain and print their records.
+    Generate {
+        /// The tenant that holds the domain.
+        #[arg(long)]
+        tenant: TenantId,
+        /// The domain.
+        domain: String,
+    },
+    /// Print a domain's DKIM records.
+    Show {
+        /// The domain.
+        domain: String,
     },
 }
 
@@ -311,6 +360,16 @@ async fn run(command: Command, env: &Env) -> Result<ExitCode, Error> {
             identity::add_records(env, account, &records, &mut out).await?;
         }
         Command::BindingKey(BindingKeyCommand::New { file }) => device::create_binding_key(&file)?,
+        Command::OutboundKey(OutboundKeyCommand::New { file }) => {
+            // The same form as the binding key: 32 random bytes.
+            device::create_binding_key(&file)?;
+        }
+        Command::Dkim(DkimCommand::Generate { tenant, domain }) => {
+            outbound::generate(env, tenant, &domain, &mut out).await?;
+        }
+        Command::Dkim(DkimCommand::Show { domain }) => {
+            outbound::show(env, &domain, &mut out).await?;
+        }
         Command::Identity(IdentityCommand::Bind { account, did, log }) => {
             identity::bind(env, account, &did, log.as_deref(), &mut out).await?;
         }
@@ -333,7 +392,7 @@ async fn run(command: Command, env: &Env) -> Result<ExitCode, Error> {
         }
         Command::Dns(DnsCommand::Records(claim)) => {
             let (token, key) = (claim.token.as_deref(), claim.key.as_deref());
-            dns::records(env, &claim.domain, token, key, &mut out)?;
+            dns::records(env, &claim.domain, token, key, &mut out).await?;
         }
         Command::Dns(DnsCommand::Check(claim)) => {
             let (token, key) = (claim.token.as_deref(), claim.key.as_deref());
@@ -401,6 +460,15 @@ mod tests {
                 "log.json",
             ],
             vec!["identity", "show", "--account", &account],
+            vec!["outbound-key", "new", "file"],
+            vec![
+                "dkim",
+                "generate",
+                "--tenant",
+                "00000000000000000000000000000000",
+                "example.com",
+            ],
+            vec!["dkim", "show", "example.com"],
             vec!["trial", "new", "dir"],
             vec!["trial", "revoke", "dir"],
             vec!["mail", "list", "--account", &account, "--device", "key"],

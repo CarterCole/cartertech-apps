@@ -8,6 +8,7 @@ mod hub;
 mod jmap;
 mod sample;
 mod session;
+mod submission;
 
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use openworkplace_mail::{Directory, DirectoryError, MailConfig, MailService, NoAuthentication};
+use openworkplace_outbound::Outbound;
 use openworkplace_store::{DirBlobStore, PgStore};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -44,6 +46,10 @@ pub struct Inner {
     directory: Arc<Directory>,
     /// The ingest path of the trial's sample message.
     samples: MailService,
+    /// Outbound mail; none, no submission is offered.
+    outbound: Option<Arc<Outbound>>,
+    /// Uploads read into memory at once.
+    uploads: tokio::sync::Semaphore,
     /// One first sign-in at a time, so that an identity gets one account.
     provisioning: tokio::sync::Mutex<()>,
 }
@@ -63,6 +69,7 @@ impl App {
         blobs: DirBlobStore,
         directory: Arc<Directory>,
         hostname: &str,
+        outbound: Option<Arc<Outbound>>,
     ) -> Result<Self, Error> {
         // The sample is made here, so there is no sender to authenticate over DNS.
         let samples = MailService::new(
@@ -80,6 +87,8 @@ impl App {
             blobs,
             directory,
             samples,
+            outbound,
+            uploads: tokio::sync::Semaphore::new(submission::MAX_CONCURRENT_UPLOADS),
             provisioning: tokio::sync::Mutex::new(()),
         })))
     }
@@ -106,6 +115,7 @@ impl App {
             .route("/api/trial/sample", post(sample::deliver))
             .route("/.well-known/jmap", get(jmap::session))
             .route("/jmap/api", post(jmap::api))
+            .route("/jmap/upload/{account}/", post(submission::upload))
             .route(
                 "/jmap/download/{account}/{blob}/{name}",
                 get(jmap::download),

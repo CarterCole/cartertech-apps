@@ -121,6 +121,8 @@ async function server(tmp, { bin, web }) {
     OPENWORKPLACE_DATABASE_URL_FILE: files["database-url"],
     OPENWORKPLACE_BLOB_DIR: join(tmp, "blobs"),
     OPENWORKPLACE_BINDING_KEY_FILE: join(tmp, "binding.key"),
+    // Sandbox mode, the default: submission is offered and nothing leaves the machine.
+    OPENWORKPLACE_OUTBOUND_KEY_FILE: join(tmp, "outbound.key"),
     OPENWORKPLACE_HOSTNAME: "mx.example.net",
     OPENWORKPLACE_SMTP_LISTEN: "127.0.0.1:0",
     OPENWORKPLACE_SMTP_AUTH: "none",
@@ -132,6 +134,7 @@ async function server(tmp, { bin, web }) {
     OPENWORKPLACE_TRIAL_DOMAIN: "openworkplace.test",
   };
   run(bin, ["binding-key", "new", env.OPENWORKPLACE_BINDING_KEY_FILE], { env });
+  run(bin, ["outbound-key", "new", env.OPENWORKPLACE_OUTBOUND_KEY_FILE], { env });
   run(bin, ["migrate"], { env: { ...env, OPENWORKPLACE_DATABASE_OWNER_URL_FILE: files["owner-database-url"] } });
   step("starting the server");
   const child = spawn(bin, ["serve"], { env, stdio: ["ignore", "ignore", "pipe"] });

@@ -68,10 +68,12 @@ Every refusal outside a JMAP method response is `application/problem+json`:
 | 403 | `device_not_active` | The session's device was revoked. |
 | 403 | `unknown_device` | Binding: the key log has no such software or hardware device. |
 | 403 | `bad_signature` | Binding: the signature does not verify. |
-| 404 | `not_found` | No such route or blob, or not trial mode. |
+| 404 | `not_found` | No such route or blob, not trial mode, or the server sends no mail. |
 | 409 | `no_nonce` | Binding without a fresh nonce. |
 | 409 | `no_recipient_key` | The sample cannot be sealed: no valid receive key. |
 | 409 | `no_address` | The account has no delivery address. |
+| 413 | `too_large` | An upload over `maxSizeUpload`. |
+| 429 | `too_many_uploads` | The server is reading as many uploads as it takes at once; retry. |
 | 500 | `server_error` | Failed here. |
 | 503 | `stale_key_log` | The key log could not be refreshed; retry. |
 
@@ -316,13 +318,18 @@ Every route here needs a bound session whose device is active.
 An RFC 8620 session object:
 
 - `capabilities`: `urn:ietf:params:jmap:core` (`maxSizeRequest` 1048576,
-  `maxCallsInRequest` 16, `maxObjectsInGet` 100, `maxSizeUpload` 0) and
+  `maxCallsInRequest` 16, `maxObjectsInGet` 100, `maxSizeUpload`) and
   `https://apps.cartercole.net/ns/jmap/sealed` (`{}`).
-- `accounts`: one, `{name: address, isPersonal: true, isReadOnly: true,
+- `accounts`: one, `{name: address, isPersonal: true, isReadOnly,
   accountCapabilities: {core: {}, sealed: {deviceId}}}`.
+- Where the server sends mail, also the capability
+  `…/ns/jmap/sealed/submission` ([Sending mail](#sending-mail)), `isReadOnly: false`,
+  `maxSizeUpload` (default 37748736), `maxConcurrentUpload` 4, `maxObjectsInSet` 10.
+  Otherwise `isReadOnly: true` and `maxSizeUpload` 0.
 - `primaryAccounts` (sealed), `username`, `state`.
 - `apiUrl`, `downloadUrl` (`…/jmap/download/{accountId}/{blobId}/{name}?type={type}`).
-- `uploadUrl` and `eventSourceUrl` are listed because JMAP requires them; neither exists.
+- `uploadUrl` (`…/jmap/upload/{accountId}/`). `eventSourceUrl` is listed because JMAP
+  requires it; it does not exist.
 
 ### `POST /jmap/api`
 
@@ -358,6 +365,8 @@ with `limit`). Method errors (`["error", {"type": …, "description"?: …}, cal
 | `Mailbox/get` | sealed | `ids` null or a list; `properties`. |
 | `Email/query` | sealed | `filter`: null or `{"inMailbox": id}`. `sort`: null or newest first as above (`isAscending: false` must be written). `position` (negative counts from the end), `limit` (capped at 100, echoed when the server set it), `calculateTotal`, `collapseThreads`. No `anchor`. |
 | `Email/get` | sealed | `ids` required, at most 100; `properties`. |
+| `Identity/get` | submission | [Sending mail](#sending-mail). |
+| `EmailSubmission/get`, `/set` | submission | [Sending mail](#sending-mail). |
 
 **Mailbox**: `id`, `name`, `parentId`, `role` (`inbox`, `junk`, `trash`, `sent`,
 `drafts` or null), `sortOrder`, `totalEmails`, `unreadEmails`, `totalThreads`,
@@ -414,6 +423,189 @@ let summary = openworkplace_types::mail::Summary::decode(&cbor)?;
 raw message: the document's parts give their offsets and transfer encoding. With several
 receive keys, try the one whose wrap is present (`seal::open` returns `NoWrap`
 otherwise).
+
+## Sending mail
+
+Offered when the session resource has the capability
+`https://apps.cartercole.net/ns/jmap/sealed/submission` (below, "submission"); put it in
+`using`. Everything needs a bound session whose device is active, like the rest of JMAP.
+
+It follows RFC 8620 section 6.1 and RFC 8621 sections 6 and 7. **The one difference:** the
+server cannot read a sealed `Email`, so a submission is made from an **uploaded message**
+(`blobId`), not an `emailId`. The server sees what you send in plaintext, as SMTP needs;
+it keeps it encrypted with its own key and deletes it once every recipient is final.
+
+The account capability (`accounts[id].accountCapabilities[submission]`):
+
+```json
+{
+  "maxDelayedSend": 0,
+  "submissionExtensions": {},
+  "mailMode": "sandbox",
+  "maxRecipients": 100,
+  "maxRecipientsPerHour": 100,
+  "maxRecipientsPerDay": 500
+}
+```
+
+`mailMode` is `sandbox` (nothing leaves the server; say so on the compose screen), `relay`
+or `direct`.
+
+### To send or reply
+
+1. `Identity/get`: choose who to send as.
+2. Build the RFC 5322 message in the client.
+3. `POST` it to the upload URL.
+4. `EmailSubmission/set` with `identityId` and `blobId`.
+5. Poll `EmailSubmission/get` (there is no push yet) and show `deliveryStatus`.
+
+### `Identity/get`
+
+`ids` null or a list; `properties`. One identity per delivery address of the account:
+
+```json
+{"id": "i…", "name": "", "email": "u1a2b3c4d5e6f@openworkplace.test", "replyTo": null,
+ "bcc": null, "textSignature": "", "htmlSignature": "", "mayDelete": false}
+```
+
+There is no `Identity/set`: names and signatures belong to the client.
+
+### The message
+
+| Rule | Detail |
+|---|---|
+| Line endings | CRLF only; no NUL; no line over 998 octets. Bodies may hold 8-bit text (declare it); use base64 or quoted-printable to be safe with any relay. |
+| Header fields | ASCII, without control characters. Encode other text by RFC 2047; use A-labels for domain names. |
+| `From` | Exactly one field with one mailbox: `local@domain` or `Name <local@domain>` (the name atoms or a quoted string; no comments, groups or lists). It must be the identity's address, or it with a `+tag`. |
+| `Sender` | If present, one mailbox the account may send as. |
+| Once at most | `Date`, `Sender`, `Reply-To`, `To`, `Cc`, `Bcc`, `Message-ID`, `Subject`, `In-Reply-To`, `References`, `MIME-Version`, `Content-Type`, `Content-Transfer-Encoding`. |
+| Refused | Any `Resent-` field. |
+| Added | `Date` and `Message-ID`, when missing. |
+| Removed | `Bcc` from what is sent (the sender's copy keeps it); `Return-Path`, `Received`, `Delivered-To`, `DKIM-Signature`, `ARC-*`, `Authentication-Results`, `X-OpenWorkplace-*` and the like, which only servers write. |
+| Replying | Set `In-Reply-To` to the original's `Message-ID` and `References` to its `References` followed by that id (RFC 5322 section 3.6.4); both are in the decrypted document. They are sent and DKIM-signed as written. Marking the original `$answered` is not possible yet (no `Email/set`). |
+
+### `POST /jmap/upload/{accountId}/`
+
+The headers of every `POST` (`X-OpenWorkplace-Request: 1`, same origin), with the message
+as the body and `Content-Type: message/rfc822`. Answers `201`:
+
+```json
+{"accountId": "a…", "blobId": "u…", "type": "message/rfc822", "size": 1234}
+```
+
+Errors: `401`, `403` (`csrf`, `device_not_bound`, `device_not_active`), `404` (another
+account, or no submission here), `413` `too_large`, `429` `too_many_uploads`.
+
+An upload is private to the account, is kept encrypted for an hour, is consumed by the
+submission that uses it and cannot be downloaded. An account holds at most 20 uploads and
+three times `maxSizeUpload`; the oldest go first.
+
+### `EmailSubmission/set`
+
+```json
+["EmailSubmission/set", {
+  "accountId": "a…",
+  "create": {"c1": {
+    "identityId": "i…",
+    "blobId": "u…",
+    "envelope": null
+  }}
+}, "s"]
+```
+
+| Property of `create` | Rule |
+|---|---|
+| `identityId`, `blobId` | Required. No other property but `envelope`; `emailId` is refused. |
+| `envelope` | Null or left out: sender is `From`, recipients every address of `To`, `Cc` and `Bcc`, once each. Otherwise `{"mailFrom": {"email"}, "rcptTo": [{"email"}, …]}`; `mailFrom` must be the `From` address; no `parameters`. |
+
+`created.c1` is the whole object below. `emailId` is the **Sent copy**, which the server
+sealed to the account's devices (keyword `$seen`, in the `sent` mailbox, with `Bcc`) in
+the same transaction that queued the message. If the request's outcome is unknown, send it
+again: an upload sends only once (the second try answers `invalidProperties` on
+`blobId`), and `EmailSubmission/get` shows what was queued.
+
+SetErrors of `notCreated` (all have `description`):
+
+| `type` | Extra | When |
+|---|---|---|
+| `invalidProperties` | `properties` | Unknown identity (`identityId`); the upload expired or was used (`blobId`); a malformed object or envelope. |
+| `invalidEmail` | `properties` (the field) | The message breaks a rule above. |
+| `forbiddenFrom` | | `From` or `Sender` is not an address the identity or account may send as. |
+| `forbiddenMailFrom` | | `envelope.mailFrom` is not the author. |
+| `forbiddenToSend` | | No device of the account has a valid receive key; in `direct` mode, the domain has no DKIM key. |
+| `noRecipients` | | |
+| `invalidRecipients` | `invalidRecipients` | Not ASCII `local@domain` with a dot in the domain. |
+| `tooManyRecipients` | `maxRecipients` | Over 100. |
+| `tooLarge` | `maxSize` | |
+| `rateLimit` | | The hourly or daily recipient limit. The upload is kept. |
+| `serverFail` | | |
+
+`update` takes only `{"undoStatus": "canceled"}`: it withdraws the recipients still
+waiting. `cannotUnsend` if a worker holds one, any has been delivered, or none waits. The
+Sent copy stays. `destroy` answers `forbidden` (the server removes a finished submission
+after 30 days). `ifInState` works. `onSuccessUpdateEmail` and `onSuccessDestroyEmail`
+must be absent (`invalidArguments`). At most 10 creations and changes per call
+(`requestTooLarge`).
+
+### `EmailSubmission/get`
+
+`ids` null (the newest 100) or at most 100; `properties`. There is no `/query` or
+`/changes`.
+
+```json
+{
+  "id": "s…",
+  "identityId": "i…",
+  "emailId": "m…",
+  "threadId": "t…",
+  "envelope": {"mailFrom": {"email": "ada@example.com", "parameters": null},
+               "rcptTo": [{"email": "bob@remote.example", "parameters": null}]},
+  "sendAt": "2026-11-27T10:00:00Z",
+  "undoStatus": "final",
+  "deliveryStatus": {
+    "bob@remote.example": {
+      "smtpReply": "250 2.0.0 Captured by sandbox mode: nothing left this server",
+      "delivered": "unknown",
+      "displayed": "unknown"
+    }
+  },
+  "dsnBlobIds": [],
+  "mdnBlobIds": [],
+  "sealedDelivery": {
+    "bob@remote.example": {
+      "state": "captured",
+      "attempts": 1,
+      "nextAttempt": null,
+      "mx": null,
+      "tls": null,
+      "dkimSelectors": ["openworkplace-r1", "openworkplace-e1"]
+    }
+  }
+}
+```
+
+`undoStatus`: `pending` while recipients wait and none has gone (cancelling works),
+`canceled`, or `final`.
+
+`sealedDelivery` is the vendor detail to show people:
+
+| `state` | `delivered` | Say |
+|---|---|---|
+| `queued`, `leased` | `queued` | Sending; after a failed attempt, `smtpReply` says why and `nextAttempt` when. |
+| `frozen` | `queued` | Stuck; it will expire unless an operator acts. |
+| `delivered` | `yes` | In a mailbox on this server. |
+| `relayed` | `unknown` | Accepted by the next server. |
+| `captured` | `unknown` | Sandbox: **not sent**. |
+| `failed` | `no` | Refused. A bounce is in the Inbox. |
+| `expired` | `no` | Not delivered in five days. A bounce is in the Inbox. |
+| `canceled` | `no` | Withdrawn. |
+
+`tls` is `none` (**sent in cleartext: show it**), `unverified` (encrypted, certificate not
+verified), `verified` or null.
+
+**Bounces** are ordinary sealed mail in the Inbox (`multipart/report`, RFC 3464, from
+`mailer-daemon@` the sender's domain). `dsnBlobIds` are their `Email.blobId`s. A delivery
+still waiting after 4 and after 24 hours is also reported (`Action: delayed`).
 
 ## Static files and headers
 

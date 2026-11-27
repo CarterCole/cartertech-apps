@@ -20,6 +20,7 @@ use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value, json};
 
 use super::session::{self, Bound, bound};
+use super::submission;
 use super::{App, MAX_BODY, Problem, same_origin, sha256};
 
 /// RFC 8620.
@@ -27,8 +28,12 @@ const CORE: &str = "urn:ietf:params:jmap:core";
 /// Mail whose content only the account's devices can read.
 const SEALED: &str = "https://apps.cartercole.net/ns/jmap/sealed";
 
+/// Submission of mail by an account whose content is sealed: `Identity` and
+/// `EmailSubmission`, made from an upload.
+pub const SUBMISSION: &str = "https://apps.cartercole.net/ns/jmap/sealed/submission";
+
 const MAX_CALLS: usize = 16;
-const MAX_GET: usize = 100;
+pub(super) const MAX_GET: usize = 100;
 /// The most octets of JSON that result references may copy in one request. Without a
 /// bound, references to references multiply.
 const MAX_REFERENCED: usize = 4 * MAX_BODY;
@@ -100,12 +105,15 @@ async fn resource(app: &App, who: &Bound) -> Result<Value, Problem> {
         "username": address,
         "apiUrl": format!("{origin}/jmap/api"),
         "downloadUrl": format!("{origin}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?type={{type}}"),
-        // Neither is offered yet; the properties are required.
+        // Uploads exist with submission; there is no push yet. The properties are required.
         "uploadUrl": format!("{origin}/jmap/upload/{{accountId}}/"),
         "eventSourceUrl": format!(
             "{origin}/jmap/eventsource/?types={{types}}&closeafter={{closeafter}}&ping={{ping}}"
         ),
     });
+    if let Some(outbound) = &app.outbound {
+        submission::advertise(&mut session, &account, outbound);
+    }
     let state = BASE64URL_NOPAD.encode(&sha256(&[session.to_string().as_bytes()]));
     if let Some(object) = session.as_object_mut() {
         object.insert("state".into(), state.get(..16).unwrap_or(&state).into());
@@ -279,7 +287,9 @@ pub async fn api(
             "the JSON is not a JMAP Request",
         )
     })?;
-    if asked.using.iter().any(|u| u != CORE && u != SEALED) {
+    let known =
+        |u: &String| u == CORE || u == SEALED || (u == SUBMISSION && app.outbound.is_some());
+    if !asked.using.iter().all(known) {
         return Err(refuse(
             "urn:ietf:params:jmap:error:unknownCapability",
             "unknownCapability",
@@ -291,11 +301,22 @@ pub async fn api(
     }
     let mut responses: Vec<(String, Value, String)> = Vec::new();
     let mut budget = MAX_REFERENCED;
+    // What this request created, by creation id.
+    let mut made = Map::new();
     for call in asked.calls {
         let result = match resolve(call.arguments, &responses, &mut budget) {
             Ok(arguments) => invoke(&app, &who, &asked.using, &call.name, arguments).await,
             Err(e) => Err(e),
         };
+        if let Ok(response) = &result
+            && let Some(created) = response.get("created").and_then(Value::as_object)
+        {
+            for (key, object) in created {
+                if let Some(id) = object.get("id") {
+                    made.insert(key.clone(), id.clone());
+                }
+            }
+        }
         responses.push(match result {
             Ok(response) => (call.name, response, call.id),
             Err(e) => ("error".into(), e.to_json(), call.id),
@@ -306,7 +327,10 @@ pub async fn api(
         "methodResponses": responses,
         "sessionState": state.get("state"),
     });
-    if let (Some(created), Some(object)) = (asked.created_ids, response.as_object_mut()) {
+    if let (Some(mut created), Some(object)) = (asked.created_ids, response.as_object_mut()) {
+        if let Some(created) = created.as_object_mut() {
+            created.extend(made);
+        }
         object.insert("createdIds".into(), created);
     }
     Ok(Json(response))
@@ -316,20 +340,20 @@ pub async fn api(
 
 /// A method-level error (RFC 8620 section 3.6.2).
 #[derive(Debug)]
-struct MethodError {
+pub(super) struct MethodError {
     kind: &'static str,
     description: Option<String>,
 }
 
 impl MethodError {
-    fn new(kind: &'static str) -> Self {
+    pub(super) fn new(kind: &'static str) -> Self {
         MethodError {
             kind,
             description: None,
         }
     }
 
-    fn arguments(why: impl Into<String>) -> Self {
+    pub(super) fn arguments(why: impl Into<String>) -> Self {
         MethodError {
             kind: "invalidArguments",
             description: Some(why.into()),
@@ -337,7 +361,7 @@ impl MethodError {
     }
 
     /// Something failed here. The cause goes to the log, by its code only.
-    fn server(code: &str) -> Self {
+    pub(super) fn server(code: &str) -> Self {
         tracing::error!(code, "a JMAP method failed");
         MethodError::new("serverFail")
     }
@@ -434,7 +458,7 @@ fn resolve(
 
 /// The arguments of a method on an account: `accountId` is the session's, and nothing
 /// but `known` besides.
-fn account_arguments(
+pub(super) fn account_arguments(
     who: &Bound,
     arguments: &Map<String, Value>,
     known: &[&str],
@@ -458,12 +482,15 @@ fn account_arguments(
 }
 
 /// An argument that may be left out or null.
-fn optional<'a>(arguments: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
+pub(super) fn optional<'a>(arguments: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
     arguments.get(name).filter(|v| !v.is_null())
 }
 
 /// An argument that is a list of strings, if it is there.
-fn strings(arguments: &Map<String, Value>, name: &str) -> Result<Option<Vec<String>>, MethodError> {
+pub(super) fn strings(
+    arguments: &Map<String, Value>,
+    name: &str,
+) -> Result<Option<Vec<String>>, MethodError> {
     optional(arguments, name)
         .map(|v| {
             serde_json::from_value(v.clone())
@@ -473,7 +500,7 @@ fn strings(arguments: &Map<String, Value>, name: &str) -> Result<Option<Vec<Stri
 }
 
 /// The `properties` of a `/get`: all of `known` if left out; `id` always.
-fn properties(
+pub(super) fn properties(
     arguments: &Map<String, Value>,
     known: &[&'static str],
 ) -> Result<BTreeSet<&'static str>, MethodError> {
@@ -491,7 +518,7 @@ fn properties(
     Ok(out)
 }
 
-fn only(object: Value, wanted: &BTreeSet<&str>) -> Value {
+pub(super) fn only(object: Value, wanted: &BTreeSet<&str>) -> Value {
     let Value::Object(mut object) = object else {
         return object;
     };
@@ -509,6 +536,7 @@ async fn invoke(
     let needs = match name {
         "Core/echo" => CORE,
         "Mailbox/get" | "Email/query" | "Email/get" => SEALED,
+        "Identity/get" | "EmailSubmission/get" | "EmailSubmission/set" => SUBMISSION,
         _ => return Err(MethodError::new("unknownMethod")),
     };
     if !using.contains(needs) {
@@ -518,6 +546,9 @@ async fn invoke(
         "Core/echo" => Ok(Value::Object(arguments)),
         "Mailbox/get" => mailbox_get(app, who, &arguments).await,
         "Email/query" => email_query(app, who, &arguments).await,
+        "Identity/get" => submission::identity_get(app, who, &arguments).await,
+        "EmailSubmission/get" => submission::get(app, who, &arguments).await,
+        "EmailSubmission/set" => submission::set(app, who, &arguments).await,
         _ => email_get(app, who, &arguments).await,
     }
 }
@@ -553,7 +584,7 @@ fn mailbox(m: &Mailbox) -> Value {
 }
 
 /// The account's change counter, as a JMAP state.
-async fn state(app: &App, who: &Bound) -> Result<String, MethodError> {
+pub(super) async fn state(app: &App, who: &Bound) -> Result<String, MethodError> {
     Ok(app.store.account(who.scope).await?.modseq.to_string())
 }
 

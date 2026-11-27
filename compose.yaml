@@ -2,6 +2,7 @@
 # STARTTLS with a throwaway certificate that senders cannot verify, sender authentication
 # is off so test mail works without public DNS, the web app speaks plain HTTP, and trial
 # mode gives everyone who signs up an account. Both ports are published on loopback only.
+# Outbound mail is in sandbox mode, which sends nothing to other servers.
 # Nothing is downloaded while it runs.
 #
 #   docker compose up --build -d        (needs ../../kith-openworkplace; see Dockerfile)
@@ -16,9 +17,9 @@ name: openworkplace
 services:
   secrets:
     image: postgres:17-alpine
-    # Writes the two database passwords and the binding key once. /secrets is for the
-    # database and the migration; /runtime is all the server sees. uid 65532 reads the
-    # database URLs and the binding key.
+    # Writes the two database passwords, the binding key and the outbound key once.
+    # /secrets is for the database and the migration; /runtime is all the server sees.
+    # uid 65532 reads the database URLs and the two keys.
     entrypoint: ["sh", "-eu", "-c"]
     command:
       - |
@@ -43,6 +44,13 @@ services:
         chown 65532:65532 /runtime/binding-key.new
         chmod 0400 /runtime/binding-key.new
         mv -f /runtime/binding-key.new /runtime/binding-key
+        # Encrypts queued mail and DKIM private keys. Never stored in the database.
+        [ -s /secrets/outbound-key ] || random > /secrets/outbound-key
+        chmod 0400 /secrets/outbound-key
+        cp -f /secrets/outbound-key /runtime/outbound-key.new
+        chown 65532:65532 /runtime/outbound-key.new
+        chmod 0400 /runtime/outbound-key.new
+        mv -f /runtime/outbound-key.new /runtime/outbound-key
     volumes:
       - secrets:/secrets
       - runtime-secrets:/runtime
@@ -110,6 +118,10 @@ services:
     environment:
       OPENWORKPLACE_DATABASE_URL_FILE: /secrets/database-url
       OPENWORKPLACE_BINDING_KEY_FILE: /secrets/binding-key
+      # Outbound mail. In the sandbox nothing leaves the machine: mail for other servers
+      # is recorded as captured, and the sender sees that.
+      OPENWORKPLACE_MAIL_MODE: sandbox
+      OPENWORKPLACE_OUTBOUND_KEY_FILE: /secrets/outbound-key
       OPENWORKPLACE_HOSTNAME: localhost
       OPENWORKPLACE_SMTP_LISTEN: 0.0.0.0:2525
       # For trials only: a certificate made at each start, which senders cannot verify.
