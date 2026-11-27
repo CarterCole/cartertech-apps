@@ -221,6 +221,10 @@ pub trait FileStore: Send + Sync + 'static {
     /// The account's tree and shared folders.
     async fn file_tree(&self, scope: AccountScope) -> Result<FileTree>;
 
+    /// The folders the account shares, or is making shared: [`FileTree::shares`] alone,
+    /// with no lock and nothing else read.
+    async fn folder_shares(&self, scope: AccountScope) -> Result<Vec<FolderShare>>;
+
     /// Every version of each of `nodes`, oldest first.
     async fn file_versions(
         &self,
@@ -306,6 +310,20 @@ fn share_row(row: &sqlx::postgres::PgRow) -> Result<FolderShare> {
         owner_did: row.try_get("owner_did")?,
         active: row.try_get("active")?,
     })
+}
+
+/// The folder shares the account owns.
+async fn owned(tx: &mut PgConnection, keys: Keys) -> Result<Vec<FolderShare>> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "{SHARE} WHERE s.tenant_no = $1 AND s.owner_no = $2 ORDER BY s.node_id"
+    )))
+    .bind(keys.tenant)
+    .bind(keys.account)
+    .fetch_all(tx)
+    .await?
+    .iter()
+    .map(share_row)
+    .collect()
 }
 
 /// The account's state row, made if missing and locked until the transaction ends.
@@ -699,22 +717,20 @@ impl FileStore for PgStore {
             })
         })
         .collect::<Result<_>>()?;
-        let shares = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "{SHARE} WHERE s.tenant_no = $1 AND s.owner_no = $2 ORDER BY s.node_id"
-        )))
-        .bind(keys.tenant)
-        .bind(keys.account)
-        .fetch_all(&mut *tx)
-        .await?
-        .iter()
-        .map(share_row)
-        .collect::<Result<_>>()?;
+        let shares = owned(&mut tx, keys).await?;
         tx.commit().await?;
         Ok(FileTree {
             state: unsigned(state)?,
             nodes,
             shares,
         })
+    }
+
+    async fn folder_shares(&self, scope: AccountScope) -> Result<Vec<FolderShare>> {
+        let (mut tx, keys) = self.open(scope).await?;
+        let shares = owned(&mut tx, keys).await?;
+        tx.commit().await?;
+        Ok(shares)
     }
 
     async fn file_versions(

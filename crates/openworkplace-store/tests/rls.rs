@@ -804,6 +804,7 @@ async fn the_store_of_one_tenant_cannot_touch_another() {
 
     // Files: likewise.
     none(s.file_tree(wrong).await.unwrap_err());
+    none(s.folder_shares(wrong).await.unwrap_err());
     none(s.file_versions(wrong, &[]).await.unwrap_err());
     none(s.file_wraps(wrong, &[]).await.unwrap_err());
     none(

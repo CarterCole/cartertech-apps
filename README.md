@@ -1,8 +1,8 @@
 # OpenWorkplace
 
 An open-source, sealed-by-default alternative to Google Workspace, built on
-[Kith](https://github.com/CarterCole/kith). Mail first; files, calendar, tasks, contacts and
-notes follow.
+[Kith](https://github.com/CarterCole/kith). Mail first, then files; calendar, tasks, contacts
+and notes follow.
 
 > **Status: early development. Do not use it for real mail.**
 
@@ -35,7 +35,12 @@ notes follow.
   members with a role and a choice of history, removal with a new key, keys for a new
   device, send-as and send-on-behalf. All signing and sealing happens in the browser. See
   [Shared mailboxes](#shared-mailboxes).
-- A Docker image (about 46 MB) with the web client.
+- Files in the web app: folders and documents, upload by button or drag and drop (large
+  files sealed and sent in parts), download, rename, move, trash, version history with
+  restore, previews of images, PDFs and text that load nothing, and folders shared with
+  other people through Kith grants, with a new key when someone is removed. See
+  [Files](#files).
+- A Docker image (about 46 MB before Files; not rebuilt since) with the web client.
 
 Design: [docs/design.md](docs/design.md). Requirements and decisions:
 [docs/requirements.md](docs/requirements.md).
@@ -266,6 +271,26 @@ Mail to a shared mailbox is deferred (`451`) while its sharing log was not confi
 the last 120 seconds, while it has no key, and after a reader or one of their devices is
 removed, until a manager's device makes a new key.
 
+## Files
+
+In the web app choose **Files**. Names and contents are sealed in the browser: the server
+sees the shape of the tree, padded sizes and times, and who wrote what. The design is
+[docs/files.md](docs/files.md), the API [docs/web-api.md](docs/web-api.md#files).
+
+1. **Make folder**, then **Upload files** or drop files on the list. A file of the same
+   name becomes its next version. Choose a file to preview or download it, see and restore
+   **Versions**, rename it, move it or put it in the **Trash**.
+2. To share, open a folder's **Details**, then **Sharing**. This needs your organisation,
+   which the first administrator sets up there (the same one as for shared mailboxes).
+3. **Share this folder**, look someone up by address, compare their fingerprint and choose
+   whether they may only view or also change. They see it under **Shared by** your address,
+   earlier versions included. **Remove** takes their access away and replaces the folder's
+   key in one step.
+
+A browser sees the files of your own account that were uploaded after it was added (and
+everything in folders whose keys it was sent). Limits: 2 GiB a file, 10 GiB an account.
+What is not built is listed in [docs/files.md](docs/files.md#9-left-out).
+
 ## TLS and limits
 
 | Setting | Meaning |
@@ -291,8 +316,8 @@ scripts/check.sh
 That formats, lints, tests, builds the browser crates for wasm32 and runs
 `scripts/smoke.sh`, which needs Docker for a throwaway Postgres, `python3` and `openssl`.
 With Google Chrome and Node 22 or later it also runs `scripts/web-smoke.mjs`: the web client
-in headless Chrome with virtual passkeys, two accounts sending to each other and sharing a
-mailbox, with a second browser for one of them. The database tests run when
+in headless Chrome with virtual passkeys, two accounts sending to each other, sharing a
+mailbox (with a second browser for one of them) and sharing a folder of files. The database tests run when
 `OPENWORKPLACE_TEST_DATABASE_URL` is set (`scripts/test-db.sh`).
 
 Apache-2.0. See [LICENSE](LICENSE).

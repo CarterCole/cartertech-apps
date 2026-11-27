@@ -713,7 +713,7 @@ pub async fn directory(
         }
     }
     if !sharer && who.access == Access::All {
-        sharer = !app.store.file_tree(who.scope).await?.shares.is_empty();
+        sharer = !app.store.folder_shares(who.scope).await?.is_empty();
     }
     if !sharer {
         return Err(Problem::forbidden(
@@ -793,7 +793,7 @@ pub async fn readable(app: &App, who: &Bound) -> Result<Vec<AccountScope>, Probl
         }
     }
     // An owner holds no grant on what is theirs.
-    for share in app.store.file_tree(who.scope).await?.shares {
+    for share in app.store.folder_shares(who.scope).await? {
         named.push(AccountScope {
             tenant: who.scope.tenant,
             account: share.container,

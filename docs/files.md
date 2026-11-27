@@ -115,7 +115,8 @@ person container, once.
    the ring to its own devices (`POST /api/files/shared/{a}/ring`).
 2. **Activate**: the browser rewraps every object under the folder to the inbound key
    (`POST /api/files/shared/{a}/wraps`). The request names the file state it was made from;
-   it can be repeated. Until it succeeds the folder is not shared.
+   it can be repeated. Until it succeeds the folder is not shared. The browser must be able
+   to open every object under the folder.
 3. **Add**: `POST /api/shared/{a}/members`, as for a mailbox, always with the whole history:
    someone given a folder sees its files.
 4. **Another device** of a member or the owner gets its keys through `GET /api/shares/pending`.
@@ -143,9 +144,15 @@ session lists each shared folder as an account.
 
 Browse with breadcrumbs, new folder, upload by button and drag and drop, download, rename,
 move, trash, version history with restore, sharing, "Shared with me". Previews of images
-and PDFs are drawn in `iframe sandbox=""` under `default-src 'none'; img-src data:`:
-nothing in a file can run or load. PDF pages are rasterised in WASM by the `hayro` crate
-rather than by PDF.js (see "Left out").
+PDFs and text are drawn in `iframe sandbox=""` under `default-src 'none'; img-src data:`:
+nothing in a file can run or load. What a file is comes from its bytes; SVG and HTML are
+only ever shown as text. PDF pages (the first 10) are rasterised in WASM by the `hayro`
+crate rather than by PDF.js, which would have meant vendoring a JavaScript package; the
+owner can overrule. It costs module size (9.2 MB, 3.0 MB gzipped, from 2.8 and 1.04), and
+the renderer runs in the app's own module, so a PDF that makes it panic stops the page
+until it is reloaded. Moving it to a worker with its own module would fix both.
+
+A download is gathered as browser blobs and saved only after the last chunk verified.
 
 ## 8. Build order
 
@@ -158,6 +165,10 @@ rather than by PDF.js (see "Left out").
 | 5 | web client |
 | 6 | headless-Chrome flows, documents |
 
+All six are built. Tests: `openworkplace-types::files`, the server's
+`tests/shared/files.rs`, the web client's `files` and `preview`, and the Files part of
+`scripts/web-smoke.mjs`. Not run against the Docker image.
+
 ## 9. Left out
 
 - Giving a **new device the old files** of one's own account (it sees what is uploaded after
@@ -168,7 +179,14 @@ rather than by PDF.js (see "Left out").
 - Search, thumbnails, offline replica, push (`FileNode/changes`), `/query`, WebDAV, quotas
   per tenant or configurable limits, version pruning and retention.
 - Resuming a broken upload (it starts again; the parts are swept).
-- PDF.js and text selection in PDFs; previews above 32 MiB; office documents.
+- PDF.js and text selection in PDFs; the character maps of fonts a PDF leaves out (CJK);
+  previews above 32 MiB; office documents.
+- Folder upload, selecting several items, thumbnails, sorting; a progress bar or cancel.
+- The Files screen does not refresh itself. Keys for a member's new device are sent when
+  the owner opens the folder's Sharing and presses the button.
+- Server: uploads are not limited per identity beyond four at once in the process; parts
+  of an abandoned upload count against the quota for a day. A folder removed for good
+  leaves its empty container account and ring behind.
 - Deleting wraps made to a device that is later revoked (as for mail).
 
 ## 10. Kith gaps
