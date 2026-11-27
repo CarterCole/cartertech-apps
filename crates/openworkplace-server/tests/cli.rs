@@ -111,3 +111,63 @@ fn a_trial_identity_and_binding_key_are_made_without_printing_secrets() {
     assert!(revoked.status.success(), "{}", text(&revoked.stderr));
     std::fs::remove_dir_all(base).unwrap();
 }
+
+/// Answer one request on a loopback port with `status`; the port and the request line.
+fn answering(status: &'static str) -> (u16, std::thread::JoinHandle<String>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+        let request = lines.next().unwrap().unwrap();
+        while !lines.next().unwrap().unwrap().is_empty() {}
+        let body = "{\"database\":false}";
+        let answer = format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        (&stream).write_all(answer.as_bytes()).unwrap();
+        request
+    });
+    (port, served)
+}
+
+#[test]
+fn healthcheck_asks_this_server_whether_it_is_ready() {
+    // The address the server listens on, a wildcard asked on loopback; or the health
+    // listener where there is one. A proxy in the environment is not used.
+    for (setting, host) in [
+        ("OPENWORKPLACE_APP_LISTEN", "127.0.0.1"),
+        ("OPENWORKPLACE_APP_LISTEN", "0.0.0.0"),
+        ("OPENWORKPLACE_HTTP_LISTEN", "127.0.0.1"),
+    ] {
+        let (port, served) = answering("200 OK");
+        let address = format!("{host}:{port}");
+        let healthy = run(
+            &["healthcheck"],
+            &[
+                (setting, address.as_str()),
+                ("http_proxy", "http://192.0.2.1:9"),
+            ],
+        );
+        assert!(healthy.status.success(), "{}", text(&healthy.stderr));
+        assert_eq!(served.join().unwrap(), "GET /readyz HTTP/1.1");
+    }
+    let (port, served) = answering("503 Service Unavailable");
+    let address = format!("127.0.0.1:{port}");
+    let unready = run(&["healthcheck"], &[("OPENWORKPLACE_APP_LISTEN", &address)]);
+    assert_eq!(unready.status.code(), Some(1));
+    let error = text(&unready.stderr);
+    assert!(
+        error.contains("503")
+            && error.contains("\"database\":false")
+            && error.contains("[unhealthy]"),
+        "{error}"
+    );
+    served.join().unwrap();
+    // Nobody listening: the port was just given back.
+    let gone = run(&["healthcheck"], &[("OPENWORKPLACE_APP_LISTEN", &address)]);
+    assert_eq!(gone.status.code(), Some(1));
+    assert!(text(&gone.stderr).contains("[unhealthy]"));
+}

@@ -19,6 +19,7 @@ mod custody;
 mod device;
 mod dns;
 mod error;
+mod healthcheck;
 mod hub;
 mod identity;
 mod mail;
@@ -125,6 +126,9 @@ enum Command {
     Migrate,
     /// Run the SMTP receiver and the web listener.
     Serve,
+    /// Ask the server running with these settings whether it is ready (`/readyz`), and
+    /// exit 1 if not.
+    Healthcheck,
     /// Tenants.
     #[command(subcommand)]
     Tenant(TenantCommand),
@@ -401,6 +405,7 @@ async fn run(command: Command, env: &Env) -> Result<ExitCode, Error> {
     match command {
         Command::Migrate => admin::migrate(env, &mut out).await?,
         Command::Serve => serve::run(env).await?,
+        Command::Healthcheck => healthcheck::run(env, &mut out).await?,
         Command::Tenant(TenantCommand::Create) => admin::create_tenant(env, &mut out).await?,
         Command::Invite(InviteCommand::Create { days }) => {
             admin::create_invitation(env, days, &mut out).await?;
@@ -511,6 +516,7 @@ mod tests {
         for line in [
             vec!["migrate"],
             vec!["serve"],
+            vec!["healthcheck"],
             vec!["tenant", "create"],
             vec!["invite", "create", "--days", "3"],
             vec!["org", "admin", "--account", &account],

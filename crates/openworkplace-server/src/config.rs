@@ -39,6 +39,7 @@ const TRIAL_DOMAIN: &str = "OPENWORKPLACE_TRIAL_DOMAIN";
 const APP_LIMITS: &str = "OPENWORKPLACE_APP_LIMITS";
 const BEHIND_PROXY: &str = "OPENWORKPLACE_APP_BEHIND_PROXY";
 const SIGNUP: &str = "OPENWORKPLACE_SIGNUP";
+const HTTP_LISTEN: &str = "OPENWORKPLACE_HTTP_LISTEN";
 const KEY_STATE_DIR: &str = "OPENWORKPLACE_KEY_STATE_DIR";
 
 /// A source of settings: the process environment, or a map in tests.
@@ -321,6 +322,15 @@ impl Env {
         }
     }
 
+    /// Where this server's `/readyz` is: the health listener's address if there is
+    /// one, else the web listener's.
+    pub fn health_target(&self) -> Result<SocketAddr, Error> {
+        if self.get(HTTP_LISTEN).is_some() {
+            return self.address(HTTP_LISTEN, "");
+        }
+        self.address(APP_LISTEN, "127.0.0.1:8080")
+    }
+
     /// The directory of the blob store.
     pub fn blob_dir(&self) -> Result<PathBuf, Error> {
         self.get("OPENWORKPLACE_BLOB_DIR")
@@ -494,8 +504,8 @@ impl ServeConfig {
             )));
         }
         let health_listen = env
-            .get("OPENWORKPLACE_HTTP_LISTEN")
-            .map(|_| env.address("OPENWORKPLACE_HTTP_LISTEN", ""))
+            .get(HTTP_LISTEN)
+            .map(|_| env.address(HTTP_LISTEN, ""))
             .transpose()?;
         if health_listen.is_some_and(|a| !is_loopback(a)) {
             return Err(bad("OPENWORKPLACE_HTTP_LISTEN must be a loopback address"));

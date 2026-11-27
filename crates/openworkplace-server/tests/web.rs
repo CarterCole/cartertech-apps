@@ -90,49 +90,60 @@ impl Server {
         std::fs::write(dir.join("web/index.html"), "<p>the client</p>").unwrap();
         std::fs::write(dir.join("database-url"), &db.app_url).unwrap();
         std::fs::write(dir.join("binding-key"), "ab".repeat(32)).unwrap();
-        // The issuer names the port, so it is chosen before the server starts.
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let origin = format!("http://localhost:{port}");
-        let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
         std::fs::write(dir.join("outbound-key"), "cd".repeat(32)).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_openworkplace"));
-        command
-            .arg("serve")
-            .env_clear()
-            .env("OPENWORKPLACE_DATABASE_URL_FILE", path("database-url"))
-            .env("OPENWORKPLACE_BINDING_KEY_FILE", path("binding-key"))
-            .env("OPENWORKPLACE_BLOB_DIR", path("blobs"))
-            .env("OPENWORKPLACE_SMTP_LISTEN", "127.0.0.1:0")
-            .env("OPENWORKPLACE_SMTP_AUTH", "none")
-            .env("OPENWORKPLACE_APP_LISTEN", format!("127.0.0.1:{port}"))
-            .env("OPENWORKPLACE_PUBLIC_URL", &origin)
-            .env("OPENWORKPLACE_WEB_DIR", path("web"))
-            .env("OPENWORKPLACE_HUB_DATA_DIR", path("hub"))
-            .env("OPENWORKPLACE_TRIAL", trial.to_string())
-            // A revocation is seen within half of this.
-            .env("OPENWORKPLACE_KEY_LOG_MAX_AGE_SECS", "2")
-            .env("RUST_LOG", "debug")
-            .stderr(Stdio::piped());
-        if outbound {
-            command.env("OPENWORKPLACE_OUTBOUND_KEY_FILE", path("outbound-key"));
-        }
-        command.envs(settings.iter().copied());
-        let mut child = command.spawn().unwrap();
-        let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
-        let mut seen = Vec::new();
-        let smtp = loop {
-            let Some(line) = log.next() else {
-                panic!("the server stopped: {seen:#?}");
-            };
-            let line = line.unwrap();
-            if let Some((_, rest)) = line.split_once(" smtp=") {
-                break rest.split(' ').next().unwrap().parse().unwrap();
+        // The issuer names the port, so it is chosen before the server starts, and
+        // another process may take it in between: then another is chosen.
+        let mut tries = 0;
+        let (child, log, seen, origin, smtp) = loop {
+            tries += 1;
+            let port = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let origin = format!("http://localhost:{port}");
+            let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_openworkplace"));
+            command
+                .arg("serve")
+                .env_clear()
+                .env("OPENWORKPLACE_DATABASE_URL_FILE", path("database-url"))
+                .env("OPENWORKPLACE_BINDING_KEY_FILE", path("binding-key"))
+                .env("OPENWORKPLACE_BLOB_DIR", path("blobs"))
+                .env("OPENWORKPLACE_SMTP_LISTEN", "127.0.0.1:0")
+                .env("OPENWORKPLACE_SMTP_AUTH", "none")
+                .env("OPENWORKPLACE_APP_LISTEN", format!("127.0.0.1:{port}"))
+                .env("OPENWORKPLACE_PUBLIC_URL", &origin)
+                .env("OPENWORKPLACE_WEB_DIR", path("web"))
+                .env("OPENWORKPLACE_HUB_DATA_DIR", path("hub"))
+                .env("OPENWORKPLACE_TRIAL", trial.to_string())
+                // A revocation is seen within half of this.
+                .env("OPENWORKPLACE_KEY_LOG_MAX_AGE_SECS", "2")
+                .env("RUST_LOG", "debug")
+                .stderr(Stdio::piped());
+            if outbound {
+                command.env("OPENWORKPLACE_OUTBOUND_KEY_FILE", path("outbound-key"));
             }
-            seen.push(line);
+            command.envs(settings.iter().copied());
+            let mut child = command.spawn().unwrap();
+            let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
+            let mut seen = Vec::new();
+            let smtp = loop {
+                let Some(line) = log.next() else {
+                    break None;
+                };
+                let line = line.unwrap();
+                if let Some((_, rest)) = line.split_once(" smtp=") {
+                    break Some(rest.split(' ').next().unwrap().parse().unwrap());
+                }
+                seen.push(line);
+            };
+            if let Some(smtp) = smtp {
+                break (child, log, seen, origin, smtp);
+            }
+            let _ = child.wait();
+            let taken = seen.iter().any(|l| l.contains("Address already in use"));
+            assert!(taken && tries < 5, "the server stopped: {seen:#?}");
         };
         // Keep reading, so the server never blocks on a full pipe.
         let kept = Arc::new(Mutex::new(seen));

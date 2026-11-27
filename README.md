@@ -57,6 +57,9 @@ Compose starts Postgres, creates the restricted database role the server runs as
 the schema as its owner (the `migrate` service), then starts the server, which is given no
 owner credential. A volume from an earlier version is upgraded in place by the same steps.
 
+The image checks its own health (`openworkplace healthcheck`, which asks `/readyz`), so
+`docker compose ps` shows whether the server is ready.
+
 The web app listens on `http://localhost:8080`; `OPENWORKPLACE_APP_PORT` publishes
 another port. See [Try it in a browser](#try-it-in-a-browser).
 

@@ -64,6 +64,9 @@ pub enum Error {
         /// The cause.
         source: std::io::Error,
     },
+    /// The running server is not ready, or does not answer.
+    #[error("not ready: {0}")]
+    Unhealthy(String),
     /// Input or output failed.
     #[error("{0}")]
     Io(#[from] std::io::Error),
@@ -89,6 +92,7 @@ impl Error {
             #[cfg(feature = "embedded-hub")]
             Error::Hub(_) => "hub",
             Error::Server { .. } => "server",
+            Error::Unhealthy(_) => "unhealthy",
             Error::Io(_) => "io",
         }
     }

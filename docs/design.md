@@ -423,6 +423,14 @@ Not built: `/readyz` runs the isolation check for whoever can reach the listener
 the request limit); an account removed from the hub keeps its session until it expires if
 its log stays; no JMAP push, `/changes`, or `Email/set`.
 
+### Health check
+
+`openworkplace healthcheck` asks `/readyz` of the server running with the same settings
+(the health listener if `OPENWORKPLACE_HTTP_LISTEN` is set, else the web listener, a
+wildcard address on loopback) and exits 1 unless it answers `200`. The Docker image runs
+it every 30 s. It does not try SMTP. Docker only marks the container unhealthy; it
+restarts nothing for that.
+
 ### Web listener limits
 
 `OPENWORKPLACE_APP_LIMITS` changes them, as `name=count/seconds` for a quota (`0`: off) and
@@ -646,8 +654,7 @@ position.
   deleted only then. The binding key cannot be rotated.
 - **Hub charters and DPoP** are not enforced by the server yet; grants are
   ([Shared mailboxes](#shared-mailboxes-and-send-as)).
-- **No spam filtering.** The Docker image has no health check yet (the
-  image has no shell, and the server needs a `healthcheck` command).
+- **No spam filtering.**
 - **SMTP abuse.** Enough networks can still fill the connections or message slots: two
   /24s or /48s sending just above the minimum rate hold all 16 message slots for up to 10
   minutes, and four can hold all 100 connections for up to an hour. Not built: shorter
