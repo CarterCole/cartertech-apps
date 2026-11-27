@@ -246,10 +246,10 @@ it too.
 | Client | `openworkplace-web`, Leptos rendered in the browser. It decrypts with Kith's vault in WASM, sanitizes with `openworkplace-sanitizer`, and shows the result in a sandboxed `iframe` without scripts under a strict Content-Security-Policy. Remote content is listed, never loaded. |
 | Build | `cargo` and the `wasm-bindgen` CLI (the version in `Cargo.lock`), no bundler; the server serves the built files. |
 
-Known limits of this slice: device keys are stored in IndexedDB as bytes rather than
-non-extractable WebCrypto keys; a new browser sees only mail that arrives after it joins;
-no offline replica, one hub. More under "Web client" (writing and sending came after this
-slice).
+Known limits of this slice: device keys are bytes in the page's memory, not
+non-extractable WebCrypto keys ([Keys](#keys-in-the-browser)); a new browser sees only mail
+that arrives after it joins; no offline replica, one hub. More under "Web client" (writing
+and sending came after this slice).
 
 ## Web client
 
@@ -265,6 +265,33 @@ server serves from `OPENWORKPLACE_WEB_DIR`.
 | Showing mail | The sanitizer's output, with links made inert, goes into `iframe sandbox="" srcdoc` with its own `default-src 'none'` policy, under the page's. Remote references are listed with tracking pixel and tracker labels; links are listed with their full addresses and open only when chosen. |
 | Skins | Colours, radius and fonts are CSS custom properties; light and dark follow the system. |
 | Proof | `scripts/web-smoke.mjs`: headless Chrome with a virtual passkey signs up, joins, receives the sample and an SMTP message and reads them; with a second account in a second browser profile it composes, replies, reply-alls and forwards, sees delivery states and a bounce, finds what was sent only sealed in the database, blobs and log, and a draft in no browser storage. The two then share a mailbox (below). No browser sends a request to another host (DevTools Network domain). |
+
+### Keys in the browser
+
+`js/glue.js` keeps the device's signing key, its receive keys and the shared mailboxes'
+ring keys in IndexedDB, each record sealed with AES-256-GCM under a wrapping key that
+WebCrypto made **non-extractable** and that is stored beside them as a key object. The
+record's name is authenticated, so records cannot be swapped.
+
+| Protects against | Does not protect against |
+|---|---|
+| Reading key bytes out of the database: a storage dump, a backup tool or extension that copies IndexedDB values without running the app's code, a bug that echoes stored values | A script running on the app's origin (it may use the wrapping key), a compromised server, or someone with the whole browser profile and the means to use it (the browser keeps the wrapping key's bytes there, protected only as it protects that profile) |
+
+**Why not non-extractable signing and receive keys.** Kith's vault signs and agrees on keys
+synchronously (`vault::Signer::sign`, `vault::hpke::X25519Secret::dh`), and WebCrypto
+answers only asynchronously. **Kith change needed:** asynchronous forms of both traits
+through everything that calls them (key events, receive-key records, grant operations,
+shares, wrap opening), or a two-step form that returns the bytes to sign or the peer keys
+to agree with and takes the results back. Then new browsers make Ed25519 and X25519 keys
+non-extractable from the start, and existing ones import their bytes that way once.
+
+**Migration.** On its first visit after the upgrade a browser seals what it holds
+(database version 2) and stays the same device; nothing is asked of the person. An earlier
+client cannot open the new database, so rolling the web client back leaves those browsers
+unable to use their keys until it is rolled forward again. Plain copies written before may
+stay in the browser's storage files until it compacts them. A record that no longer opens
+is reported, and the person is offered to start again with new keys; nothing is
+overwritten without that.
 
 ### Writing and sending
 
@@ -315,7 +342,8 @@ Known limits of shared mailboxes in the browser:
 
 Known limits:
 
-- **Keys.** Any script on the origin could read them from IndexedDB; the browser may evict
+- **Keys.** Any script on the origin can use and read them
+  ([Keys in the browser](#keys-in-the-browser)); the browser may evict
   that storage (the app does not ask for persistent storage), and then the browser joins
   as a new device and cannot read earlier mail. Signing out keeps the keys, so on a shared
   computer they stay until site data is cleared. The lost device stays in the key log

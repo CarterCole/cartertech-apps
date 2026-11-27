@@ -554,6 +554,76 @@ async function checkBlocked(page) {
   return frame.srcdoc;
 }
 
+// ------------------------------------------------------------------ the keys kept in the browser
+
+/** Page code: the app's key database, and one request in it, as promises. */
+const IDB = `
+  const ask = (r) => new Promise((done, failed) => {
+    r.onsuccess = () => done(r.result); r.onerror = () => failed(r.error); });
+  const open = (version, upgrade) => { const r = indexedDB.open("openworkplace", version);
+    if (upgrade) r.onupgradeneeded = () => upgrade(r.result); return ask(r); };
+  const bound = (name) => new TextEncoder().encode("openworkplace browser keys v1\\0" + name);`;
+
+/** How the browser keeps its secrets: every record, and the key they are sealed under. */
+const keyStorage = (page) =>
+  page.eval(`(async () => { ${IDB}
+    const db = await open();
+    const store = (name) => db.transaction(name).objectStore(name);
+    const names = await ask(store("devices").getAllKeys());
+    const records = [];
+    for (const name of names) {
+      const value = await ask(store("devices").get(name));
+      records.push({ name, sealed: typeof value === "object" && value.v === 1 && value.iv?.length === 12
+          && value.data instanceof ArrayBuffer,
+        readable: /signing|receive|rings|heads/.test(typeof value === "string" ? value
+          : new TextDecoder().decode(value.data ?? new ArrayBuffer(0))) });
+    }
+    const key = db.objectStoreNames.contains("wrapping") ? await ask(store("wrapping").get("key")) : undefined;
+    let exported = "";
+    if (key) await crypto.subtle.exportKey("raw", key).then(() => (exported = "raw"), (e) => (exported = e.name));
+    db.close();
+    return { version: db.version, records, exported,
+      key: key && { extractable: key.extractable, algorithm: key.algorithm.name, usages: [...key.usages].sort() } };
+  })()`);
+
+async function checkKeysSealed(page, kinds) {
+  const found = await keyStorage(page);
+  assert.equal(found.version, 2, "a version that earlier clients cannot open");
+  assert.deepEqual(found.key, { extractable: false, algorithm: "AES-GCM", usages: ["decrypt", "encrypt"] });
+  assert.equal(found.exported, "InvalidAccessError", "the wrapping key cannot be exported");
+  for (const kind of kinds) {
+    assert.ok(found.records.some((r) => r.name.startsWith(kind)), `a ${kind} record`);
+  }
+  for (const record of found.records) {
+    assert.ok(record.sealed && !record.readable, `${record.name} is stored only sealed`);
+  }
+}
+
+/**
+ * Put the browser back as an earlier version of the app left it: version 1 of the
+ * database, the keys as text. Run on a same-origin page without the app.
+ */
+const asEarlierVersion = (page) =>
+  page.eval(`(async () => { ${IDB}
+    let db = await open();
+    const key = await ask(db.transaction("wrapping").objectStore("wrapping").get("key"));
+    const names = await ask(db.transaction("devices").objectStore("devices").getAllKeys());
+    const texts = [];
+    for (const name of names) {
+      const { iv, data } = await ask(db.transaction("devices").objectStore("devices").get(name));
+      const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: bound(name) }, key, data);
+      texts.push([name, new TextDecoder().decode(plain)]);
+    }
+    db.close();
+    await ask(indexedDB.deleteDatabase("openworkplace"));
+    db = await open(1, (d) => d.createObjectStore("devices"));
+    const tx = db.transaction("devices", "readwrite");
+    for (const [name, text] of texts) tx.objectStore("devices").put(text, name);
+    await new Promise((done, failed) => { tx.oncomplete = done; tx.onabort = () => failed(tx.error); });
+    db.close();
+    return texts.length;
+  })()`);
+
 // ------------------------------------------------------------------ writing and sending
 
 const mailbox = (name) =>
@@ -597,9 +667,9 @@ async function delivery(page, wanted) {
   }
 }
 
-/** Whether anything this origin stores in the browser holds `text`. */
+/** Whether anything this origin stores in the browser holds `text`, sealed or not. */
 const stored = (page, text) =>
-  page.eval(`(async () => {
+  page.eval(`(async () => { ${IDB}
     const kept = [JSON.stringify({ ...localStorage }), JSON.stringify({ ...sessionStorage }), document.cookie];
     for (const { name } of await indexedDB.databases()) {
       const db = await new Promise((done, failed) => { const r = indexedDB.open(name);
@@ -609,6 +679,15 @@ const stored = (page, text) =>
           const r = db.transaction(store).objectStore(store).getAll();
           r.onsuccess = () => done(r.result); r.onerror = () => failed(r.error); });
         kept.push(JSON.stringify(all));
+        if (name !== "openworkplace" || store !== "devices") continue;
+        // The app's records are sealed; open them with the key the page may use.
+        const key = await ask(db.transaction("wrapping").objectStore("wrapping").get("key"));
+        const names = await ask(db.transaction(store).objectStore(store).getAllKeys());
+        for (const [i, { iv, data }] of all.entries()) {
+          const plain = await crypto.subtle.decrypt(
+            { name: "AES-GCM", iv, additionalData: bound(names[i]) }, key, data);
+          kept.push(new TextDecoder().decode(plain));
+        }
       }
       db.close();
     }
@@ -1094,7 +1173,11 @@ async function sharedMailboxes({ first, second, tmp, app, address, shot }) {
     "B to be told",
   );
   await other.wait(`!${account(shared)}`, "the account to go");
-  assert.match(await selectedText(other, "#compose-from"), /no longer send from/);
+  // The identities are read again after the accounts: the list follows.
+  await other.wait(
+    `document.querySelector("#compose-from")?.selectedOptions[0]?.textContent.includes("no longer send from")`,
+    "From to say the address is gone",
+  );
   await other.click("#send");
   await other.wait(
     `document.querySelector("#compose-from-error").textContent.includes("no longer send")`,
@@ -1199,6 +1282,9 @@ async function main() {
     assert.match(address, /^u[0-9a-f]{12}@openworkplace\.test$/);
     step(`signed in as ${address}; the browser is a device`);
 
+    step("its keys are stored only sealed, under a key that cannot be exported");
+    await checkKeysSealed(page, ["device:"]);
+
     step("the sample message");
     await page.click("#sample");
     await open(page, "Welcome to OpenWorkplace (sample)");
@@ -1280,6 +1366,16 @@ async function main() {
     await page.click("#passkey");
     await open(page, `Over SMTP ${canary}`);
     assert.equal(joins().length, 1, "one join request in all");
+
+    step("keys an earlier version left as text are sealed on the next visit, and still work");
+    await checkKeysSealed(page, ["device:", "shared:"]);
+    await page.send("Page.navigate", { url: `${app.origin}/livez` });
+    await page.wait(`location.pathname === "/livez" && document.body.innerText.startsWith("ok")`);
+    assert.ok((await asEarlierVersion(page)) >= 2);
+    await page.send("Page.navigate", { url: `${app.origin}/` });
+    await open(page, `Over SMTP ${canary}`);
+    assert.equal(joins().length, 1, "still the same device");
+    await checkKeysSealed(page, ["device:", "shared:"]);
 
     step("a browser that lost its keys joins again, and cannot read the earlier mail");
     await page.eval(`new Promise((done, failed) => { const r = indexedDB.deleteDatabase("openworkplace");

@@ -9,25 +9,42 @@ export async function request(method, url, body, type) {
   return [response.status, new Uint8Array(await response.arrayBuffer())];
 }
 
+// The browser's keys. Every record is stored sealed (AES-GCM) under a key that the
+// browser holds and never gives out: it is made non-extractable, so no code, this
+// included, can read its bytes. The record's name is bound in, so records cannot be
+// swapped. What is opened is still plain bytes in this page: Kith's vault signs and
+// agrees on keys synchronously, which WebCrypto keys cannot (docs/design.md, "Keys").
 const STORE = "devices";
+const WRAPPING = "wrapping";
+const WRAPPING_KEY = "key";
+// Version 1 stored text. Version 2 also keeps an earlier client, which would not know
+// what it reads, from opening the database.
+const VERSION = 2;
+
+const asked = (request) =>
+  new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
 
 function database() {
-  return new Promise((resolve, reject) => {
-    const open = indexedDB.open("openworkplace", 1);
-    open.onupgradeneeded = () => open.result.createObjectStore(STORE);
-    open.onsuccess = () => resolve(open.result);
-    open.onerror = () => reject(open.error);
-  });
+  const open = indexedDB.open("openworkplace", VERSION);
+  open.onupgradeneeded = () => {
+    for (const name of [STORE, WRAPPING]) {
+      if (!open.result.objectStoreNames.contains(name)) open.result.createObjectStore(name);
+    }
+  };
+  return asked(open);
 }
 
-// Resolves once the transaction has committed.
-async function transaction(mode, run) {
+// Resolves, with what `run` returns holds then, once the transaction has committed.
+async function transaction(store, mode, run) {
   const db = await database();
   try {
     return await new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE, mode, { durability: "strict" });
-      const request = run(tx.objectStore(STORE));
-      tx.oncomplete = () => resolve(request.result);
+      const tx = db.transaction(store, mode, { durability: "strict" });
+      const result = run(tx.objectStore(store));
+      tx.oncomplete = () => resolve(result.result);
       tx.onabort = () => reject(tx.error);
     });
   } finally {
@@ -35,9 +52,90 @@ async function transaction(mode, run) {
   }
 }
 
-export const dbGet = (key) => transaction("readonly", (s) => s.get(key));
-export const dbPut = async (key, value) => void (await transaction("readwrite", (s) => s.put(value, key)));
-export const dbDelete = async (key) => void (await transaction("readwrite", (s) => s.delete(key)));
+// The wrapping key, made on first use. Of two tabs that make one, the first to store
+// it wins, within one transaction.
+async function wrappingKey() {
+  const held = await transaction(WRAPPING, "readonly", (s) => s.get(WRAPPING_KEY));
+  if (held) return held;
+  const made = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  return transaction(WRAPPING, "readwrite", (s) => {
+    const kept = {};
+    const get = s.get(WRAPPING_KEY);
+    get.onsuccess = () => {
+      kept.result = get.result ?? made;
+      if (!get.result) s.add(made, WRAPPING_KEY);
+    };
+    return kept;
+  });
+}
+
+const bound = (name) => new TextEncoder().encode("openworkplace browser keys v1\0" + name);
+
+async function seal(name, text) {
+  const key = await wrappingKey();
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: bound(name) }, key, new TextEncoder().encode(text));
+  return { v: 1, iv, data };
+}
+
+// The text of a stored record. One that does not open comes back as "", which nothing
+// can read, so the app says so and offers to start again; it is not changed here.
+async function unseal(name, record) {
+  try {
+    const key = await wrappingKey();
+    const plain = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: record.iv, additionalData: bound(name) }, key, record.data);
+    return new TextDecoder().decode(plain);
+  } catch (error) {
+    if (error?.name === "OperationError" || error instanceof TypeError) return "";
+    throw error;
+  }
+}
+
+// Seal every record still stored as text, as version 1 left them. A record that
+// changed meanwhile is left for the next time.
+async function sealStored() {
+  const names = await transaction(STORE, "readonly", (s) => s.getAllKeys());
+  for (const name of names) {
+    const text = await transaction(STORE, "readonly", (s) => s.get(name));
+    if (typeof text !== "string") continue;
+    const record = await seal(name, text);
+    await transaction(STORE, "readwrite", (s) => {
+      const get = s.get(name);
+      get.onsuccess = () => {
+        if (get.result === text) s.put(record, name);
+      };
+      return get;
+    });
+  }
+}
+
+let migrated;
+// Once per page, before the first use; tried again if it failed.
+const ready = () =>
+  (migrated ??= sealStored().catch((error) => {
+    migrated = undefined;
+    throw error;
+  }));
+
+export async function dbGet(name) {
+  await ready();
+  const record = await transaction(STORE, "readonly", (s) => s.get(name));
+  if (record === undefined) return undefined;
+  return typeof record === "string" ? record : unseal(name, record);
+}
+
+export async function dbPut(name, text) {
+  await ready();
+  const record = await seal(name, text);
+  await transaction(STORE, "readwrite", (s) => s.put(record, name));
+}
+
+export async function dbDelete(name) {
+  await ready();
+  await transaction(STORE, "readwrite", (s) => s.delete(name));
+}
 
 // Resolves, once this tab holds the lock, to the function that releases it.
 export function lock(name) {

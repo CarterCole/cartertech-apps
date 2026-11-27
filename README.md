@@ -109,7 +109,9 @@ With Compose running, or [without Docker](#without-docker-for-the-server):
    sent, while addresses on this server receive it. A draft is kept only while the page is
    open. A Docker image built before this step existed needs `docker compose up --build -d`.
 
-The browser keeps its keys in its own storage. Clearing site data, or a private window,
+The browser keeps its keys in its own storage, sealed under a key that cannot be exported
+(what that does and does not protect: [docs/design.md](docs/design.md#keys-in-the-browser)).
+A browser set up with an earlier version is upgraded on its next visit. Clearing site data, or a private window,
 makes the next visit a new device, which cannot read earlier mail.
 
 ### Without Docker for the server
