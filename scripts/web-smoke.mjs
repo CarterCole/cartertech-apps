@@ -1,9 +1,12 @@
 #!/usr/bin/env node
-// The "done" condition of docs/design.md's second slice, in a real headless Chrome with a
-// virtual passkey: open the web app, make an account, approve this browser as a device,
-// receive mail (the sample button and SMTP), read it in the page, see the tracking pixel
-// listed as blocked, and check over the DevTools Network domain that the browser asked no
-// host but the app's own for anything.
+// The web client in a real headless Chrome with a virtual passkey: open the web app, make
+// an account, approve this browser as a device, receive mail (the sample button and SMTP),
+// read it in the page and see the tracking pixel listed as blocked. Then, with a second
+// account in a second browser profile: compose, reply, reply all and forward, by keyboard
+// and by button; send in sandbox mode, see the delivery states and a bounce, check that
+// what was sent is stored only sealed and that a draft is stored nowhere. Over the DevTools
+// Network domain it checks that neither browser asked any host but the app's own for
+// anything.
 //
 //   scripts/web-smoke.mjs      needs Node 22 or later (no packages), Google Chrome, cargo,
 //                              the wasm-bindgen command (scripts/build-web.sh) and Docker
@@ -11,11 +14,12 @@
 // Uses the throwaway Postgres of scripts/test-db.sh in a database of its own, and stops
 // the container afterwards unless it was already running. Respects CARGO_TARGET_DIR.
 // CHROME names another browser binary. WEB_SMOKE_SHOT is where the screenshot of the
-// message view goes (default: web-smoke/web-message.png in cargo's target directory).
+// message view goes (default: web-smoke/web-message.png in cargo's target directory);
+// the screens of sending go beside it.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -107,7 +111,7 @@ CREATE DATABASE ${db} OWNER ${owner};
     files[name] = join(tmp, name);
     writeFileSync(files[name], `postgres://${role}:${password}@${url.host}/${db}\n`, { mode: 0o600 });
   }
-  return files;
+  return { ...files, db };
 }
 
 async function server(tmp, { bin, web }) {
@@ -143,7 +147,9 @@ async function server(tmp, { bin, web }) {
   cleanups.push(() => stop(child));
   for (let i = 0; i < 300; i++) {
     const listening = log.match(/ listening smtp=127\.0\.0\.1:(\d+) /);
-    if (listening) return { origin, smtp: Number(listening[1]), log: () => log };
+    if (listening) {
+      return { origin, smtp: Number(listening[1]), log: () => log, db: files.db, blobs: env.OPENWORKPLACE_BLOB_DIR };
+    }
     assert.equal(child.exitCode, null, `the server exited:\n${log}`);
     await sleep(100);
   }
@@ -254,6 +260,29 @@ class Page {
     if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
     return result.value;
   }
+  /** Press a key as a person does: the page's listeners and the focused field see it. */
+  async press(key, { control = false } = {}) {
+    const enter = key === "Enter";
+    const event = {
+      key,
+      code: enter ? "Enter" : `Key${key.toUpperCase()}`,
+      windowsVirtualKeyCode: enter ? 13 : key.toUpperCase().charCodeAt(0),
+      modifiers: control ? 2 : 0,
+    };
+    const text = control || enter ? undefined : key;
+    await this.send("Input.dispatchKeyEvent", { ...event, type: text ? "keyDown" : "rawKeyDown", text });
+    await this.send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
+  }
+  /** Put `value` into a field, as typing it would. */
+  async fill(selector, value) {
+    await this.shown(selector);
+    await this.eval(`(() => { const e = document.querySelector(${JSON.stringify(selector)});
+      e.focus(); e.value = ${JSON.stringify(value)};
+      e.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+  }
+  value(selector) {
+    return this.eval(`document.querySelector(${JSON.stringify(selector)})?.value ?? ""`);
+  }
   /** Wait until `expression` is truthy, across navigations. */
   async wait(expression, what = expression) {
     const until = Date.now() + TIMEOUT;
@@ -281,6 +310,12 @@ class Page {
     await this.shown(selector);
     await this.eval(`document.querySelector(${JSON.stringify(selector)}).click()`);
   }
+  /** Reload, and be done only once the old document is gone. */
+  async reload() {
+    await this.eval(`window.__before = true`);
+    await this.send("Page.reload");
+    await this.wait(`!window.__before && !!document.body`, "the page to reload");
+  }
   text(selector) {
     return this.eval(`document.querySelector(${JSON.stringify(selector)})?.textContent ?? ""`);
   }
@@ -291,8 +326,8 @@ class Page {
   }
 }
 
-async function browser(tmp) {
-  const profile = join(tmp, "chrome-profile");
+async function browser(tmp, name = "chrome-profile") {
+  const profile = join(tmp, name);
   const child = spawn(
     CHROME,
     [
@@ -384,7 +419,8 @@ async function browser(tmp) {
     if (method === "Target.attachedToTarget") {
       attached(params).catch((e) => seen.failures.push(`attaching to ${params.targetInfo.type}: ${e.message}`));
     } else if (method === "Network.requestWillBeSent") {
-      seen.requests.push({ url: params.request.url, method: params.request.method, sessionId });
+      const { url, method, postData } = params.request;
+      seen.requests.push({ url, method, body: postData, sessionId });
     } else if (method === "Network.webSocketCreated") {
       seen.requests.push({ url: params.url, method: "WEBSOCKET", sessionId });
     } else if (method === "Runtime.exceptionThrown") {
@@ -506,6 +542,298 @@ async function checkBlocked(page) {
   return frame.srcdoc;
 }
 
+// ------------------------------------------------------------------ writing and sending
+
+const mailbox = (name) =>
+  `[...document.querySelectorAll(".mailboxes button")]
+    .find((b) => b.querySelector(".name").textContent === ${JSON.stringify(name)})`;
+
+async function chooseMailbox(page, name) {
+  await page.wait(`!!${mailbox(name)}`, `the ${name} mailbox`);
+  await page.eval(`${mailbox(name)}.click()`);
+  await page.wait(`${mailbox(name)}.getAttribute("aria-current") === "true" &&
+    document.querySelector(".list").getAttribute("aria-busy") === "false"`);
+}
+
+/** Ask for new mail until `expression` holds. */
+async function refreshUntil(page, expression, what) {
+  for (let i = 0; i < 60; i++) {
+    await page.click("#refresh");
+    await sleep(500);
+    if (await page.eval(expression)) return;
+  }
+  await page.wait(expression, what);
+}
+
+const composing = (title) =>
+  `document.querySelector("#compose-title")?.textContent === ${JSON.stringify(title)}`;
+const composeClosed = `!document.querySelector("#compose-title")`;
+const uploads = (seen) =>
+  seen.requests.filter((r) => r.method === "POST" && new URL(r.url).pathname.startsWith("/jmap/upload/"));
+
+/** Everything the recipient of a quotation could load or follow. */
+const REMOTE = /https?:|tracker\.example|css\.sender|images\.sender|script\.sender|refresh\.sender|<img|<a |cid:|url\(/i;
+
+/** Wait for the delivery section of the open message to show these states. */
+async function delivery(page, wanted) {
+  for (const [address, state] of Object.entries(wanted)) {
+    await page.wait(
+      `[...document.querySelectorAll("#delivery li")].some((li) =>
+        li.dataset.state === ${JSON.stringify(state)} && li.textContent.includes(${JSON.stringify(address)}))`,
+      `${address} to be ${state}`,
+    );
+  }
+}
+
+/** Whether anything this origin stores in the browser holds `text`. */
+const stored = (page, text) =>
+  page.eval(`(async () => {
+    const kept = [JSON.stringify({ ...localStorage }), JSON.stringify({ ...sessionStorage }), document.cookie];
+    for (const { name } of await indexedDB.databases()) {
+      const db = await new Promise((done, failed) => { const r = indexedDB.open(name);
+        r.onsuccess = () => done(r.result); r.onerror = () => failed(r.error); });
+      for (const store of db.objectStoreNames) {
+        const all = await new Promise((done, failed) => {
+          const r = db.transaction(store).objectStore(store).getAll();
+          r.onsuccess = () => done(r.result); r.onerror = () => failed(r.error); });
+        kept.push(JSON.stringify(all));
+      }
+      db.close();
+    }
+    for (const name of await caches.keys()) kept.push(name, (await (await caches.open(name)).keys()).join());
+    return kept.some((k) => k.includes(${JSON.stringify(text)}));
+  })()`);
+
+const leaveAsks = (page) =>
+  page.eval(`!window.dispatchEvent(new Event("beforeunload", { cancelable: true }))`);
+
+async function sending({ first, second, app, address, canary, shot }) {
+  const { page, seen } = first;
+  const other = second.page;
+  step("a second account, in a second browser profile");
+  await signUpAndIn(other, app.origin);
+  await approveDevice(second);
+  await other.shown("#compose");
+  const friend = (await other.text("#address")).trim();
+  assert.notEqual(friend, address);
+
+  step("compose (c): single keys are text while typing; bad addresses are named");
+  const secret = `secret-${randomBytes(8).toString("hex")}`;
+  const subject = `Grüße ${secret}`;
+  await page.shown("#compose");
+  await page.press("c");
+  await page.wait(composing("New message"));
+  await page.wait(`document.activeElement?.id === "compose-to"`, "the focus in To");
+  assert.match(await page.text("#sandbox"), /not sent/);
+  await page.shown("#compose-subject");
+  await page.eval(`document.querySelector("#compose-subject").focus()`);
+  for (const key of ["c", "r", "a", "f"]) await page.press(key);
+  assert.equal(await page.value("#compose-subject"), "craf");
+  assert.ok(await page.eval(composing("New message")), "typing started nothing else");
+  await page.fill("#compose-to", "not an address");
+  await page.click("#send");
+  await page.wait(`document.querySelector("#compose-to").getAttribute("aria-invalid") === "true"`);
+  assert.match(await page.text("#compose-to-error"), /not an address/);
+  assert.equal(uploads(seen).length, 0, "nothing was uploaded");
+  await page.fill("#compose-to", `Bö Friend <${friend}>`);
+  assert.equal(await page.text("#compose-to-error"), "", "the complaint goes when the field changes");
+  await page.fill("#compose-subject", subject);
+  const body = `Hallo Bö,\nthe word is ${secret} — ünïcode 😀\n.\nFrom here = done`;
+  await page.fill("#compose-body", body);
+  await page.screenshot(shot("compose"));
+
+  step("send it with Ctrl+Enter; Sent shows it delivered");
+  await page.press("Enter", { control: true });
+  await page.wait(composeClosed, "the draft to be sent");
+  assert.equal(uploads(seen).length, 1);
+  const upload = uploads(seen)[0].body;
+  assert.ok(upload, "the monitor saw the uploaded message");
+  assert.match(upload, /^From: /);
+  assert.match(upload, /\r\nSubject: =\?utf-8\?B\?/);
+  assert.match(upload, /Content-Transfer-Encoding: quoted-printable\r\n/);
+  assert.ok(!/[^\x00-\x7f]/.test(upload), "the message is ASCII");
+  await chooseMailbox(page, "Sent");
+  await open(page, subject);
+  await delivery(page, { [friend]: "Delivered" });
+
+  step("the second account reads it and replies (r)");
+  await refreshUntil(other, `!!${row(subject)}`, "the message to arrive");
+  await open(other, subject);
+  assert.ok((await other.text(".reader")).includes(address), "from the first account");
+  await sleep(500);
+  const read = await renderedText(other);
+  for (const line of body.split("\n")) assert.ok(read.includes(line), `the body holds ${line}`);
+  await other.press("r");
+  await other.wait(composing("Reply"));
+  assert.equal(await other.value("#compose-to"), address);
+  assert.equal(await other.value("#compose-subject"), `Re: ${subject}`);
+  const quoted = await other.value("#compose-body");
+  assert.ok(quoted.includes(`> the word is ${secret}`), quoted);
+  const answer = `answer-${randomBytes(8).toString("hex")}`;
+  await other.fill("#compose-body", `${answer}${quoted}`);
+  await other.click("#send");
+  await other.wait(composeClosed, "the reply to be sent");
+  const replied = uploads(second.seen)[0].body;
+  assert.match(replied, /\r\nIn-Reply-To: <[^<>\s]+@openworkplace\.test>\r\n/);
+  assert.match(replied, /\r\nReferences: <[^<>\s]+@openworkplace\.test>\r\n/);
+
+  await chooseMailbox(page, "Inbox");
+  await refreshUntil(page, `!!${row(`Re: ${subject}`)}`, "the reply to arrive");
+  await open(page, `Re: ${subject}`);
+  await sleep(500);
+  assert.ok((await renderedText(page)).includes(answer));
+
+  step("reply all and forward quote text only, with nothing a reader could load");
+  await open(page, `Over SMTP ${canary}`);
+  await page.press("a");
+  await page.wait(composing("Reply to all"));
+  assert.equal(await page.value("#compose-to"), "Ann Sender <ann@sender.example>");
+  assert.equal(await page.value("#compose-cc"), "", "the account is not copied in");
+  const all = await page.value("#compose-body");
+  assert.ok(all.includes(canary) && all.includes("> An offer"), all);
+  assert.doesNotMatch(all, REMOTE);
+  // Untouched, so another may take its place.
+  assert.equal(await leaveAsks(page), false);
+  await open(page, `Over SMTP ${canary}`);
+  await page.press("f");
+  await page.wait(composing("Forward"));
+  assert.equal(await page.value("#compose-subject"), `Fwd: Over SMTP ${canary}`);
+  const forwarded = await page.value("#compose-body");
+  assert.ok(forwarded.includes("Forwarded message") && forwarded.includes(canary), forwarded);
+  assert.doesNotMatch(forwarded, REMOTE);
+
+  step("the forward to another server is captured by the sandbox; an unknown address bounces");
+  const external = "friend@remote.example";
+  const nobody = "nobody-here@openworkplace.test";
+  await page.fill("#compose-to", external);
+  await page.fill("#compose-bcc", nobody);
+  await page.click("#send");
+  await page.wait(composeClosed, "the forward to be sent");
+  const sentForward = uploads(seen).at(-1).body;
+  assert.doesNotMatch(sentForward, REMOTE);
+  assert.match(sentForward, /\r\nReferences: <web-smoke@sender\.example>\r\n/);
+  await chooseMailbox(page, "Sent");
+  await open(page, `Fwd: Over SMTP ${canary}`);
+  await delivery(page, { [external]: "Captured", [nobody]: "Failed" });
+  assert.match(await page.text("#delivery"), /Sandbox mode: not sent/);
+  await page.wait(
+    `${row(`Fwd: Over SMTP ${canary}`)}?.querySelector(".label.delivery")?.textContent === "Failed"`,
+    "the row to say it failed",
+  );
+  await page.shown(".show-report");
+  await page.screenshot(shot("sent"));
+  await page.click(".show-report");
+  await page.wait(
+    `document.querySelector("#message-title")?.textContent.includes("Undelivered Mail") &&
+      !!document.querySelector("#delivery-report") && !!document.querySelector("#message-frame")`,
+    "the bounce",
+  );
+  await sleep(500);
+  assert.ok((await renderedText(page)).includes(nobody));
+  await chooseMailbox(page, "Inbox");
+  await page.wait(
+    `${row("Undelivered Mail")}?.querySelector(".label.report")?.textContent === "Delivery report"`,
+    "the bounce to be marked in the Inbox",
+  );
+
+  step("a draft is only in memory: leaving warns, and discarding takes two steps");
+  const unsent = `unsent-${randomBytes(8).toString("hex")}`;
+  await page.click("#compose");
+  await page.wait(composing("New message"));
+  assert.equal(await leaveAsks(page), false);
+  await page.fill("#compose-body", unsent);
+  await page.fill("#compose-subject", unsent);
+  assert.equal(await leaveAsks(page), true);
+  await open(page, `Re: ${subject}`);
+  await page.press("r");
+  await page.wait(composing("New message"), "the unsent draft instead of a reply");
+  assert.match(await page.text("#compose-problem"), /unsent draft/);
+  await page.click("#sign-out");
+  await page.wait(`document.querySelector(".alert").textContent.includes("unsent draft")`);
+  assert.equal(await page.value("#compose-body"), unsent);
+  assert.equal(await stored(page, unsent), false, "no storage holds the draft");
+  assert.ok(await stored(page, "did:kith:"), "the check sees what is stored");
+  await page.click("#discard");
+  assert.match(await page.text("#discard"), /for good/);
+  await page.click("#discard");
+  await page.wait(composeClosed);
+  assert.equal(await leaveAsks(page), false);
+  await page.eval(`document.querySelector(".alert button").click()`);
+
+  step("shortcuts can be turned off, and stay off after a reload");
+  await page.eval(`document.querySelector(".shortcuts").open = true`);
+  await page.click("#shortcuts-on");
+  await page.press("c");
+  await sleep(300);
+  assert.ok(await page.eval(composeClosed), "c does nothing");
+  await page.reload();
+  await page.shown("#compose");
+  assert.equal(await page.eval(`document.querySelector("#shortcuts-on").checked`), false);
+  await page.press("c");
+  await sleep(300);
+  assert.ok(await page.eval(composeClosed));
+  await page.eval(`document.querySelector(".shortcuts").open = true`);
+  await page.click("#shortcuts-on");
+  await page.eval(`document.querySelector(".shortcuts").open = false; document.activeElement.blur()`);
+  await page.press("c");
+  await page.wait(composing("New message"));
+  await page.click("#discard");
+
+  step("Sent holds sealed copies that this browser opens");
+  await chooseMailbox(page, "Sent");
+  await open(page, subject);
+  await sleep(500);
+  assert.ok((await renderedText(page)).includes(secret));
+  const copies = await page.eval(`(async () => {
+    const jmap = await (await fetch("/.well-known/jmap")).json();
+    const account = Object.keys(jmap.accounts)[0];
+    const call = async (calls) => (await (await fetch(jmap.apiUrl, { method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenWorkplace-Request": "1" },
+      body: JSON.stringify({ using: ["urn:ietf:params:jmap:core", "https://apps.cartercole.net/ns/jmap/sealed"],
+        methodCalls: calls }) })).json()).methodResponses;
+    const [[, boxes]] = await call([["Mailbox/get", { accountId: account, ids: null }, "m"]]);
+    const sent = boxes.list.find((m) => m.role === "sent").id;
+    const [, [, emails]] = await call([
+      ["Email/query", { accountId: account, filter: { inMailbox: sent } }, "q"],
+      ["Email/get", { accountId: account, "#ids": { resultOf: "q", name: "Email/query", path: "/ids" } }, "g"]]);
+    return emails.list;
+  })()`);
+  assert.equal(copies.length, 2);
+  for (const copy of copies) {
+    assert.equal(copy.sealed.wraps.length, 3, "wrapped to this device");
+    assert.ok(!("subject" in copy) && !("from" in copy));
+  }
+  assert.ok(!JSON.stringify(copies).includes(secret));
+  if (app.db) {
+    // What the server keeps: no row, file or log line holds what was written.
+    const dump = run("docker", ["exec", PG, "pg_dump", "-U", "postgres", app.db], { maxBuffer: 1 << 28 });
+    assert.ok(dump.includes(friend), "the dump holds the accounts");
+    for (const word of [secret, answer, unsent]) {
+      assert.ok(!dump.includes(word), "no text in the database");
+      assert.ok(!dump.includes(Buffer.from(word).toString("hex")), "no octets in the database");
+      assert.ok(!app.log().includes(word), "nothing in the log");
+      for (const entry of readdirSync(app.blobs, { recursive: true, withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        assert.ok(!readFileSync(join(entry.parentPath, entry.name)).includes(word), "no text in the blobs");
+      }
+    }
+  }
+  await chooseMailbox(page, "Inbox");
+}
+
+/** What a browser asked for: nothing of any host but the app's origin. */
+function onlyOwnOrigin(seen, origin) {
+  assert.deepEqual(seen.failures, []);
+  const network = seen.requests.filter((r) => /^(https?|wss?|ftp):/i.test(r.url));
+  const foreign = network.filter((r) => new URL(r.url).origin !== origin).map((r) => r.url);
+  assert.deepEqual(foreign, [], "no request went to any host but the app's origin");
+  for (const path of ["/openworkplace_web_bg.wasm", "/jmap/api", "/api/session/device"]) {
+    assert.ok(network.some((r) => new URL(r.url).pathname === path), `the monitor saw ${path}`);
+  }
+  assert.deepEqual(seen.problems, [], "no script errors and no policy violations");
+  return network.length;
+}
+
 async function main() {
   const tmp = mkdtempSync(join(tmpdir(), "openworkplace-web-smoke."));
   cleanups.push(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }));
@@ -522,6 +850,7 @@ async function main() {
     : await server(tmp, built);
   const chrome = await browser(tmp);
   const { page, seen } = chrome;
+  let second;
   try {
     await signUpAndIn(page, app.origin);
     await approveDevice(chrome);
@@ -577,8 +906,18 @@ async function main() {
     await page.send("Emulation.setEmulatedMedia", { features: [] });
     step(`screenshot: ${shot}`);
 
+    second = await browser(tmp, "chrome-profile-2");
+    await sending({
+      first: chrome,
+      second,
+      app,
+      address,
+      canary,
+      shot: (name) => shot.replace(/\.png$/, `-${name}.png`),
+    });
+
     step("a reload keeps the device and reads the same mail");
-    await page.send("Page.reload");
+    await page.reload();
     await open(page, `Over SMTP ${canary}`);
     assert.ok((await page.eval(`document.querySelector("#message-frame").srcdoc`)).includes(canary));
 
@@ -597,7 +936,7 @@ async function main() {
     step("a browser that lost its keys joins again, and cannot read the earlier mail");
     await page.eval(`new Promise((done, failed) => { const r = indexedDB.deleteDatabase("openworkplace");
       r.onsuccess = () => done(true); r.onerror = () => failed(r.error); })`);
-    await page.send("Page.reload");
+    await page.reload();
     await approveDevice(chrome);
     await page.wait(`!!${row("Cannot be read on this device")}`, "the earlier mail to be listed as unreadable");
     await page.eval(`${row("Cannot be read on this device")}.click()`);
@@ -611,16 +950,9 @@ async function main() {
     await checkBlocked(page);
     assert.equal(joins().length, 2);
 
-    // What the browser asked for.
-    assert.deepEqual(seen.failures, []);
-    const network = seen.requests.filter((r) => /^(https?|wss?|ftp):/i.test(r.url));
-    const foreign = network.filter((r) => new URL(r.url).origin !== app.origin).map((r) => r.url);
-    assert.deepEqual(foreign, [], "no request went to any host but the app's origin");
-    for (const path of ["/openworkplace_web_bg.wasm", "/jmap/api", "/api/session/device"]) {
-      assert.ok(network.some((r) => new URL(r.url).pathname === path), `the monitor saw ${path}`);
-    }
-    assert.deepEqual(seen.problems, [], "no script errors and no policy violations");
-    step(`${network.length} requests, all to ${app.origin}`);
+    // What the browsers asked for.
+    const requests = onlyOwnOrigin(seen, app.origin) + onlyOwnOrigin(second.seen, app.origin);
+    step(`${requests} requests, all to ${app.origin}`);
 
     // The check checks something: on a page without the app's policy, a sandboxed frame
     // that does load a remote image is seen.
@@ -633,11 +965,13 @@ async function main() {
     assert.ok(sawControl(), "the monitor sees a request made by a sandboxed frame");
   } catch (e) {
     await page.screenshot(shot.replace(/\.png$/, "-failure.png")).catch(() => {});
-    console.error(`web-smoke: browser problems: ${JSON.stringify([...seen.failures, ...seen.problems], null, 1)}`);
+    await second?.page.screenshot(shot.replace(/\.png$/, "-failure-2.png")).catch(() => {});
+    console.error(`web-smoke: browser problems: ${JSON.stringify([...seen.failures, ...seen.problems, ...(second?.seen.problems ?? [])], null, 1)}`);
     console.error(`web-smoke: last lines of the server log:\n${app.log().split("\n").slice(-30).join("\n")}`);
     throw e;
   } finally {
     chrome.cdp.socket.close();
+    second?.cdp.socket.close();
   }
 }
 

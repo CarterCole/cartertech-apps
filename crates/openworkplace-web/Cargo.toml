@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "The web client: sign in, add this browser as a device, read sealed mail"
+description = "The web client: sign in, add this browser as a device, read and send mail"
 
 # `cdylib` for wasm-bindgen; `rlib` for the native tests of the logic that needs no browser.
 [lib]
@@ -19,9 +19,15 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 data-encoding = "2"
+# MIT OR Apache-2.0. A domain in other letters to its A-labels, for recipient addresses.
+idna = "1"
 
 [dev-dependencies]
 serde_bytes = "0.11"
+# Apache-2.0 OR MIT. Reads back the messages the client writes.
+mail-parser = { version = "1", features = ["full_encoding"] }
+# MIT OR Apache-2.0.
+proptest = "1"
 
 # The user interface exists only in a browser.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

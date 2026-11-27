@@ -5,8 +5,15 @@ use serde_json::Value;
 use super::glue;
 use crate::api::Failure;
 
-async fn send(method: &str, url: &str, body: Option<String>) -> Result<Vec<u8>, Failure> {
-    let (status, body) = glue::request(method, url, body)
+const JSON: &str = "application/json";
+
+async fn send(
+    method: &str,
+    url: &str,
+    body: Option<String>,
+    content_type: &str,
+) -> Result<Vec<u8>, Failure> {
+    let (status, body) = glue::request(method, url, body, content_type)
         .await
         .map_err(Failure::Network)?;
     if (200..300).contains(&status) {
@@ -22,15 +29,25 @@ fn json(bytes: &[u8]) -> Result<Value, Failure> {
 
 /// A `GET` of JSON.
 pub async fn get(url: &str) -> Result<Value, Failure> {
-    json(&send("GET", url, None).await?)
+    json(&send("GET", url, None, JSON).await?)
 }
 
 /// A `GET` of bytes.
 pub async fn download(url: &str) -> Result<Vec<u8>, Failure> {
-    send("GET", url, None).await
+    send("GET", url, None, JSON).await
 }
 
 /// A `POST` of JSON, or of nothing, answered by JSON.
 pub async fn post(url: &str, body: Option<&Value>) -> Result<Value, Failure> {
-    json(&send("POST", url, body.map(Value::to_string)).await?)
+    json(&send("POST", url, body.map(Value::to_string), JSON).await?)
+}
+
+/// Upload a message to be submitted: the blob id the server gives it.
+pub async fn upload_message(url: &str, message: &str) -> Result<String, Failure> {
+    let answer = send("POST", url, Some(message.to_owned()), "message/rfc822").await?;
+    json(&answer)?
+        .get("blobId")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or(Failure::Answer("an upload without a blobId"))
 }

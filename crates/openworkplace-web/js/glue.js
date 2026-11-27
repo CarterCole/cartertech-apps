@@ -1,10 +1,10 @@
 // The few browser calls that are plainer in JavaScript than through bindings: fetch,
 // IndexedDB, a cross-tab lock and some small things. No logic of the app is here.
 
-export async function request(method, url, body) {
+export async function request(method, url, body, type) {
   const headers = {};
   if (method === "POST") headers["X-OpenWorkplace-Request"] = "1";
-  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (body !== undefined) headers["Content-Type"] = type;
   const response = await fetch(url, { method, headers, body, credentials: "same-origin", cache: "no-store" });
   return [response.status, new Uint8Array(await response.arrayBuffer())];
 }
@@ -63,6 +63,56 @@ export function localTime(text) {
 // After the next render, so that the element is there.
 export function focusLater(id) {
   requestAnimationFrame(() => document.getElementById(id)?.focus());
+}
+
+// A text field, with the cursor before what is already in it.
+export function focusStart(id) {
+  requestAnimationFrame(() => {
+    const field = document.getElementById(id);
+    field?.focus();
+    field?.setSelectionRange?.(0, 0);
+    if (field) field.scrollTop = 0;
+  });
+}
+
+// While set, the browser asks before the page is left (an unsent draft is only in memory).
+let unsaved = false;
+addEventListener("beforeunload", (event) => {
+  if (!unsaved) return;
+  event.preventDefault();
+  event.returnValue = true;
+});
+export const guardUnload = (on) => void (unsaved = on);
+
+// Keys pressed on the page. `handler` answers whether it used the key. Returns the
+// function that stops listening.
+export function listenKeys(handler) {
+  const listener = (event) => {
+    if (event.defaultPrevented) return;
+    const typing = !!event.target?.closest?.(
+      'textarea, select, [contenteditable]:not([contenteditable="false"]), input:not([type="checkbox"], [type="radio"], [type="button"], [type="submit"])',
+    );
+    const held = event.repeat || event.isComposing;
+    if (handler(event.key, event.ctrlKey || event.metaKey, event.altKey, typing, held)) event.preventDefault();
+  };
+  document.addEventListener("keydown", listener);
+  return () => document.removeEventListener("keydown", listener);
+}
+
+// A preference of this browser. Never content: storage may be missing or refuse.
+export function preference(name) {
+  try {
+    return localStorage.getItem("openworkplace." + name) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+export function setPreference(name, value) {
+  try {
+    localStorage.setItem("openworkplace." + name, value);
+  } catch {
+    // The choice then lasts as long as the page.
+  }
 }
 
 export function removeElement(id) {

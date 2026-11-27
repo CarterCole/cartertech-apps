@@ -1,4 +1,4 @@
-//! The mail: mailboxes, the list of one, and one message.
+//! The mail: mailboxes, the list of one, and one message or the draft.
 
 use std::sync::Arc;
 
@@ -6,9 +6,19 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use openworkplace_types::vault::ExchangeKey;
 
-use super::{Ui, glue, http, sign_out};
-use crate::api::{self, Email, Failure, Mailbox};
+use super::{Ui, compose, glue, http, sign_out};
+use crate::api::{self, Email, Failure, Identity, Mailbox, Sending, Submission};
+use crate::delivery;
+use crate::draft::Kind;
+use crate::keys::{self, Shortcut};
 use crate::mail::{self, Reading, RowText, Unreadable};
+
+/// The preference that turns keyboard shortcuts off.
+const SHORTCUTS: &str = "shortcuts";
+/// How many pages of the Inbox are searched for a delivery report.
+const REPORT_PAGES: usize = 5;
+/// The longest wait between looks at mail still on its way, in milliseconds.
+const SLOWEST_POLL: u32 = 30_000;
 
 /// Everything needed to read the account's mail on this browser.
 pub struct Open {
@@ -29,26 +39,45 @@ struct Item {
 
 /// What the reading pane holds.
 #[derive(Clone)]
-enum Pane {
+pub enum Pane {
     Empty,
+    Compose,
     Opening,
     Shown(Box<(Email, Reading)>),
     Unreadable(String),
 }
 
 #[derive(Clone, Copy)]
-struct State {
-    ui: Ui,
-    open: StoredValue<Arc<Open>>,
+pub struct State {
+    pub ui: Ui,
+    pub open: StoredValue<Arc<Open>>,
     mailboxes: RwSignal<Vec<(Mailbox, bool)>>,
     mailbox: RwSignal<Option<String>>,
     items: RwSignal<Vec<Item>>,
     total: RwSignal<usize>,
     loading: RwSignal<bool>,
-    selected: RwSignal<Option<String>>,
-    pane: RwSignal<Pane>,
+    pub selected: RwSignal<Option<String>>,
+    pub pane: RwSignal<Pane>,
     /// One more for every list load, so that a slow answer does not replace a newer one.
     asked: RwSignal<u64>,
+    /// How this account sends, if the server offers it.
+    pub sending: StoredValue<Option<Sending>>,
+    /// The addresses it sends as.
+    pub identities: RwSignal<Vec<Identity>>,
+    /// What became of what it sent.
+    submissions: RwSignal<Vec<Submission>>,
+    /// Whether something is watching mail still on its way.
+    polling: RwSignal<bool>,
+    /// Whether keyboard shortcuts act.
+    pub shortcuts: RwSignal<bool>,
+    /// What the compose screen says.
+    pub notes: compose::Notes,
+}
+
+impl State {
+    pub fn account(self) -> openworkplace_types::AccountId {
+        self.open.with_value(|o| o.session.account_id)
+    }
 }
 
 async fn call(open: &Open, calls: Vec<serde_json::Value>) -> Result<serde_json::Value, Failure> {
@@ -124,6 +153,141 @@ async fn load(state: State, position: usize) -> Result<(), Failure> {
     Ok(())
 }
 
+/// What became of the newest mail sent.
+async fn load_submissions(state: State) -> Result<(), Failure> {
+    let Some(open) = state.open.try_get_value() else {
+        return Ok(());
+    };
+    let calls = vec![api::submissions_call(open.session.account_id)];
+    let request = api::submission_request(calls.into());
+    let answer = http::post(&open.jmap.api_url, Some(&request)).await?;
+    let found = api::list(&answer, "e", "EmailSubmission/get", "the submissions")?;
+    if state
+        .submissions
+        .try_with_untracked(|old| *old != found)
+        .unwrap_or(false)
+    {
+        let _ = state.submissions.try_set(found);
+    }
+    Ok(())
+}
+
+fn unsettled(state: State) -> bool {
+    state
+        .submissions
+        .try_with_untracked(|all| all.iter().any(delivery::unsettled))
+        .unwrap_or(false)
+}
+
+/// Look again, less and less often, while mail is still on its way: there is no push.
+fn watch(state: State) {
+    if state.polling.try_get_untracked() != Some(false) || !unsettled(state) {
+        return;
+    }
+    let _ = state.polling.try_set(true);
+    spawn_local(async move {
+        let mut wait = 1000;
+        loop {
+            glue::sleep(wait).await;
+            let Some(before) = state.submissions.try_get_untracked() else {
+                return;
+            };
+            // A request that did not arrive is tried again; a session or device that
+            // ended is not.
+            if let Err(e) = load_submissions(state).await
+                && (e.status() == Some(401) || e.code() == Some("device_not_active"))
+            {
+                state.ui.failed("The delivery status could not be read", &e);
+                return;
+            }
+            // A change may have filed a bounce, or a local copy.
+            let changed = state.submissions.try_get_untracked() != Some(before);
+            let first_page = state.items.try_with_untracked(|i| i.len() <= api::PAGE);
+            if changed && first_page == Some(true) {
+                refresh(state, 0);
+            }
+            if !unsettled(state) {
+                break;
+            }
+            wait = (wait * 2).min(SLOWEST_POLL);
+        }
+        let _ = state.polling.try_set(false);
+    });
+}
+
+/// After a message was accepted: list it, and watch it.
+pub fn sent(state: State) {
+    spawn_local(async move {
+        if let Err(e) = load_submissions(state).await {
+            state.ui.failed("The delivery status could not be read", &e);
+        }
+        refresh(state, 0);
+        watch(state);
+    });
+}
+
+fn load_identities(state: State) {
+    let Some(open) = state.open.try_get_value() else {
+        return;
+    };
+    spawn_local(async move {
+        let calls = vec![api::identity_call(open.session.account_id)];
+        let request = api::submission_request(calls.into());
+        let found = http::post(&open.jmap.api_url, Some(&request))
+            .await
+            .and_then(|a| api::list(&a, "i", "Identity/get", "the identities"));
+        match found {
+            Ok(found) => {
+                let _ = state.identities.try_set(found);
+                // A draft kept across a new sign-in is shown again.
+                if state.ui.draft.with_untracked(Option::is_some) {
+                    compose::resume(state);
+                }
+            }
+            Err(e) => state
+                .ui
+                .failed("The addresses to send from could not be read", &e),
+        }
+    });
+}
+
+/// Find a delivery report in the Inbox by its blob id, and open it.
+fn open_report(state: State, blob: String) {
+    let Some(open) = state.open.try_get_value() else {
+        return;
+    };
+    let inbox = state.mailboxes.with_untracked(|all| {
+        all.iter()
+            .find(|(m, _)| m.role.as_deref() == Some("inbox"))
+            .map(|(m, _)| m.id.clone())
+    });
+    let Some(inbox) = inbox else {
+        return;
+    };
+    spawn_local(async move {
+        for page in 0..REPORT_PAGES {
+            let calls = api::list_calls(open.session.account_id, &inbox, page * api::PAGE);
+            let found = call(&open, calls.into())
+                .await
+                .and_then(|a| api::list::<Email>(&a, "g", "Email/get", "the messages"));
+            let emails = match found {
+                Ok(emails) => emails,
+                Err(e) => return state.ui.failed("The report could not be looked for", &e),
+            };
+            let end = emails.len() < api::PAGE;
+            if let Some(email) = emails.into_iter().find(|e| e.blob_id.to_string() == blob) {
+                return read(state, email);
+            }
+            if end {
+                break;
+            }
+        }
+        state.ui.alert.set(Some(
+            "The delivery report is not among the newest messages of the Inbox.".to_owned(),
+        ));
+    });
+}
+
 fn refresh(state: State, position: usize) {
     let _ = state.loading.try_set(true);
     spawn_local(async move {
@@ -131,6 +295,14 @@ fn refresh(state: State, position: usize) {
         let _ = state.loading.try_set(false);
         if let Err(e) = done {
             state.ui.failed("The mail could not be listed", &e);
+            return;
+        }
+        if state.sending.try_with_value(Option::is_some) == Some(true) {
+            if let Err(e) = load_submissions(state).await {
+                state.ui.failed("The delivery status could not be read", &e);
+                return;
+            }
+            watch(state);
         }
     });
 }
@@ -140,7 +312,9 @@ fn choose(state: State, mailbox: String) {
     state.items.set(Vec::new());
     state.total.set(0);
     state.selected.set(None);
-    state.pane.set(Pane::Empty);
+    if !state.pane.with_untracked(|p| matches!(p, Pane::Compose)) {
+        state.pane.set(Pane::Empty);
+    }
     refresh(state, 0);
 }
 
@@ -241,9 +415,19 @@ fn message_row(state: State, item: Item) -> impl IntoView {
     let id = item.email.id.clone();
     let current = move || (state.selected.get().as_deref() == Some(id.as_str())).then_some("true");
     let when = glue::local_time(&item.email.received_at);
+    // In Sent, who it went to says more than who sent it.
+    let sent = state.mailboxes.with_untracked(|all| {
+        let chosen = state.mailbox.get_untracked();
+        all.iter()
+            .any(|(m, _)| Some(&m.id) == chosen.as_ref() && m.role.as_deref() == Some("sent"))
+    });
     let (from, subject, preview) = match item.text {
         Ok(text) => (
-            text.from,
+            if sent && !text.to.is_empty() {
+                format!("To: {}", text.to)
+            } else {
+                text.from
+            },
             if text.subject.is_empty() {
                 "(no subject)".to_owned()
             } else {
@@ -259,6 +443,21 @@ fn message_row(state: State, item: Item) -> impl IntoView {
         Err(e) => ("Sealed message".to_owned(), e.to_string(), String::new()),
     };
     let email = item.email;
+    let (id, blob) = (email.id.clone(), email.blob_id.to_string());
+    let badge =
+        move || {
+            state.submissions.with(|all| {
+            if let Some(s) = all.iter().find(|s| s.email_id == id) {
+                let s = delivery::overall(s);
+                Some(view! { <span class="label delivery" class:pixel=s.bad()>{s.label()}</span> }
+                    .into_any())
+            } else if all.iter().any(|s| s.dsn_blob_ids.contains(&blob)) {
+                Some(view! { <span class="label report">"Delivery report"</span> }.into_any())
+            } else {
+                None
+            }
+        })
+        };
     view! {
         <li>
             <button
@@ -271,6 +470,7 @@ fn message_row(state: State, item: Item) -> impl IntoView {
                 <span class="when">{when}</span>
                 <span class="subject" dir="auto">{subject}</span>
                 <span class="preview" dir="auto">{preview}</span>
+                {badge}
             </button>
         </li>
     }
@@ -307,7 +507,105 @@ fn message_list(state: State) -> impl IntoView {
     }
 }
 
-fn shown(email: Email, reading: Reading) -> impl IntoView {
+/// What became of a message the account sent.
+fn delivery_view(state: State, email: String) -> impl IntoView {
+    move || {
+        let submission = state
+            .submissions
+            .with(|all| all.iter().find(|s| s.email_id == email).cloned())?;
+        let lines = delivery::lines(&submission)
+            .into_iter()
+            .map(|l| {
+                let next = l.next_attempt.as_deref().map(|at| {
+                    format!(
+                        "Attempts: {}. Next one: {}.",
+                        l.attempts,
+                        glue::local_time(at)
+                    )
+                });
+                view! {
+                    <li data-state=l.state.label()>
+                        <span class="label" class:pixel=l.state.bad()>{l.state.label()}</span>
+                        <code class="url">{l.address}</code>
+                        <span class="why">{l.state.meaning()} " " {next}</span>
+                        <span class="why">{mail::line(&l.reply)}</span>
+                        {l.cleartext.then(|| view! {
+                            <span class="label pixel">"Sent without encryption"</span>
+                        })}
+                    </li>
+                }
+            })
+            .collect_view();
+        let reports = submission
+            .dsn_blob_ids
+            .into_iter()
+            .enumerate()
+            .map(|(i, blob)| {
+                view! {
+                    <button
+                        type="button"
+                        class="show-report"
+                        on:click=move |_| open_report(state, blob.clone())
+                    >
+                        "Show delivery report " {i + 1}
+                    </button>
+                }
+            })
+            .collect_view();
+        Some(view! {
+            <section class="remote" id="delivery" aria-label="Delivery" aria-live="polite">
+                <p>"Delivery"</p>
+                <ul>{lines}</ul>
+                {reports}
+            </section>
+        })
+    }
+}
+
+fn actions(state: State) -> impl IntoView {
+    let button = move |id: &'static str, key: &'static str, kind: Kind| {
+        view! {
+            <button
+                id=id
+                type="button"
+                aria-keyshortcuts=move || state.shortcuts.get().then_some(key)
+                on:click=move |_| compose::answer(state, kind)
+            >
+                {match kind {
+                    Kind::ReplyAll => "Reply all",
+                    kind => kind.title(),
+                }}
+            </button>
+        }
+    };
+    move || {
+        (!state.identities.with(Vec::is_empty)).then(|| {
+            view! {
+                <div class="actions" role="group" aria-label="Answer">
+                    {button("reply", "r", Kind::Reply)}
+                    {button("reply-all", "a", Kind::ReplyAll)}
+                    {button("forward", "f", Kind::Forward)}
+                </div>
+            }
+        })
+    }
+}
+
+fn shown(state: State, email: Email, reading: Reading) -> impl IntoView {
+    let delivery = delivery_view(state, email.id.clone());
+    let blob = email.blob_id.to_string();
+    let report = move || {
+        state
+            .submissions
+            .with(|all| all.iter().any(|s| s.dsn_blob_ids.contains(&blob)))
+            .then(|| {
+                view! {
+                    <p id="delivery-report" class="notice">
+                        "A delivery report about a message you sent."
+                    </p>
+                }
+            })
+    };
     let subject = if reading.subject.is_empty() {
         "(no subject)".to_owned()
     } else {
@@ -382,6 +680,10 @@ fn shown(email: Email, reading: Reading) -> impl IntoView {
                 <dd dir="auto">{reading.from}</dd>
                 <dt>"To"</dt>
                 <dd dir="auto">{reading.to}</dd>
+                {(!reading.cc.is_empty()).then(|| view! {
+                    <dt>"Cc"</dt>
+                    <dd dir="auto">{reading.cc}</dd>
+                })}
                 <dt>"Delivered to"</dt>
                 <dd>{email.delivered_to}</dd>
                 <dt>"Received"</dt>
@@ -390,6 +692,9 @@ fn shown(email: Email, reading: Reading) -> impl IntoView {
                 <dd>{auth}</dd>
             </dl>
         </header>
+        {actions(state)}
+        {delivery}
+        {report}
         <section class="remote" aria-label="Remote content">
             <p id="blocked-summary">{summary}</p>
             <ul id="blocked" class:hidden={count == 0}>{blocked} {omitted}</ul>
@@ -408,11 +713,88 @@ fn shown(email: Email, reading: Reading) -> impl IntoView {
     }
 }
 
+/// Sign out, unless that would lose a draft.
+fn leave(state: State) {
+    let ui = state.ui;
+    if ui
+        .draft
+        .with_untracked(|w| w.as_ref().is_some_and(compose::Writing::unsaved))
+    {
+        compose::resume(state);
+        ui.alert.set(Some(
+            "You have an unsent draft. Send or discard it before signing out.".to_owned(),
+        ));
+        return;
+    }
+    ui.draft.set(None);
+    sign_out(ui);
+}
+
+/// Do what a key asks, and say whether it did.
+fn pressed(state: State, key: keys::Key<'_>) -> bool {
+    let Some(enabled) = state.shortcuts.try_get_untracked() else {
+        return false;
+    };
+    let Some(shortcut) = keys::shortcut(key, enabled) else {
+        return false;
+    };
+    let composing = state.pane.with_untracked(|p| matches!(p, Pane::Compose));
+    let reading = state.pane.with_untracked(|p| matches!(p, Pane::Shown(_)));
+    let can_send = !state.identities.with_untracked(Vec::is_empty);
+    match shortcut {
+        Shortcut::Send if composing => compose::send(state),
+        Shortcut::Compose if can_send && !composing => compose::new_message(state),
+        Shortcut::Reply if reading => compose::answer(state, Kind::Reply),
+        Shortcut::ReplyAll if reading => compose::answer(state, Kind::ReplyAll),
+        Shortcut::Forward if reading => compose::answer(state, Kind::Forward),
+        _ => return false,
+    }
+    true
+}
+
+fn shortcut_help(state: State) -> impl IntoView {
+    let keys = keys::HELP
+        .iter()
+        .map(|(key, what)| view! { <dt><kbd>{*key}</kbd></dt><dd>{*what}</dd> })
+        .collect_view();
+    view! {
+        <details class="shortcuts">
+            <summary>"Shortcuts"</summary>
+            <div>
+                <label>
+                    <input
+                        id="shortcuts-on"
+                        type="checkbox"
+                        prop:checked=move || state.shortcuts.get()
+                        on:change=move |e| {
+                            let on = event_target_checked(&e);
+                            state.shortcuts.set(on);
+                            glue::set_preference(SHORTCUTS, if on { "on" } else { "off" });
+                        }
+                    />
+                    " Use keyboard shortcuts"
+                </label>
+                <dl>{keys}</dl>
+                <p class="small">"Single keys do nothing while you type."</p>
+            </div>
+        </details>
+    }
+}
+
 /// The mail screen.
 #[component]
 pub fn Mail(ui: Ui, open: Arc<Open>) -> impl IntoView {
     let address = open.session.address.clone().unwrap_or_default();
     let trial = open.session.trial;
+    let account = open.session.account_id;
+    let sending = open.jmap.sending(account);
+    // A draft of another account is never shown.
+    if ui
+        .draft
+        .with_untracked(|w| w.as_ref().is_some_and(|w| w.account != account))
+    {
+        ui.draft.set(None);
+    }
     let state = State {
         ui,
         open: StoredValue::new(open),
@@ -424,8 +806,36 @@ pub fn Mail(ui: Ui, open: Arc<Open>) -> impl IntoView {
         selected: RwSignal::new(None),
         pane: RwSignal::new(Pane::Empty),
         asked: RwSignal::new(0),
+        sending: StoredValue::new(sending.clone()),
+        identities: RwSignal::new(Vec::new()),
+        submissions: RwSignal::new(Vec::new()),
+        polling: RwSignal::new(false),
+        shortcuts: RwSignal::new(glue::preference(SHORTCUTS).as_deref() != Some("off")),
+        notes: compose::Notes::new(),
     };
     refresh(state, 0);
+    if sending.is_some() {
+        load_identities(state);
+    }
+    let listening = StoredValue::new_local(Some(glue::listen_keys(
+        move |key, command, alt, typing, held| {
+            let key = keys::Key {
+                key: &key,
+                command,
+                alt,
+                typing,
+                held,
+            };
+            pressed(state, key)
+        },
+    )));
+    // The listener goes with the screen.
+    on_cleanup(move || {
+        let _ = listening.try_update_value(Option::take);
+    });
+    let can_send = move || !state.identities.with(Vec::is_empty);
+    let resumable =
+        move || ui.draft.with(Option::is_some) && !state.pane.with(|p| matches!(p, Pane::Compose));
     view! {
         <div class="app">
             <header class="top">
@@ -433,6 +843,24 @@ pub fn Mail(ui: Ui, open: Arc<Open>) -> impl IntoView {
                 <h1>"OpenWorkplace"</h1>
                 <span id="address" class="address">{address}</span>
                 <span class="spacer"></span>
+                <button
+                    id="compose"
+                    type="button"
+                    class="primary"
+                    class:hidden=move || !can_send()
+                    aria-keyshortcuts=move || state.shortcuts.get().then_some("c")
+                    on:click=move |_| compose::new_message(state)
+                >
+                    "Compose"
+                </button>
+                <button
+                    id="resume-draft"
+                    type="button"
+                    class:hidden=move || !resumable()
+                    on:click=move |_| compose::resume(state)
+                >
+                    "Continue draft"
+                </button>
                 {trial.then(|| view! {
                     <button id="sample" type="button" on:click=move |_| send_sample(state)>
                         "Send me a sample message"
@@ -441,7 +869,8 @@ pub fn Mail(ui: Ui, open: Arc<Open>) -> impl IntoView {
                 <button id="refresh" type="button" on:click=move |_| refresh(state, 0)>
                     "Refresh"
                 </button>
-                <button id="sign-out" type="button" on:click=move |_| sign_out(ui)>
+                {shortcut_help(state)}
+                <button id="sign-out" type="button" on:click=move |_| leave(state)>
                     "Sign out"
                 </button>
             </header>
@@ -452,11 +881,12 @@ pub fn Mail(ui: Ui, open: Arc<Open>) -> impl IntoView {
                     {move || match state.pane.get() {
                         Pane::Empty => view! { <p class="empty">"Choose a message to read it."</p> }
                             .into_any(),
+                        Pane::Compose => compose::view(state).into_any(),
                         Pane::Opening => view! { <p class="empty" role="status">"Decrypting…"</p> }
                             .into_any(),
                         Pane::Shown(shown_message) => {
                             let (email, reading) = *shown_message;
-                            shown(email, reading).into_any()
+                            shown(state, email, reading).into_any()
                         }
                         Pane::Unreadable(why) => view! {
                             <h2 id="message-title" tabindex="-1">"Sealed message"</h2>

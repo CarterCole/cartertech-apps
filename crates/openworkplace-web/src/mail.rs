@@ -8,6 +8,7 @@ use openworkplace_types::open::{self, Parts};
 use openworkplace_types::vault::ExchangeKey;
 
 use crate::api::{self, Email};
+use crate::draft::{self, Original};
 
 /// Why a message is not shown.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -30,6 +31,8 @@ pub struct RowText {
     pub from: String,
     /// The subject.
     pub subject: String,
+    /// The first To and Cc recipients.
+    pub to: String,
     /// The start of the text.
     pub preview: String,
 }
@@ -63,6 +66,8 @@ pub struct Reading {
     pub from: String,
     /// The To recipients.
     pub to: String,
+    /// The Cc recipients.
+    pub cc: String,
     /// The subject.
     pub subject: String,
     /// The whole document of the message's frame (`srcdoc`).
@@ -75,6 +80,8 @@ pub struct Reading {
     pub links: Vec<Link>,
     /// Why parts are missing.
     pub notes: Vec<String>,
+    /// What a reply or a forward starts from.
+    pub original: Original,
 }
 
 /// Sender-controlled text on one line, without controls or the marks that reorder text
@@ -135,6 +142,12 @@ pub fn row(account: AccountId, keys: &[ExchangeKey], email: &Email) -> Result<Ro
             .collect::<Vec<_>>()
             .join(", "),
         subject: line(summary.subject.as_deref().unwrap_or_default()),
+        to: summary
+            .to
+            .iter()
+            .map(|a| person(&a.0, &a.1))
+            .collect::<Vec<_>>()
+            .join(", "),
         preview: line(summary.preview.as_deref().unwrap_or_default()),
     })
 }
@@ -209,12 +222,24 @@ pub fn read(
     let mut reading = Reading {
         from: people(&message.from),
         to: people(&message.to),
+        cc: people(&message.cc),
         subject: line(&message.subject),
         frame: String::new(),
         blocked: Vec::new(),
         omitted: 0,
         links: Vec::new(),
         notes: message.notes,
+        original: Original {
+            quote: draft::quote_text(&message.bodies),
+            from: message.from,
+            reply_to: message.reply_to,
+            to: message.to,
+            cc: message.cc,
+            subject: message.subject,
+            message_id: message.message_id,
+            references: message.references,
+            attachments: message.attachments,
+        },
     };
     let mut fragments = String::new();
     for body in &message.bodies {
@@ -320,6 +345,9 @@ mod tests {
         assert!(r.blocked[0].url.contains("pixel.tracker.example"));
         assert!(!r.blocked[1].tracking_pixel);
         assert_eq!(r.links[0].url, "https://www.example.org/x");
+        // A reply quotes text only: no address of anything the message referred to.
+        assert_eq!(r.original.quote, "canary\n\na link");
+        assert_eq!(r.original.from[0].address, "ann@sender.example");
 
         assert_eq!(read(account, &[new], &email, &raw), Err(Unreadable::NoKey));
         let mut other = raw.clone();

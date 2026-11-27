@@ -22,9 +22,11 @@ notes follow.
 - A setup check for a domain's mail DNS records, with a fix for each failure.
 - A web app: the Kith hub embedded on the app's origin (passkey sign-up), sign-in,
   adding the browser as a device, and reading mail that is decrypted and sanitized in the
-  browser (Rust compiled to WebAssembly), with remote content listed and never loaded. It
-  reads only: there is no compose screen yet. The API is in
-  [docs/web-api.md](docs/web-api.md).
+  browser (Rust compiled to WebAssembly), with remote content listed and never loaded. The
+  API is in [docs/web-api.md](docs/web-api.md).
+- Writing in the web app: compose, reply, reply all and forward in plain text, quoting only
+  the sanitized text; delivery states and bounces; keyboard shortcuts that can be turned
+  off. No attachments and no saved drafts yet.
 - Sending, on the server side: JMAP upload and `EmailSubmission`, a Postgres queue with
   retries and bounces, DKIM (RSA and Ed25519), a sealed Sent copy, and three
   [mail modes](#sending-mail). The default, `sandbox`, sends nothing off the machine.
@@ -96,6 +98,11 @@ With Compose running, or [without Docker](#without-docker-for-the-server):
 4. Choose **Send me a sample message** and open it. Its remote image and tracking pixel are
    listed as blocked; nothing is loaded. To send mail of your own, use SMTP on
    `127.0.0.1:2525` to the address shown at the top, then choose **Refresh**.
+5. Choose **Compose** (or press `c`), or **Reply** on an open message. Ctrl or ⌘ + Enter
+   sends; **Shortcuts** lists the keys and turns them off. **Sent** shows what became of
+   each recipient: with the default sandbox mode, mail for other servers is captured, not
+   sent, while addresses on this server receive it. A draft is kept only while the page is
+   open. A Docker image built before this step existed needs `docker compose up --build -d`.
 
 The browser keeps its keys in its own storage. Clearing site data, or a private window,
 makes the next visit a new device, which cannot read earlier mail.
@@ -235,8 +242,8 @@ scripts/check.sh
 
 That formats, lints, tests, builds the browser crates for wasm32 and runs
 `scripts/smoke.sh`, which needs Docker for a throwaway Postgres, `python3` and `openssl`.
-With Google Chrome and Node 22 or later it also runs `scripts/web-smoke.mjs`: the web
-client in a headless Chrome with a virtual passkey. The database tests run when
-`OPENWORKPLACE_TEST_DATABASE_URL` is set (`scripts/test-db.sh`).
+With Google Chrome and Node 22 or later it also runs `scripts/web-smoke.mjs`: the web client
+in headless Chrome with virtual passkeys, two accounts sending to each other. The database
+tests run when `OPENWORKPLACE_TEST_DATABASE_URL` is set (`scripts/test-db.sh`).
 
 Apache-2.0. See [LICENSE](LICENSE).

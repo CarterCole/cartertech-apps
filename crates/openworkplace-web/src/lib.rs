@@ -1,11 +1,13 @@
-//! OpenWorkplace's web client (`docs/design.md`, "Second slice (M1b)"): sign in, add
-//! this browser as a device, and read sealed mail. It calls the API of
+//! OpenWorkplace's web client (`docs/design.md`, "Web client"): sign in, add this
+//! browser as a device, read sealed mail, and write and send it. It calls the API of
 //! `docs/web-api.md`, decrypts with Kith's vault in the browser and shows a message only
 //! as the sanitizer wrote it, in a frame that runs nothing and loads nothing.
 //!
 //! What decides something is in modules that need no browser, so it is tested natively:
-//! [`api`] (what the server says), [`device`] (this browser's keys and what they sign)
-//! and [`mail`] (opening and showing a message). The user interface exists only on
+//! [`api`] (what the server says), [`device`] (this browser's keys and what they sign),
+//! [`mail`] (opening and showing a message), [`compose`] (writing an RFC 5322 message),
+//! [`draft`] (replies, forwards and their quotations), [`delivery`] (what became of a
+//! sent message) and [`keys`] (keyboard shortcuts). The user interface exists only on
 //! `wasm32`.
 
 #![cfg_attr(
@@ -19,7 +21,11 @@
 )]
 
 pub mod api;
+pub mod compose;
+pub mod delivery;
 pub mod device;
+pub mod draft;
+pub mod keys;
 pub mod mail;
 
 #[cfg(target_arch = "wasm32")]

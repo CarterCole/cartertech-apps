@@ -21,6 +21,17 @@ pub struct Message {
     pub from: Vec<Person>,
     /// The To recipients.
     pub to: Vec<Person>,
+    /// The Cc recipients.
+    pub cc: Vec<Person>,
+    /// Where the sender asks for replies.
+    pub reply_to: Vec<Person>,
+    /// The `Message-ID`, without angle brackets. Whatever the sender wrote.
+    pub message_id: Option<String>,
+    /// The identifiers of `References`, or of `In-Reply-To` when there is none, as a
+    /// reply carries them on (RFC 5322 section 3.6.4). Whatever the sender wrote.
+    pub references: Vec<String>,
+    /// How many attachments the message has.
+    pub attachments: usize,
     /// The subject, empty if there is none.
     pub subject: String,
     /// The safe tree of every body part that could be shown, in order.
@@ -46,9 +57,24 @@ fn people(list: Option<AddressList<'_>>) -> Vec<Person> {
 /// `None` if the bytes are not a message.
 pub fn read(raw: &[u8], options: &Options) -> Option<Message> {
     let message = MessageParser::new().parse(raw)?;
+    let ids = |list: Option<_>| -> Vec<String> {
+        list.map(|list: mail_parser::TextList<'_>| list.iter().map(str::to_owned).collect())
+            .unwrap_or_default()
+    };
+    let mut references = ids(message.references());
+    if references.is_empty() {
+        // Only a single parent can be carried on.
+        references = ids(message.in_reply_to());
+        references.truncate(usize::from(references.len() == 1));
+    }
     let mut out = Message {
         from: people(message.from()),
         to: people(message.to()),
+        cc: people(message.cc()),
+        reply_to: people(message.reply_to()),
+        message_id: message.message_id().map(str::to_owned),
+        references,
+        attachments: message.attachments().len(),
         subject: message.subject().unwrap_or_default().to_owned(),
         bodies: Vec::new(),
         notes: Vec::new(),
@@ -113,6 +139,21 @@ mod tests {
         assert_eq!(m.to[1].address, "cat@example.com");
         assert!(m.bodies[0].text().contains("html version"));
         assert!(m.bodies[0].remote_refs()[0].tracking_pixel);
+    }
+
+    #[test]
+    fn what_a_reply_needs_is_read() {
+        let raw = "From: a@example.com\r\nCc: c@example.com\r\nReply-To: r@example.com\r\n\
+            Message-ID: <3@example.com>\r\nReferences: <1@example.com>\r\n <2@example.com>\r\n\
+            In-Reply-To: <2@example.com>\r\n\r\nx";
+        let m = read(raw.as_bytes(), &Options::default()).unwrap();
+        assert_eq!(m.cc[0].address, "c@example.com");
+        assert_eq!(m.reply_to[0].address, "r@example.com");
+        assert_eq!(m.message_id.as_deref(), Some("3@example.com"));
+        assert_eq!(m.references, ["1@example.com", "2@example.com"]);
+        let raw = raw.replace("References:", "X-Gone:");
+        let m = read(raw.as_bytes(), &Options::default()).unwrap();
+        assert_eq!(m.references, ["2@example.com"]);
     }
 
     #[test]

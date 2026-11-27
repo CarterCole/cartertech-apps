@@ -6,7 +6,14 @@ use wasm_bindgen::prelude::*;
 #[wasm_bindgen(module = "/js/glue.js")]
 extern "C" {
     #[wasm_bindgen(catch, js_name = request)]
-    async fn js_request(method: &str, url: &str, body: Option<String>) -> Result<JsValue, JsValue>;
+    async fn js_request(
+        method: &str,
+        url: &str,
+        body: Option<String>,
+        content_type: &str,
+    ) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(js_name = listenKeys)]
+    fn js_listen_keys(handler: &Closure<KeyHandler>) -> Function;
     #[wasm_bindgen(catch, js_name = dbGet)]
     async fn js_db_get(key: &str) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch, js_name = dbPut)]
@@ -38,6 +45,17 @@ extern "C" {
     /// Move the keyboard focus to the element once it is shown.
     #[wasm_bindgen(js_name = focusLater)]
     pub fn focus_later(id: &str);
+    /// Focus a text field with the cursor at its start, once it is shown.
+    #[wasm_bindgen(js_name = focusStart)]
+    pub fn focus_start(id: &str);
+    /// Whether the browser asks before the page is left.
+    #[wasm_bindgen(js_name = guardUnload)]
+    pub fn guard_unload(on: bool);
+    /// A preference kept by this browser.
+    pub fn preference(name: &str) -> Option<String>;
+    /// Keep a preference.
+    #[wasm_bindgen(js_name = setPreference)]
+    pub fn set_preference(name: &str, value: &str);
     /// Remove an element of `index.html`.
     #[wasm_bindgen(js_name = removeElement)]
     pub fn remove_element(id: &str);
@@ -53,13 +71,41 @@ fn message(error: &JsValue) -> String {
         .unwrap_or_else(|| format!("{error:?}"))
 }
 
+/// A key handler: the key, whether Control or Command is held, whether Alt is, whether
+/// the focus takes text, and whether the key repeats. Answers whether it used the key.
+type KeyHandler = dyn FnMut(String, bool, bool, bool, bool) -> bool;
+
+/// Listening for keys, until dropped.
+pub struct Keys {
+    stop: Function,
+    // Held as long as the listener may call it.
+    _handler: Closure<KeyHandler>,
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        // Removing a listener cannot fail in a way anyone could act on.
+        let _ = self.stop.call0(&JsValue::NULL);
+    }
+}
+
+/// Call `handler` for every key pressed on the page.
+pub fn listen_keys(handler: impl FnMut(String, bool, bool, bool, bool) -> bool + 'static) -> Keys {
+    let handler = Closure::new(handler);
+    Keys {
+        stop: js_listen_keys(&handler),
+        _handler: handler,
+    }
+}
+
 /// A same-origin request: the status and the body.
 pub async fn request(
     method: &str,
     url: &str,
     body: Option<String>,
+    content_type: &str,
 ) -> Result<(u16, Vec<u8>), String> {
-    let answer = js_request(method, url, body)
+    let answer = js_request(method, url, body, content_type)
         .await
         .map_err(|e| message(&e))?;
     let answer = Array::from(&answer);

@@ -114,6 +114,29 @@ dd { margin: 0; overflow-wrap: anywhere; }
 a { color: var(--ow-accent); }
 /* Mail is written for a white page, in both themes. */
 .reader iframe { flex: 1 0 360px; width: 100%; background: #fff; border: 1px solid var(--ow-line); border-radius: var(--ow-radius); }
+input[type="text"], select, textarea {
+  font: inherit; color: var(--ow-text); background: var(--ow-surface); width: 100%;
+  border: 1px solid var(--ow-line); border-radius: var(--ow-radius); padding: 7px 10px;
+}
+[aria-invalid="true"] { border-color: var(--ow-danger) !important; }
+.compose { display: flex; flex-direction: column; gap: 8px; flex: 1 0 auto; }
+.compose fieldset { display: flex; flex-direction: column; gap: 4px; flex: 1; border: 0; margin: 0; padding: 0; min-width: 0; }
+.compose label { color: var(--ow-muted); font-size: .85rem; }
+.compose textarea { flex: 1 0 280px; resize: vertical; font: .92rem/1.5 var(--ow-mono); }
+.compose p { margin: 0; }
+.error { color: var(--ow-danger); font-size: .85rem; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+button:disabled { opacity: .6; cursor: default; }
+.row .label { grid-column: 1 / -1; justify-self: start; margin-top: 4px; }
+.shortcuts { position: relative; }
+.shortcuts summary { cursor: pointer; padding: 7px 4px; }
+.shortcuts > div {
+  position: absolute; right: 0; z-index: 3; width: max-content; max-width: 90vw; padding: 12px 14px;
+  background: var(--ow-surface); border: 1px solid var(--ow-line); border-radius: var(--ow-radius);
+}
+.shortcuts dl { margin-top: 8px; }
+kbd { font: .85rem var(--ow-mono); }
+.card textarea { height: 8em; }
 @media (max-width: 800px) {
   .app { height: auto; }
   .panes { display: block; }

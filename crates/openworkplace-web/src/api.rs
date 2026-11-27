@@ -1,5 +1,7 @@
 //! The server's answers (`docs/web-api.md`), as far as the client reads them.
 
+use std::collections::BTreeMap;
+
 use data_encoding::BASE64URL_NOPAD;
 use openworkplace_types::meta::ObjectWrap;
 use openworkplace_types::{AccountId, BlobId, ObjectId};
@@ -11,6 +13,8 @@ use serde_json::{Value, json};
 pub const CORE: &str = "urn:ietf:params:jmap:core";
 /// Mail whose content only the account's devices can read.
 pub const SEALED: &str = "https://apps.cartercole.net/ns/jmap/sealed";
+/// Sending a message made in the client.
+pub const SUBMISSION: &str = "https://apps.cartercole.net/ns/jmap/sealed/submission";
 /// The most messages one page of the list asks for.
 pub const PAGE: usize = 50;
 
@@ -100,6 +104,28 @@ pub struct JmapSession {
     pub api_url: String,
     /// The blob download URI template.
     pub download_url: String,
+    /// The upload URI template.
+    #[serde(default)]
+    pub upload_url: String,
+    /// The accounts, with what each may do.
+    #[serde(default)]
+    pub accounts: Value,
+    /// The server's capabilities.
+    #[serde(default)]
+    pub capabilities: Value,
+}
+
+/// What the server says about sending.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sending {
+    /// `sandbox`, `relay` or `direct`.
+    pub mail_mode: String,
+    /// The most recipients of one message.
+    pub max_recipients: usize,
+    /// The largest upload in octets.
+    #[serde(skip)]
+    pub max_size: usize,
 }
 
 impl JmapSession {
@@ -107,11 +133,31 @@ impl JmapSession {
     /// anywhere but `origin`.
     pub fn check(self, origin: &str) -> Result<Self, Failure> {
         let own = format!("{origin}/");
-        if self.api_url.starts_with(&own) && self.download_url.starts_with(&own) {
+        let upload = self.upload_url.is_empty() || self.upload_url.starts_with(&own);
+        if self.api_url.starts_with(&own) && self.download_url.starts_with(&own) && upload {
             Ok(self)
         } else {
             Err(Failure::Answer("a URL of another origin"))
         }
+    }
+
+    /// How `account` may send, if the server offers it.
+    pub fn sending(&self, account: AccountId) -> Option<Sending> {
+        let own = self.accounts.get(account.to_string())?;
+        let offered = own.get("accountCapabilities")?.get(SUBMISSION)?;
+        let mut sending: Sending = serde_json::from_value(offered.clone()).ok()?;
+        let max = self
+            .capabilities
+            .get(CORE)?
+            .get("maxSizeUpload")?
+            .as_u64()?;
+        sending.max_size = usize::try_from(max).ok()?;
+        (!self.upload_url.is_empty()).then_some(sending)
+    }
+
+    /// Where a message to be submitted is uploaded.
+    pub fn upload(&self, account: AccountId) -> String {
+        self.upload_url.replace("{accountId}", &account.to_string())
     }
 
     /// Where the sealed raw object of a message is downloaded.
@@ -290,6 +336,119 @@ pub fn list_calls(account: AccountId, mailbox: &str, position: usize) -> [Value;
     ]
 }
 
+/// An address the account may send as, as `Identity/get` gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Identity {
+    /// Its id.
+    pub id: String,
+    /// The address.
+    pub email: String,
+}
+
+/// One recipient in `deliveryStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryStatus {
+    /// What was answered.
+    pub smtp_reply: String,
+}
+
+/// One recipient in `sealedDelivery`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Delivery {
+    /// The server's state.
+    pub state: String,
+    /// Attempts made.
+    pub attempts: u32,
+    /// When the next one is.
+    pub next_attempt: Option<String>,
+    /// `none`, `unverified`, `verified` or null.
+    pub tls: Option<String>,
+}
+
+/// A submission, as `EmailSubmission/get` gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Submission {
+    /// Its id.
+    pub id: String,
+    /// The Sent copy.
+    pub email_id: String,
+    /// By recipient.
+    pub delivery_status: BTreeMap<String, DeliveryStatus>,
+    /// By recipient.
+    pub sealed_delivery: BTreeMap<String, Delivery>,
+    /// The blob ids of the bounces about it.
+    pub dsn_blob_ids: Vec<String>,
+}
+
+/// A JMAP request of `calls` that may send.
+pub fn submission_request(calls: Value) -> Value {
+    json!({"using": [CORE, SEALED, SUBMISSION], "methodCalls": calls})
+}
+
+/// `Identity/get` of every identity, as call `i`.
+pub fn identity_call(account: AccountId) -> Value {
+    json!(["Identity/get", {"accountId": account, "ids": null}, "i"])
+}
+
+/// `EmailSubmission/get` of the newest submissions, as call `e`.
+pub fn submissions_call(account: AccountId) -> Value {
+    json!(["EmailSubmission/get", {"accountId": account, "ids": null}, "e"])
+}
+
+/// The `list` of the response to call `id`.
+pub fn list<T: DeserializeOwned>(
+    answer: &Value,
+    id: &str,
+    method: &str,
+    what: &'static str,
+) -> Result<Vec<T>, Failure> {
+    let arguments = response(answer, id, method)?;
+    shape(arguments.get("list").cloned().unwrap_or_default(), what)
+}
+
+/// `EmailSubmission/set` creating one submission of an upload, as call `s`.
+pub fn submit_call(account: AccountId, identity: &str, blob: &str) -> Value {
+    json!(["EmailSubmission/set", {
+        "accountId": account,
+        "create": {"c": {"identityId": identity, "blobId": blob}},
+    }, "s"])
+}
+
+/// Why a submission was not created (a SetError).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SetError {
+    /// The kind.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// For people.
+    #[serde(default)]
+    pub description: String,
+    /// The properties at fault.
+    #[serde(default)]
+    pub properties: Vec<String>,
+}
+
+impl SetError {
+    /// The upload is gone: it expired, or a submission already used it.
+    pub fn upload_gone(&self) -> bool {
+        self.kind == "invalidProperties" && self.properties.iter().any(|p| p == "blobId")
+    }
+}
+
+/// Whether the submission of call `s` was created, or why not.
+pub fn submitted(answer: &Value) -> Result<Result<(), SetError>, Failure> {
+    let arguments = response(answer, "s", "EmailSubmission/set")?;
+    let of = |name: &str| arguments.get(name).and_then(|m| m.get("c")).cloned();
+    if of("created").is_some() {
+        return Ok(Ok(()));
+    }
+    let refused = of("notCreated").ok_or(Failure::Answer("neither created nor refused"))?;
+    shape(refused, "a refusal").map(Err)
+}
+
 /// The arguments of the response to call `id`, which must be of `method`.
 pub fn response(answer: &Value, id: &str, method: &str) -> Result<Value, Failure> {
     let found = answer
@@ -334,6 +493,9 @@ mod tests {
         let session = |api: &str, download: &str| JmapSession {
             api_url: api.into(),
             download_url: download.into(),
+            upload_url: String::new(),
+            accounts: Value::Null,
+            capabilities: Value::Null,
         };
         let own = "http://localhost:8080";
         let good = session(
@@ -384,6 +546,48 @@ mod tests {
                 ("deep", true),
             ]
         );
+    }
+
+    #[test]
+    fn sending_is_offered_as_the_session_says_and_only_to_this_origin() {
+        let account = AccountId([1; 16]);
+        let session = |upload: &str| -> JmapSession {
+            serde_json::from_value(json!({
+                "apiUrl": "http://localhost:8080/jmap/api",
+                "downloadUrl": "http://localhost:8080/jmap/download/{blobId}",
+                "uploadUrl": upload,
+                "capabilities": {CORE: {"maxSizeUpload": 1000}},
+                "accounts": {account.to_string(): {"accountCapabilities": {SUBMISSION: {
+                    "mailMode": "sandbox", "maxRecipients": 100, "maxDelayedSend": 0}}}},
+            }))
+            .unwrap()
+        };
+        let own = "http://localhost:8080";
+        let good = session("http://localhost:8080/jmap/upload/{accountId}/");
+        let good = good.check(own).unwrap();
+        let sending = good.sending(account).unwrap();
+        assert_eq!(
+            (sending.mail_mode.as_str(), sending.max_size),
+            ("sandbox", 1000)
+        );
+        assert!(good.upload(account).ends_with(&format!("{account}/")));
+        assert_eq!(good.sending(AccountId([2; 16])), None);
+        assert!(session("https://evil.example/u").check(own).is_err());
+    }
+
+    #[test]
+    fn a_submission_is_created_or_refused() {
+        let answer = |arguments: Value| json!({"methodResponses": [["EmailSubmission/set", arguments, "s"]]});
+        let created = answer(json!({"created": {"c": {"id": "s1"}}, "notCreated": null}));
+        assert_eq!(submitted(&created), Ok(Ok(())));
+        let refused = answer(json!({"created": null, "notCreated": {"c": {
+            "type": "invalidProperties", "properties": ["blobId"], "description": "gone"}}}));
+        assert!(submitted(&refused).unwrap().unwrap_err().upload_gone());
+        let limited = answer(json!({"notCreated": {"c": {"type": "rateLimit"}}}));
+        assert!(!submitted(&limited).unwrap().unwrap_err().upload_gone());
+        assert!(submitted(&answer(json!({}))).is_err());
+        let failed = json!({"methodResponses": [["error", {"type": "serverFail"}, "s"]]});
+        assert!(submitted(&failed).is_err());
     }
 
     #[test]

@@ -3528,11 +3528,14 @@ name = "openworkplace-web"
 version = "0.1.0"
 dependencies = [
  "data-encoding",
+ "idna",
  "js-sys",
  "kith-core",
  "leptos",
+ "mail-parser",
  "openworkplace-sanitizer",
  "openworkplace-types",
+ "proptest",
  "serde",
  "serde_bytes",
  "serde_json",

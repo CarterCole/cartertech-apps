@@ -1,5 +1,6 @@
 //! The user interface: which screen is shown, and what moves between them.
 
+mod compose;
 mod glue;
 mod http;
 mod mailbox;
@@ -38,6 +39,8 @@ struct Ui {
     status: RwSignal<String>,
     /// One more for every new start or sign-out: older work stops.
     epoch: RwSignal<u64>,
+    /// The draft being written. In memory only.
+    draft: RwSignal<Option<compose::Writing>>,
 }
 
 impl Ui {
@@ -136,13 +139,26 @@ fn signin_error(query: &str) -> Option<String> {
     Some(format!("Sign-in did not work: {why} ({code})."))
 }
 
-fn signed_out_view(notice: Option<String>) -> impl IntoView {
+fn signed_out_view(ui: Ui, notice: Option<String>) -> impl IntoView {
+    // An unsent draft is only in this page, which signing in leaves.
+    let draft = ui.draft.with_untracked(|w| {
+        w.as_ref()
+            .filter(|w| w.unsaved())
+            .map(|w| w.draft.body.clone())
+    });
     view! {
         <main class="card">
             <img class="logo" src="/icon.svg" alt="" width="56" height="56"/>
             <h1>"OpenWorkplace"</h1>
             <p>"Mail that only your devices can read."</p>
             {notice.map(|n| view! { <p class="notice">{n}</p> })}
+            {draft.map(|text| view! {
+                <label for="kept-draft">
+                    "Your unsent message is only in this page, and signing in leaves the page. \
+                     Copy what you need first."
+                </label>
+                <textarea id="kept-draft" readonly prop:value=text></textarea>
+            })}
             <button id="sign-in" class="primary" type="button" on:click=|_| glue::go("/auth/login")>
                 "Sign in or create an account"
             </button>
@@ -161,7 +177,15 @@ fn App() -> impl IntoView {
         alert: RwSignal::new(None),
         status: RwSignal::new(String::new()),
         epoch: RwSignal::new(0),
+        draft: RwSignal::new(None),
     };
+    // The browser asks before a page with an unsent draft is left.
+    Effect::new(move || {
+        glue::guard_unload(
+            ui.draft
+                .with(|w| w.as_ref().is_some_and(compose::Writing::unsaved)),
+        );
+    });
     let query = glue::query();
     if let Some(error) = signin_error(&query) {
         glue::forget_query();
@@ -179,7 +203,7 @@ fn App() -> impl IntoView {
                 <main class="card" aria-busy="true"><h1>"OpenWorkplace"</h1><p>{what}</p></main>
             }
             .into_any(),
-            Screen::SignedOut(notice) => signed_out_view(notice).into_any(),
+            Screen::SignedOut(notice) => signed_out_view(ui, notice).into_any(),
             Screen::Join(approval) => setup::approval_view(ui, approval).into_any(),
             Screen::Stopped(stopped) => setup::stopped_view(ui, stopped).into_any(),
             Screen::Mail(open) => view! { <mailbox::Mail ui=ui open=open/> }.into_any(),
