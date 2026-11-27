@@ -51,3 +51,15 @@ pub async fn upload_message(url: &str, message: &str) -> Result<String, Failure>
         .map(str::to_owned)
         .ok_or(Failure::Answer("an upload without a blobId"))
 }
+
+/// Upload one part of a sealed file.
+pub async fn put_part(url: &str, bytes: &[u8]) -> Result<(), Failure> {
+    let (status, body) = glue::put_bytes(url, bytes)
+        .await
+        .map_err(Failure::Network)?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(Failure::refused(status, &body))
+    }
+}

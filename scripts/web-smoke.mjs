@@ -12,6 +12,11 @@
 // second is removed, mail waits until the key is replaced, and it can then neither read new
 // mail nor send as the address.
 //
+// Then files: folders and uploads by button and drag and drop (one in several parts),
+// previews of a PDF, an image and text in a frame that loads nothing, download, versions
+// and restore, rename, move, trash; and a folder shared with the first account, which
+// writes in it and is removed.
+//
 //   scripts/web-smoke.mjs      needs Node 22 or later (no packages), Google Chrome, cargo,
 //                              the wasm-bindgen command (scripts/build-web.sh) and Docker
 //
@@ -1094,7 +1099,11 @@ async function sharedMailboxes({ first, second, tmp, app, address, shot }) {
     "B to be told",
   );
   await other.wait(`!${account(shared)}`, "the account to go");
-  assert.match(await selectedText(other, "#compose-from"), /no longer send from/);
+  // The identities are read after the accounts.
+  await other.wait(
+    `document.querySelector("#compose-from")?.selectedOptions[0]?.textContent.includes("no longer send from")`,
+    "From to say it can no longer be used",
+  );
   await other.click("#send");
   await other.wait(
     `document.querySelector("#compose-from-error").textContent.includes("no longer send")`,
@@ -1158,6 +1167,337 @@ async function sharedMailboxes({ first, second, tmp, app, address, shot }) {
   await chooseAccount(page, address);
   return third;
 }
+
+// ------------------------------------------------------------------ files
+
+const fileRow = (name) =>
+  `[...document.querySelectorAll("#files .file-row")].find((r) => r.dataset.name === ${JSON.stringify(name)})`;
+
+/** Wait until the Files screen is idle and `condition` holds, failing on a complaint. */
+async function filed(page, condition, what) {
+  const problem = `(document.querySelector("#files-problem:not(.hidden)")?.textContent ?? "")`;
+  await page.wait(
+    `(() => { if (${problem}) return true;
+      const busy = document.querySelector("#files .files-bar fieldset:disabled, #files .file-detail fieldset:disabled");
+      const loading = document.querySelector('#drop-zone[aria-busy="true"]');
+      return !busy && !loading && (${condition}); })()`,
+    what,
+  );
+  assert.equal(await page.eval(problem), "", what);
+}
+
+async function openFiles(page) {
+  await page.click("#open-files");
+  await filed(page, `!!document.querySelector("#files .file-account.own")`, "the Files screen");
+}
+
+async function chooseRow(page, name, part = "button.row") {
+  await page.wait(`!!${fileRow(name)}`, `a row "${name}"`);
+  await page.eval(`${fileRow(name)}.querySelector(${JSON.stringify(part)}).click()`);
+}
+
+/** Open a folder from the list. */
+async function enter(page, name) {
+  await chooseRow(page, name);
+  await page.wait(
+    `[...document.querySelectorAll("#files .crumb")].at(-1)?.textContent.trim() === ${JSON.stringify(name)}`,
+    `to be in ${name}`,
+  );
+}
+
+/** The side panel of a file, or of a folder ("Details"). */
+async function details(page, name, folder = false) {
+  await chooseRow(page, name, folder ? "button.more" : "button.row");
+  await page.wait(`document.querySelector("#file-title")?.textContent === ${JSON.stringify(name)}`, `${name}'s panel`);
+}
+
+async function pickFiles(page, selector, paths) {
+  await page.wait(`!!document.querySelector(${JSON.stringify(selector)})`, selector);
+  const { result } = await page.send("Runtime.evaluate", {
+    expression: `document.querySelector(${JSON.stringify(selector)})`,
+  });
+  await page.send("DOM.setFileInputFiles", { files: paths, objectId: result.objectId });
+}
+
+async function dropFiles(page, paths) {
+  const { x, y } = await page.eval(`(() => { const r = document.querySelector("#drop-zone").getBoundingClientRect();
+    // A banner above the app can push the list's end out of view.
+    return { x: r.left + r.width / 2, y: Math.min(r.bottom, innerHeight) - 20 }; })()`);
+  const data = { items: [], files: paths, dragOperationsMask: 1 };
+  for (const type of ["dragEnter", "dragOver", "drop"]) {
+    await page.send("Input.dispatchDragEvent", { type, x, y, data });
+  }
+}
+
+/** Download what `selector` offers and answer its octets. */
+async function downloaded(browser, selector, directory, name) {
+  rmSync(directory, { recursive: true, force: true });
+  mkdirSync(directory, { recursive: true });
+  await browser.cdp.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: directory });
+  await browser.page.click(selector);
+  const path = join(directory, name);
+  for (let i = 0; i < 400; i++) {
+    if (existsSync(path)) {
+      // The app reads the files again before it takes the next change.
+      await filed(browser.page, "true", `the download of ${name} to end`);
+      return readFileSync(path);
+    }
+    await sleep(100);
+  }
+  throw new Error(`${name} was not downloaded: ${readdirSync(directory)}`);
+}
+
+async function preview(page, name, holds) {
+  await details(page, name);
+  await page.click("#file-preview");
+  await filed(page, `!!document.querySelector("#file-preview-frame")`, `a preview of ${name}`);
+  const frame = await page.eval(`(() => { const f = document.querySelector("#file-preview-frame");
+    return { sandbox: f.getAttribute("sandbox"), doc: f.srcdoc }; })()`);
+  assert.equal(frame.sandbox, "", "the preview runs nothing");
+  assert.ok(frame.doc.includes("default-src 'none'; img-src data:"), "the preview loads nothing");
+  assert.ok(frame.doc.includes(holds), `the preview of ${name} holds ${holds.slice(0, 40)}`);
+  return frame.doc;
+}
+
+/** A one-page PDF with a rectangle. */
+function pdf() {
+  const content = "0 0.4 1 rg 20 20 160 100 re f";
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 140] /Contents 4 0 R >>",
+    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
+  ];
+  let out = "%PDF-1.7\n";
+  const offsets = objects.map((object, i) => {
+    const at = out.length;
+    out += `${i + 1} 0 obj\n${object}\nendobj\n`;
+    return at;
+  });
+  const xref = out.length;
+  out += `xref\n0 5\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("")}`;
+  return `${out}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+}
+
+const PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhWMGfAAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+/**
+ * B keeps files and shares a folder with A, who writes in it and is then removed.
+ */
+async function files({ owner, member, tmp, app, address, shot }) {
+  const { page } = owner;
+  const other = member.page;
+  const friend = (await page.text("#address")).trim();
+  const secret = `filesecret${randomBytes(6).toString("hex")}`;
+  const local = join(tmp, "local");
+  const saved = join(tmp, "downloads");
+  mkdirSync(local, { recursive: true });
+  const write = (name, bytes, directory = local) => {
+    mkdirSync(directory, { recursive: true });
+    const path = join(directory, name);
+    writeFileSync(path, bytes);
+    return path;
+  };
+  const folder = `Plans ${secret}`;
+  const notes = `notes-${secret}.txt`;
+  const first = `The first ${secret} text.`;
+  const large = randomBytes(9 * 1024 * 1024 + 123);
+
+  step("B makes a folder and uploads text, an image, a PDF and 9 MB by the button");
+  await openFiles(page);
+  await page.fill("#new-folder-name", folder);
+  await page.click("#new-folder");
+  await filed(page, `!!${fileRow(folder)}`, "the folder");
+  await enter(page, folder);
+  await pickFiles(page, "#upload", [
+    write(notes, first),
+    write("dot.png", PNG),
+    write("drawing.pdf", pdf()),
+    write("large.bin", large),
+  ]);
+  await filed(page, `["dot.png", "drawing.pdf", "large.bin", ${JSON.stringify(notes)}].every((n) =>
+    [...document.querySelectorAll("#files .file-row")].some((r) => r.dataset.name === n))`, "four uploads");
+  const parts = owner.seen.requests.filter((r) => r.method === "PUT" && r.url.includes("/jmap/files/"));
+  assert.equal(parts.length, 6, "the large file went in three parts");
+
+  step("previews are drawn in a frame that loads nothing; a hostile file stays text");
+  await preview(page, "drawing.pdf", 'src="data:image/png;base64,');
+  await page.screenshot(shot("files-preview"));
+  await preview(page, "dot.png", 'src="data:image/png;base64,iVBOR');
+  await preview(page, notes, secret);
+  await pickFiles(page, "#upload", [
+    write("hostile.html", '<img src="https://files.tracker.example/p.gif"><script>alert(1)</script>'),
+  ]);
+  await filed(page, `!!${fileRow("hostile.html")}`, "the hostile file");
+  const hostile = await preview(page, "hostile.html", "&lt;img src=");
+  assert.ok(!hostile.includes("<img src=") && !hostile.includes("<script>"));
+
+  step("the large file downloads as it was uploaded");
+  await details(page, "large.bin");
+  assert.ok(large.equals(await downloaded(owner, "#file-download", saved, "large.bin")));
+
+  step("dropped on the list, a file of the same name is its next version; the first is restored");
+  const second = `The second ${secret} text.`;
+  await dropFiles(page, [write(notes, second, join(local, "again"))]);
+  await filed(page, `${fileRow(notes)}?.textContent.includes("${Buffer.byteLength(second)} bytes")`, "the new version");
+  await details(page, notes);
+  await page.click("#file-versions");
+  await filed(page, `document.querySelectorAll("#versions .version").length === 2`, "two versions");
+  assert.equal(
+    String(await downloaded(owner, '.version[data-version="1"] .version-download', saved, notes)),
+    first,
+  );
+  await page.click('.version[data-version="1"] .version-restore');
+  await filed(page, `document.querySelector("#file-title")?.parentElement.textContent.includes("version 3")`,
+    "the first version to be restored");
+  assert.equal(String(await downloaded(owner, "#file-download", saved, notes)), first);
+
+  step("rename, move into a folder, trash, restore and delete for good");
+  await details(page, "dot.png");
+  await page.fill("#file-name", "point.png");
+  await page.click("#file-rename");
+  await filed(page, `!!${fileRow("point.png")} && !${fileRow("dot.png")}`, "the new name");
+  await page.fill("#new-folder-name", "Pictures");
+  await page.click("#new-folder");
+  await filed(page, `!!${fileRow("Pictures")}`, "a folder inside");
+  await details(page, "point.png");
+  await choose(page, "#file-move-to", `${folder} / Pictures`);
+  await page.click("#file-move");
+  await filed(page, `!${fileRow("point.png")}`, "the file to move");
+  await enter(page, "Pictures");
+  await details(page, "point.png");
+  await page.click("#file-trash");
+  await filed(page, `!${fileRow("point.png")}`, "the file to go to the trash");
+  await page.click("#files-trash");
+  await details(page, "point.png");
+  await page.click(".file-detail .restore");
+  await filed(page, `!${fileRow("point.png")}`, "the file to be restored");
+  await openCrumb(page, folder);
+  await enter(page, "Pictures");
+  await details(page, "point.png");
+  await page.click("#file-trash");
+  await page.click("#files-trash");
+  await details(page, "point.png");
+  await page.click(".file-detail .destroy");
+  assert.ok(await page.eval(`!!${fileRow("point.png")}`), "removing for good asks twice");
+  await page.click(".file-detail .destroy");
+  await filed(page, `!${fileRow("point.png")}`, "the file to be removed for good");
+
+  step("B sets up an organisation and shares the folder with A, after comparing fingerprints");
+  await openCrumb(page, "My files");
+  await details(page, folder, true);
+  await page.click("#file-share");
+  await page.click('.org-choice[value="admins_only"]');
+  await page.click("#org-accept");
+  await page.click("#org-create");
+  await filed(page, `!!document.querySelector("#share-folder")`, "the organisation");
+  await page.click("#share-folder");
+  await filed(page, `!!document.querySelector("#share-address")`, "the folder to be shared");
+  await other.click("#open-mail").catch(() => {});
+  await openSharing(other);
+  const fingerprint = (await other.text("#my-fingerprint")).trim();
+  await page.fill("#share-address", address);
+  await page.click("#share-lookup");
+  await page.shown(".file-detail .found .confirm-fingerprint");
+  assert.equal((await page.text(".file-detail .found .fingerprint")).trim(), fingerprint);
+  assert.ok(await page.eval(`document.querySelector("#share-add").disabled`));
+  await page.click(".file-detail .found .confirm-fingerprint");
+  await choose(page, "#share-role", "editor");
+  await page.click("#share-add");
+  const memberRow = `.share-member[data-address="${address}"]`;
+  await filed(page, `!!document.querySelector(${JSON.stringify(memberRow)})`, "A to be added");
+  await page.screenshot(shot("files-sharing"));
+
+  step("A reads the shared folder, history included, and adds a file; B reads it");
+  const theirs = `[...document.querySelectorAll("#files .file-account.theirs")]
+    .find((b) => b.textContent.includes(${JSON.stringify(friend)}))`;
+  await openFiles(other);
+  await filed(other, `!!${theirs}`, "the folder shared by B");
+  await other.eval(`${theirs}.click()`);
+  await filed(other, `!!${fileRow(notes)}`, "B's files");
+  await preview(other, notes, secret);
+  await preview(other, "drawing.pdf", 'src="data:image/png;base64,');
+  await details(other, "large.bin");
+  assert.ok(large.equals(await downloaded(member, "#file-download", saved, "large.bin")));
+  const from = `from-a-${secret}.txt`;
+  await dropFiles(other, [write(from, `A wrote ${secret}-from-a.`)]);
+  await filed(other, `!!${fileRow(from)}`, "A's upload");
+  await other.screenshot(shot("files-shared"));
+  await page.click("#files-refresh");
+  await openCrumb(page, "My files");
+  await enter(page, folder);
+  await filed(page, `!!${fileRow(from)}`, "B to see A's file");
+  await preview(page, from, `${secret}-from-a`);
+  const sharedId = await other.eval(`fetch("/.well-known/jmap").then((r) => r.json()).then((s) =>
+    Object.entries(s.accounts).find(([, a]) => a.name === ${JSON.stringify(friend)} &&
+      a.accountCapabilities["https://apps.cartercole.net/ns/jmap/sealed/files"])[0])`);
+  assert.equal(await filesQuery(other, sharedId), "FileNode/get");
+
+  step("removed, A sees the folder no more; what B writes next has a new key");
+  await openCrumb(page, "My files");
+  await details(page, folder, true);
+  await page.click("#file-share");
+  await filed(page, `!!document.querySelector(${JSON.stringify(memberRow)})`, "the members");
+  await page.click(`${memberRow} .share-remove`);
+  await page.click(`${memberRow} .share-remove`);
+  await filed(page, `!document.querySelector(${JSON.stringify(memberRow)})`, "A to be removed");
+  assert.equal(await page.eval(`!!document.querySelector("#share-rekey")`), false);
+  assert.equal(await filesQuery(other, sharedId), "accountNotFound");
+  await other.click("#files-refresh");
+  await other.wait(`!${theirs} && document.querySelector("#files-problem")?.textContent.includes("no longer have access")`,
+    "A to be told");
+  await enter(page, folder);
+  const after = `after-${secret}.txt`;
+  await pickFiles(page, "#upload", [write(after, `Without A: ${secret}-after.`)]);
+  await filed(page, `!!${fileRow(after)}`, "an upload after the removal");
+  await preview(page, after, `${secret}-after`);
+
+  step("after a reload the files are there; the server holds none of it readable");
+  await page.reload();
+  await openFiles(page);
+  await enter(page, folder);
+  await preview(page, notes, secret);
+  await page.screenshot(shot("files"));
+  if (app.db) {
+    const dump = run("docker", ["exec", PG, "pg_dump", "-U", "postgres", app.db], { maxBuffer: 1 << 28 });
+    const sample = large.subarray(1000, 1048);
+    assert.ok(!dump.includes(secret) && !app.log().includes(secret), "no name or text in the clear");
+    assert.ok(!dump.includes(Buffer.from(secret).toString("hex")));
+    for (const entry of readdirSync(app.blobs, { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      const bytes = readFileSync(join(entry.parentPath, entry.name));
+      assert.ok(!bytes.includes(secret) && !bytes.includes(sample), "no content in the blobs");
+    }
+  }
+  await page.click("#open-mail");
+  await other.click("#open-mail");
+}
+
+/** Go back to a folder named in the breadcrumbs, leaving the trash if it is shown. */
+async function openCrumb(page, name) {
+  const crumb = `[...document.querySelectorAll("#files .crumb")].find((b) => b.textContent.trim() === ${JSON.stringify(name)})`;
+  if (await page.eval(`document.querySelector("#files-trash")?.getAttribute("aria-current") === "true"`)) {
+    await page.click("#files .file-account.own");
+    await filed(page, `!!document.querySelector("#files .file-row")`, "my files");
+  }
+  if (name !== "My files" && !(await page.eval(`!!${crumb}`))) await enter(page, name);
+  await page.wait(`!!${crumb}`, `the crumb ${name}`);
+  await page.eval(`${crumb}.click()`);
+}
+
+/** What a JMAP FileNode/get on `id` answers this browser's session. */
+const filesQuery = (page, id) =>
+  page.eval(`(async () => {
+    const answer = await (await fetch("/jmap/api", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenWorkplace-Request": "1" },
+      body: JSON.stringify({ using: ["urn:ietf:params:jmap:core", "https://apps.cartercole.net/ns/jmap/sealed/files"],
+        methodCalls: [["FileNode/get", { accountId: ${JSON.stringify(id)} }, "f"]] }) })).json();
+    const [name, result] = answer.methodResponses[0];
+    return name === "error" ? result.type : name;
+  })()`);
 
 /** What a browser asked for: nothing of any host but the app's origin. */
 function onlyOwnOrigin(seen, origin) {
@@ -1258,6 +1598,15 @@ async function main() {
     third = await sharedMailboxes({
       first: chrome,
       second,
+      tmp,
+      app,
+      address,
+      shot: (name) => shot.replace(/\.png$/, `-${name}.png`),
+    });
+
+    await files({
+      owner: second,
+      member: chrome,
       tmp,
       app,
       address,
