@@ -549,7 +549,8 @@ impl SharedStore for PgStore {
             (None, Some((lineage, epoch))) => sqlx::query_scalar(
                 "INSERT INTO ring (tenant_no, account_no, lineage, epoch) \
                  SELECT $1, no, $3, $4 FROM account \
-                 WHERE tenant_no = $1 AND no = $2 AND kind = 'shared' RETURNING revision",
+                 WHERE tenant_no = $1 AND no = $2 AND kind IN ('shared', 'folder') \
+                 RETURNING revision",
             )
             .bind(keys.tenant)
             .bind(keys.account)

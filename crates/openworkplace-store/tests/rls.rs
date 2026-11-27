@@ -14,8 +14,8 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use openworkplace_store::{
-    CrossTenant, Error, MessageQuery, NewMessage, OrgRow, PgStore, SharedStore, SharingChange,
-    Store, StoredEntry, StoredReceiveKey, migrate,
+    CrossTenant, Error, FileCommit, FileStore, MessageQuery, NewMessage, OrgRow, PgStore,
+    SharedStore, SharingChange, Store, StoredEntry, StoredReceiveKey, migrate,
 };
 use openworkplace_types::meta::{AuthVerdicts, RawObject, SealedPart};
 use openworkplace_types::seal::{self, PartKind};
@@ -31,7 +31,13 @@ use support::{APP, OWNER, Scratch, connect, execute, role};
 use uuid::Uuid;
 
 /// Every table of tenant data, in an order in which their rows may be deleted.
-const TABLES: [&str; 25] = [
+const TABLES: [&str; 31] = [
+    "folder_share",
+    "file_wrap",
+    "file_part",
+    "file_version",
+    "file_node",
+    "file_state",
     "identity_node",
     "history_grant",
     "device_scope",
@@ -203,6 +209,41 @@ async fn tenant(db: &Scratch, store: &PgStore, name: &str) -> Tenant {
         format!(
             "INSERT INTO identity_node (tenant_no, node_id, account_no, mailbox_id) \
              SELECT {no}, 'i{name}', no, 1 FROM account WHERE tenant_no = {no}"
+        ),
+        format!(
+            "INSERT INTO file_state (tenant_no, account_no) \
+             SELECT {no}, no FROM account WHERE tenant_no = {no}"
+        ),
+        format!(
+            "INSERT INTO file_node (tenant_no, account_no, id, directory, name_object, name, \
+             created_at, modified_at) SELECT {no}, no, 1, true, \
+             decode(repeat('09', 16), 'hex'), 'x', 0, 0 FROM account WHERE tenant_no = {no}"
+        ),
+        format!(
+            "INSERT INTO file_version (tenant_no, account_no, node_id, no, info_object, info, \
+             content_object, size, by_did, by_device, created_at) SELECT {no}, no, 1, 1, \
+             decode(repeat('0a', 16), 'hex'), 'x', decode(repeat('0b', 16), 'hex'), 1, \
+             'did:kith:x', 'd', 0 FROM account WHERE tenant_no = {no}"
+        ),
+        format!(
+            "INSERT INTO object (tenant_no, object_id, account_no, state, size) SELECT {no}, \
+             decode(repeat('{no:02x}', 16), 'hex'), no, 'live', 1 FROM account \
+             WHERE tenant_no = {no}"
+        ),
+        format!(
+            "INSERT INTO file_part (tenant_no, account_no, content_object, idx, object_id, \
+             size, by_did, by_device) SELECT {no}, no, decode(repeat('0b', 16), 'hex'), 0, \
+             decode(repeat('{no:02x}', 16), 'hex'), 1, 'did:kith:x', 'd' FROM account \
+             WHERE tenant_no = {no}"
+        ),
+        format!(
+            "INSERT INTO file_wrap (tenant_no, account_no, object_id, key_id, wrap) \
+             SELECT {no}, no, decode(repeat('09', 16), 'hex'), decode(repeat('0c', 8), 'hex'), \
+             decode(repeat('0d', 95), 'hex') FROM account WHERE tenant_no = {no}"
+        ),
+        format!(
+            "INSERT INTO folder_share (tenant_no, account_no, owner_no, node_id, owner_did) \
+             SELECT {no}, no, no, 1, 'did:kith:x' FROM account WHERE tenant_no = {no}"
         ),
     ] {
         execute(&db.url, &sql).await.unwrap();
@@ -759,6 +800,30 @@ async fn the_store_of_one_tenant_cannot_touch_another() {
         ..s.tenant_org(b.scope.tenant).await.unwrap().unwrap()
     };
     assert!(matches!(s.insert_org(&taken).await, Err(Error::OrgExists)));
+    assert_eq!(snapshot(&db).await, reserved);
+
+    // Files: likewise.
+    none(s.file_tree(wrong).await.unwrap_err());
+    none(s.file_versions(wrong, &[]).await.unwrap_err());
+    none(s.file_wraps(wrong, &[]).await.unwrap_err());
+    none(
+        s.file_part(wrong, ObjectId([0x0b; 16]), 0)
+            .await
+            .unwrap_err(),
+    );
+    none(s.part_written(wrong, b.pending).await.unwrap_err());
+    none(s.drop_part(wrong, b.pending).await.unwrap_err());
+    none(
+        s.commit_files(wrong, &FileCommit::default())
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        s.folder_share(a.scope.tenant, b.scope.account)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(snapshot(&db).await, reserved);
 
     // Forgetting names the tenant too.

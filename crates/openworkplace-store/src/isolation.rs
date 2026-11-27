@@ -10,7 +10,7 @@ use crate::{Error, PgStore, Result};
 static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// Every table of tenant data, and the privileges of the runtime role on it.
-const TABLES: [(&str, &str); 25] = [
+const TABLES: [(&str, &str); 31] = [
     ("tenant", "SELECT, INSERT (id)"),
     (
         "account",
@@ -56,6 +56,16 @@ const TABLES: [(&str, &str); 25] = [
     ("device_scope", "SELECT, INSERT"),
     ("history_grant", "SELECT, INSERT"),
     ("identity_node", "SELECT, INSERT"),
+    ("file_state", "SELECT, INSERT, UPDATE (seq)"),
+    (
+        "file_node",
+        "SELECT, INSERT, UPDATE (parent_id, version, name_object, name, trashed_at, \
+         modified_at), DELETE",
+    ),
+    ("file_version", "SELECT, INSERT"),
+    ("file_part", "SELECT, INSERT, UPDATE (written), DELETE"),
+    ("file_wrap", "SELECT, INSERT, DELETE"),
+    ("folder_share", "SELECT, INSERT, UPDATE (active), DELETE"),
 ];
 
 /// The record of applied migrations, which the runtime role reads and nothing more.

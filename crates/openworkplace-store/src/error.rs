@@ -42,6 +42,15 @@ pub enum Error {
     /// This share or record is held already.
     #[error("the key share or record is held already")]
     ShareExists,
+    /// The account's files changed since the caller read them.
+    #[error("the files changed")]
+    StateChanged,
+    /// This part is held already, or the content is another's.
+    #[error("the part is held already")]
+    PartExists,
+    /// The account's files would take more room than it has.
+    #[error("the account's storage is full")]
+    OverQuota,
     /// A value does not have the shape it should.
     #[error("invalid {0}")]
     Invalid(&'static str),
@@ -73,6 +82,9 @@ impl Error {
             Error::OrgExists => "org_exists",
             Error::Forked => "forked_grant_log",
             Error::ShareExists => "share_exists",
+            Error::StateChanged => "state_changed",
+            Error::PartExists => "part_exists",
+            Error::OverQuota => "over_quota",
             Error::Invalid(_) => "invalid",
             Error::Database(_) => "database",
             Error::Migrate(_) => "migration",
