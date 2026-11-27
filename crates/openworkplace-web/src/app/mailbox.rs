@@ -4,14 +4,18 @@ use std::sync::Arc;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use openworkplace_types::AccountId;
+use openworkplace_types::sharing::Keyring;
 use openworkplace_types::vault::ExchangeKey;
 
-use super::{Ui, compose, glue, http, sign_out};
-use crate::api::{self, Email, Failure, Identity, Mailbox, Sending, Submission};
+use super::shared::{self, Trouble};
+use super::{Ui, compose, glue, http, panel, sign_out};
+use crate::api::{self, Account, Email, Failure, Identity, Mailbox, Sending, Submission};
 use crate::delivery;
 use crate::draft::Kind;
 use crate::keys::{self, Shortcut};
 use crate::mail::{self, Reading, RowText, Unreadable};
+use crate::team::{self, MailboxState};
 
 /// The preference that turns keyboard shortcuts off.
 const SHORTCUTS: &str = "shortcuts";
@@ -28,6 +32,8 @@ pub struct Open {
     pub jmap: api::JmapSession,
     /// This browser's receive keys, newest first.
     pub keys: Vec<ExchangeKey>,
+    /// This browser's device key, which signs changes to sharing.
+    pub signer: kith_core::keys::LocalSigner,
 }
 
 /// A row of the list.
@@ -45,6 +51,8 @@ pub enum Pane {
     Opening,
     Shown(Box<(Email, Reading)>),
     Unreadable(String),
+    /// The shared mailboxes screen.
+    Sharing,
 }
 
 #[derive(Clone, Copy)]
@@ -60,10 +68,22 @@ pub struct State {
     pub pane: RwSignal<Pane>,
     /// One more for every list load, so that a slow answer does not replace a newer one.
     asked: RwSignal<u64>,
-    /// How this account sends, if the server offers it.
-    pub sending: StoredValue<Option<Sending>>,
-    /// The addresses it sends as.
+    /// The accounts the session has now.
+    pub accounts: RwSignal<Vec<Account>>,
+    /// The one whose mail is listed.
+    pub current: RwSignal<AccountId>,
+    /// The keys of shared mailboxes this browser holds.
+    pub keyring: StoredValue<Keyring>,
+    /// The state of the shared mailbox listed.
+    shared_state: RwSignal<Option<(MailboxState, bool)>>,
+    /// Devices waiting for keys this session may send.
+    pub waiting: RwSignal<usize>,
+    /// The shared mailboxes screen.
+    pub panel: panel::Panel,
+    /// The addresses to send from, in every account.
     pub identities: RwSignal<Vec<Identity>>,
+    /// A draft kept across a new sign-in has not been shown again yet.
+    resume: StoredValue<bool>,
     /// What became of what it sent.
     submissions: RwSignal<Vec<Submission>>,
     /// Whether something is watching mail still on its way.
@@ -75,14 +95,132 @@ pub struct State {
 }
 
 impl State {
-    pub fn account(self) -> openworkplace_types::AccountId {
+    /// The session's own account.
+    pub fn account(self) -> AccountId {
         self.open.with_value(|o| o.session.account_id)
+    }
+
+    /// How `account` sends, if something may be sent from it.
+    pub fn sending(self, account: AccountId) -> Option<Sending> {
+        self.accounts.with_untracked(|all| {
+            all.iter()
+                .find(|a| a.id == account)
+                .and_then(|a| a.sending.clone())
+        })
     }
 }
 
 async fn call(open: &Open, calls: Vec<serde_json::Value>) -> Result<serde_json::Value, Failure> {
     let request = api::jmap_request(calls.into());
     http::post(&open.jmap.api_url, Some(&request)).await
+}
+
+/// Read the session's accounts again: grants come and go.
+pub async fn refresh_accounts(state: State) -> Result<(), Failure> {
+    let Some(open) = state.open.try_get_value() else {
+        return Ok(());
+    };
+    let jmap: api::JmapSession =
+        api::shape(http::get("/.well-known/jmap").await?, "the JMAP session")?;
+    let accounts = jmap.check(&glue::origin())?.listed();
+    let own = open.session.account_id;
+    let Some(current) = state.current.try_get_untracked() else {
+        return Ok(());
+    };
+    if current != own && !accounts.iter().any(|a| a.id == current && a.read) {
+        let name = state
+            .accounts
+            .try_with_untracked(|all| all.iter().find(|a| a.id == current).map(|a| a.name.clone()));
+        state.ui.alert.set(Some(format!(
+            "You no longer have access to {}. What you downloaded stays with you; new mail \
+             is not sealed to you.",
+            name.flatten().unwrap_or_else(|| "that mailbox".to_owned())
+        )));
+        switch(state, own);
+    }
+    if state
+        .accounts
+        .try_with_untracked(|old| *old != accounts)
+        .unwrap_or(false)
+    {
+        let _ = state.accounts.try_set(accounts);
+    }
+    Ok(())
+}
+
+/// What every account that may be sent from lets this session send as.
+async fn load_identities(state: State) -> Result<(), Failure> {
+    let Some(open) = state.open.try_get_value() else {
+        return Ok(());
+    };
+    let senders: Vec<Account> = state
+        .accounts
+        .try_with_untracked(|all| {
+            all.iter()
+                .filter(|a| a.sending.is_some())
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut listed = Vec::new();
+    if !senders.is_empty() {
+        let calls: Vec<_> = senders
+            .iter()
+            .enumerate()
+            .map(|(i, a)| api::identity_call(a.id, &format!("i{i}")))
+            .collect();
+        let request = api::submission_request(calls.into());
+        let answer = http::post(&open.jmap.api_url, Some(&request)).await?;
+        for (i, account) in senders.iter().enumerate() {
+            let found = api::list(&answer, &format!("i{i}"), "Identity/get", "the identities");
+            match found {
+                Ok(found) => listed.push((account.id, account.own, found)),
+                // Access to another account may end between the two requests.
+                Err(_) if !account.own => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    let own = open.session.address.clone().unwrap_or_default();
+    let found = team::senders(&own, listed);
+    if state
+        .identities
+        .try_with_untracked(|old| *old != found)
+        .unwrap_or(false)
+    {
+        let _ = state.identities.try_set(found);
+    }
+    // A draft kept across a new sign-in is shown again.
+    if state.resume.try_get_value() == Some(true) {
+        state.resume.set_value(false);
+        if state.ui.draft.with_untracked(Option::is_some) {
+            compose::resume(state);
+        }
+    }
+    Ok(())
+}
+
+/// For a shared mailbox: take new keys, and look at its state.
+async fn load_shared(state: State, account: AccountId) -> Result<(), Trouble> {
+    for why in shared::sync_keys(state).await? {
+        let _ = state.ui.alert.try_set(Some(why));
+    }
+    let now = shared::mailbox_state(account).await?;
+    let steward = now.steward;
+    let contradicted = state
+        .keyring
+        .try_with_value(|ring| now.inbound.iter().any(|p| ring.contradicts(&p.record)));
+    if contradicted == Some(true) {
+        let _ = state.ui.alert.try_set(Some(
+            "Warning: a published key of this mailbox is not the one its members hold. New \
+             mail may be sealed to someone else. Tell your administrator."
+                .to_owned(),
+        ));
+    }
+    if state.current.try_get_untracked() == Some(account) {
+        let _ = state.shared_state.try_set(Some((now, steward)));
+    }
+    Ok(())
 }
 
 /// The mailboxes and a page of the selected one (the inbox if none is), from
@@ -97,7 +235,29 @@ async fn load(state: State, position: usize) -> Result<(), Failure> {
     };
     let _ = state.asked.try_set(ticket);
     let latest = || state.asked.try_get_untracked() == Some(ticket);
-    let account = open.session.account_id;
+
+    if position == 0 {
+        refresh_accounts(state).await?;
+        load_identities(state).await?;
+        count_waiting(state);
+    }
+    let Some(account) = state.current.try_get_untracked() else {
+        return Ok(());
+    };
+    // A device limited to some mailboxes has no mail of its own.
+    let readable = state
+        .accounts
+        .try_with_untracked(|all| all.iter().any(|a| a.id == account && a.read))
+        .unwrap_or(false);
+    if !readable || !latest() {
+        return Ok(());
+    }
+    if account != open.session.account_id {
+        // Trouble with the keys does not hide the list: its rows say what they lack.
+        if let Err(e) = load_shared(state, account).await {
+            panel_trouble(state, e);
+        }
+    }
 
     let answer = call(&open, vec![api::mailbox_call(account)]).await?;
     let list = api::response(&answer, "m", "Mailbox/get")?;
@@ -132,10 +292,13 @@ async fn load(state: State, position: usize) -> Result<(), Failure> {
         return Ok(());
     }
     let total = query.get("total").and_then(|t| t.as_u64()).unwrap_or(0);
-    let new = emails.into_iter().map(|email| Item {
-        text: mail::row(account, &open.keys, &email),
-        email,
-    });
+    let new: Vec<Item> = emails
+        .into_iter()
+        .map(|email| Item {
+            text: row_text(state, &open, account, &email),
+            email,
+        })
+        .collect();
     let _ = state.items.try_update(|items| {
         if position == 0 {
             items.clear();
@@ -153,15 +316,87 @@ async fn load(state: State, position: usize) -> Result<(), Failure> {
     Ok(())
 }
 
-/// What became of the newest mail sent.
+fn panel_trouble(state: State, trouble: Trouble) {
+    match trouble {
+        Trouble::Server(e) => state.ui.failed("The mailbox's keys could not be read", &e),
+        Trouble::Here(why) => {
+            let _ = state.ui.alert.try_set(Some(why));
+        }
+    }
+}
+
+/// The keys that open this email of `account`.
+fn keys_of(
+    state: State,
+    open: &Open,
+    account: AccountId,
+    email: &Email,
+) -> Result<Vec<ExchangeKey>, Unreadable> {
+    state
+        .keyring
+        .try_with_value(|ring| team::mail_keys(account, &open.keys, ring, email))
+        .unwrap_or(Err(Unreadable::Waiting))
+}
+
+fn row_text(
+    state: State,
+    open: &Open,
+    account: AccountId,
+    email: &Email,
+) -> Result<RowText, Unreadable> {
+    mail::row(account, &keys_of(state, open, account, email)?, email)
+}
+
+/// How many devices wait for keys this session could send, for the button's label.
+fn count_waiting(state: State) {
+    let anything = state
+        .accounts
+        .try_with_untracked(|all| all.iter().any(Account::shared));
+    if anything != Some(true) {
+        let _ = state.waiting.try_set(0);
+        return;
+    }
+    spawn_local(async move {
+        // Only a hint: the screen itself reports what goes wrong.
+        if let Ok(listed) = shared::pending().await {
+            let _ = state.waiting.try_set(listed.pending.len());
+        }
+    });
+}
+
+/// What became of the newest mail sent, from every account one sends from.
 async fn load_submissions(state: State) -> Result<(), Failure> {
     let Some(open) = state.open.try_get_value() else {
         return Ok(());
     };
-    let calls = vec![api::submissions_call(open.session.account_id)];
+    let senders: Vec<AccountId> = state
+        .accounts
+        .try_with_untracked(|all| {
+            all.iter()
+                .filter(|a| a.sending.is_some())
+                .map(|a| a.id)
+                .collect()
+        })
+        .unwrap_or_default();
+    if senders.is_empty() {
+        return Ok(());
+    }
+    let calls: Vec<_> = senders
+        .iter()
+        .enumerate()
+        .map(|(i, account)| api::submissions_call(*account, &format!("e{i}")))
+        .collect();
     let request = api::submission_request(calls.into());
     let answer = http::post(&open.jmap.api_url, Some(&request)).await?;
-    let found = api::list(&answer, "e", "EmailSubmission/get", "the submissions")?;
+    let mut found: Vec<Submission> = Vec::new();
+    for (i, account) in senders.iter().enumerate() {
+        let id = format!("e{i}");
+        match api::list(&answer, &id, "EmailSubmission/get", "the submissions") {
+            Ok(list) => found.extend(list),
+            Err(_) if *account != open.session.account_id => {}
+            Err(e) => return Err(e),
+        }
+    }
     if state
         .submissions
         .try_with_untracked(|old| *old != found)
@@ -226,31 +461,6 @@ pub fn sent(state: State) {
     });
 }
 
-fn load_identities(state: State) {
-    let Some(open) = state.open.try_get_value() else {
-        return;
-    };
-    spawn_local(async move {
-        let calls = vec![api::identity_call(open.session.account_id)];
-        let request = api::submission_request(calls.into());
-        let found = http::post(&open.jmap.api_url, Some(&request))
-            .await
-            .and_then(|a| api::list(&a, "i", "Identity/get", "the identities"));
-        match found {
-            Ok(found) => {
-                let _ = state.identities.try_set(found);
-                // A draft kept across a new sign-in is shown again.
-                if state.ui.draft.with_untracked(Option::is_some) {
-                    compose::resume(state);
-                }
-            }
-            Err(e) => state
-                .ui
-                .failed("The addresses to send from could not be read", &e),
-        }
-    });
-}
-
 /// Find a delivery report in the Inbox by its blob id, and open it.
 fn open_report(state: State, blob: String) {
     let Some(open) = state.open.try_get_value() else {
@@ -264,9 +474,10 @@ fn open_report(state: State, blob: String) {
     let Some(inbox) = inbox else {
         return;
     };
+    let account = state.current.get_untracked();
     spawn_local(async move {
         for page in 0..REPORT_PAGES {
-            let calls = api::list_calls(open.session.account_id, &inbox, page * api::PAGE);
+            let calls = api::list_calls(account, &inbox, page * api::PAGE);
             let found = call(&open, calls.into())
                 .await
                 .and_then(|a| api::list::<Email>(&a, "g", "Email/get", "the messages"));
@@ -288,7 +499,7 @@ fn open_report(state: State, blob: String) {
     });
 }
 
-fn refresh(state: State, position: usize) {
+pub fn refresh(state: State, position: usize) {
     let _ = state.loading.try_set(true);
     spawn_local(async move {
         let done = load(state, position).await;
@@ -297,24 +508,41 @@ fn refresh(state: State, position: usize) {
             state.ui.failed("The mail could not be listed", &e);
             return;
         }
-        if state.sending.try_with_value(Option::is_some) == Some(true) {
-            if let Err(e) = load_submissions(state).await {
-                state.ui.failed("The delivery status could not be read", &e);
-                return;
-            }
-            watch(state);
+        if let Err(e) = load_submissions(state).await {
+            state.ui.failed("The delivery status could not be read", &e);
+            return;
         }
+        watch(state);
     });
 }
 
 fn choose(state: State, mailbox: String) {
     state.mailbox.set(Some(mailbox));
+    clear_list(state);
+    refresh(state, 0);
+}
+
+fn clear_list(state: State) {
     state.items.set(Vec::new());
     state.total.set(0);
     state.selected.set(None);
     if !state.pane.with_untracked(|p| matches!(p, Pane::Compose)) {
         state.pane.set(Pane::Empty);
     }
+}
+
+/// Show another account's mail, without loading it yet.
+fn switch(state: State, account: AccountId) {
+    state.current.set(account);
+    state.mailbox.set(None);
+    state.mailboxes.set(Vec::new());
+    state.shared_state.set(None);
+    clear_list(state);
+}
+
+/// Show another account's mail.
+pub fn choose_account(state: State, account: AccountId) {
+    switch(state, account);
     refresh(state, 0);
 }
 
@@ -326,16 +554,17 @@ fn read(state: State, email: Email) {
     let Some(open) = state.open.try_get_value() else {
         return;
     };
+    let account = state.current.get_untracked();
     spawn_local(async move {
-        let account = open.session.account_id;
+        let keys = keys_of(state, &open, account, &email);
         // Nothing to download if no key of this browser has the wraps.
-        let result = match mail::row(account, &open.keys, &email) {
-            Err(Unreadable::NoKey) => Ok(Err(Unreadable::NoKey)),
-            _ => {
+        let result = match keys.and_then(|k| mail::row(account, &k, &email).map(|_| k)) {
+            Err(why) => Ok(Err(why)),
+            Ok(keys) => {
                 let url = open.jmap.download(account, &email.blob_id);
                 http::download(&url)
                     .await
-                    .map(|raw| mail::read(account, &open.keys, &email, &raw))
+                    .map(|raw| mail::read(account, &keys, &email, &raw))
             }
         };
         // Another message may have been chosen meanwhile.
@@ -373,6 +602,41 @@ fn send_sample(state: State) {
             }
         }
     });
+}
+
+/// The accounts, when there is more than one to read.
+fn account_list(state: State) -> impl IntoView {
+    move || {
+        let readable: Vec<Account> = state
+            .accounts
+            .with(|all| all.iter().filter(|a| a.read).cloned().collect());
+        (readable.iter().any(|a| !a.own)).then(|| {
+            let rows = readable
+                .into_iter()
+                .map(|a| {
+                    let id = a.id;
+                    let current = move || (state.current.get() == id).then_some("true");
+                    view! {
+                        <li>
+                            <button
+                                type="button"
+                                aria-current=current
+                                on:click=move |_| choose_account(state, id)
+                            >
+                                <span class="name">{a.name}</span>
+                                <span class="count">{if a.own { "you" } else { "shared" }}</span>
+                            </button>
+                        </li>
+                    }
+                })
+                .collect_view();
+            view! {
+                <nav class="accounts" aria-label="Accounts">
+                    <ul>{rows}</ul>
+                </nav>
+            }
+        })
+    }
 }
 
 fn mailbox_list(state: State) -> impl IntoView {
@@ -435,9 +699,14 @@ fn message_row(state: State, item: Item) -> impl IntoView {
             },
             text.preview,
         ),
-        Err(Unreadable::NoKey) => (
+        Err(why @ (Unreadable::NoKey | Unreadable::BeforeAccess | Unreadable::Waiting)) => (
             "Sealed message".to_owned(),
-            "Cannot be read on this device".to_owned(),
+            match why {
+                Unreadable::BeforeAccess => "Sent before your access",
+                Unreadable::Waiting => "Waiting for the key",
+                _ => "Cannot be read on this device",
+            }
+            .to_owned(),
             String::new(),
         ),
         Err(e) => ("Sealed message".to_owned(), e.to_string(), String::new()),
@@ -489,6 +758,11 @@ fn message_list(state: State) -> impl IntoView {
     let older = move || state.items.with(Vec::len) < state.total.get();
     view! {
         <section class="list" aria-label="Messages" aria-busy=move || state.loading.get().to_string()>
+            {move || {
+                state.shared_state.get().map(|(now, steward)| {
+                    panel::key_notice(state, now.account_id, &now, steward)
+                })
+            }}
             <p class="empty">{empty}</p>
             <ul id="messages">
                 {move || {
@@ -787,7 +1061,7 @@ pub fn Mail(ui: Ui, open: Arc<Open>) -> impl IntoView {
     let address = open.session.address.clone().unwrap_or_default();
     let trial = open.session.trial;
     let account = open.session.account_id;
-    let sending = open.jmap.sending(account);
+    let accounts = open.jmap.listed();
     // A draft of another account is never shown.
     if ui
         .draft
@@ -806,17 +1080,20 @@ pub fn Mail(ui: Ui, open: Arc<Open>) -> impl IntoView {
         selected: RwSignal::new(None),
         pane: RwSignal::new(Pane::Empty),
         asked: RwSignal::new(0),
-        sending: StoredValue::new(sending.clone()),
+        accounts: RwSignal::new(accounts),
+        current: RwSignal::new(account),
+        keyring: StoredValue::new(Keyring::default()),
+        shared_state: RwSignal::new(None),
+        waiting: RwSignal::new(0),
+        panel: panel::Panel::new(),
         identities: RwSignal::new(Vec::new()),
+        resume: StoredValue::new(true),
         submissions: RwSignal::new(Vec::new()),
         polling: RwSignal::new(false),
         shortcuts: RwSignal::new(glue::preference(SHORTCUTS).as_deref() != Some("off")),
         notes: compose::Notes::new(),
     };
     refresh(state, 0);
-    if sending.is_some() {
-        load_identities(state);
-    }
     let listening = StoredValue::new_local(Some(glue::listen_keys(
         move |key, command, alt, typing, held| {
             let key = keys::Key {
@@ -861,6 +1138,13 @@ pub fn Mail(ui: Ui, open: Arc<Open>) -> impl IntoView {
                 >
                     "Continue draft"
                 </button>
+                <button id="open-sharing" type="button" on:click=move |_| panel::show(state)>
+                    "Shared mailboxes"
+                    {move || {
+                        let n = state.waiting.get();
+                        (n > 0).then(|| view! { " " <span class="label">{n} " to do"</span> })
+                    }}
+                </button>
                 {trial.then(|| view! {
                     <button id="sample" type="button" on:click=move |_| send_sample(state)>
                         "Send me a sample message"
@@ -875,13 +1159,17 @@ pub fn Mail(ui: Ui, open: Arc<Open>) -> impl IntoView {
                 </button>
             </header>
             <div class="panes">
-                {mailbox_list(state)}
+                <div class="side">
+                    {account_list(state)}
+                    {mailbox_list(state)}
+                </div>
                 {message_list(state)}
                 <main class="reader">
                     {move || match state.pane.get() {
                         Pane::Empty => view! { <p class="empty">"Choose a message to read it."</p> }
                             .into_any(),
                         Pane::Compose => compose::view(state).into_any(),
+                        Pane::Sharing => panel::view(state).into_any(),
                         Pane::Opening => view! { <p class="empty" role="status">"Decrypting…"</p> }
                             .into_any(),
                         Pane::Shown(shown_message) => {

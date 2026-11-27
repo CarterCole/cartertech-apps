@@ -302,6 +302,29 @@ impl Outbound {
         Ok(out)
     }
 
+    /// Which ways `who` may send as `address` of another account: with the identity
+    /// alone, and on its behalf.
+    pub async fn send_rights(
+        &self,
+        scope: AccountScope,
+        address: &str,
+        who: &Delegate,
+    ) -> Result<(bool, bool), SubmitError> {
+        let (Some(grants), Ok(address)) = (&self.grants, address.parse::<EmailAddress>()) else {
+            return Ok((false, false));
+        };
+        let shared = self.store.account(scope).await?.shared;
+        let mut held = [false; 2];
+        for (held, on_behalf) in held.iter_mut().zip([false, true]) {
+            *held = grants
+                .may_send(scope, shared, &address, &who.asking, on_behalf)
+                .await
+                == Verdict::Allowed;
+        }
+        let [send_as, on_behalf] = held;
+        Ok((send_as, on_behalf))
+    }
+
     /// Accept an uploaded message: check it, file the sealed Sent copy and queue it, in
     /// one transaction that consumes the upload.
     pub async fn submit(

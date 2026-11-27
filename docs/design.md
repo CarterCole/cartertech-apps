@@ -264,7 +264,7 @@ server serves from `OPENWORKPLACE_WEB_DIR`.
 | Receive keys | A record is valid 30 days; the next one, with a new key, is registered on a visit within 7 days of the end. A private key is stored before its record is sent. Old keys stay. |
 | Showing mail | The sanitizer's output, with links made inert, goes into `iframe sandbox="" srcdoc` with its own `default-src 'none'` policy, under the page's. Remote references are listed with tracking pixel and tracker labels; links are listed with their full addresses and open only when chosen. |
 | Skins | Colours, radius and fonts are CSS custom properties; light and dark follow the system. |
-| Proof | `scripts/web-smoke.mjs`: headless Chrome with a virtual passkey signs up, joins, receives the sample and an SMTP message and reads them; with a second account in a second browser profile it composes, replies, reply-alls and forwards, sees delivery states and a bounce, finds what was sent only sealed in the database, blobs and log, and a draft in no browser storage. Neither browser sends a request to another host (DevTools Network domain). |
+| Proof | `scripts/web-smoke.mjs`: headless Chrome with a virtual passkey signs up, joins, receives the sample and an SMTP message and reads them; with a second account in a second browser profile it composes, replies, reply-alls and forwards, sees delivery states and a bounce, finds what was sent only sealed in the database, blobs and log, and a draft in no browser storage. The two then share a mailbox (below). No browser sends a request to another host (DevTools Network domain). |
 
 ### Writing and sending
 
@@ -281,6 +281,37 @@ server serves from `OPENWORKPLACE_WEB_DIR`.
 
 The server is trusted to serve this program: a compromised server can serve another one
 that reads the keys. Nothing yet lets a person check the files they were given.
+
+### Shared mailboxes
+
+| Part | How |
+|---|---|
+| One code | What a device signs, seals, checks and keeps is `openworkplace_types::sharing` (wasm32), used by the web client and by the server's tests: operations, inbound records, shares by history choice, the first ring, adding a member, rekeying, following the grant log, verifying a person's keys and accepting shares. What the interface decides (`openworkplace_web::team`) is tested natively. |
+| Screens | An account list above the mailboxes; **Shared mailboxes** with one's identity fingerprint, the organisation (the custody choice with its warning), creating a mailbox, members with role and sending rights, adding one, removing, devices waiting for keys. A due, missing or lost key is explained above the mailbox's mail, with the button for a manager. |
+| Trust | The sharing log is replayed and verified in the browser, and refused if shorter than or different from what the browser saw before. Stewards, remaining readers and grant versions come from it, not from the server's summaries; node ids are computed in the browser. A person's keys are verified against their identity. A share is taken only from the identity itself or a steward in the log. |
+| Adding | The address-to-identity answer is the server's word, so the person compares a fingerprint (the first 128 bits of SHA-256 of the DID) and ticks that it matches; the keys are sealed only to that identity. |
+| Removing | One change revokes and starts a new lineage, shared to every remaining reader whose keys verify; others are listed as waiting. "Access only" revokes alone, which defers mail until a manager replaces the key. |
+| Keys kept | Opened ring keys, the share ledger, log heads and each mailbox's organisation, in IndexedDB beside the device keys, changed under a cross-tab lock. |
+| Sending | **From** lists one's own addresses and, for each right held on another, "send as" or "on behalf" (`Identity/get`, `sealedRights`). On behalf adds `Sender`. A reply in one's own mail goes to a shared address that wrote it; inside the shared mailbox that address is oneself. A permission withdrawn while writing is said, and nothing else is chosen unseen. |
+
+Added to the server for this: `GET /api/directory?did=` (a manager has to give the
+remaining readers a new key, and knows them only by DID), the device scope records beside
+`GET /api/shares` (the share check takes them), and `sealedRights` in `Identity/get`.
+
+Known limits of shared mailboxes in the browser:
+
+- No screen delegates one's own address, sets device scopes, leaves a mailbox, or manages
+  send-only delegates of a mailbox one does not read.
+- No weekly epoch or 30-day lineage schedule: a new epoch starts only when a member is added
+  with no past (or a recent one older than every key), a new lineage only when due, lost or
+  on removal.
+- Keys are taken, and a due key noticed, only when the app is refreshed (there is no push).
+  A rekey waits for a manager to press the button.
+- The browser cannot know what history another person's device was given, so it relies on
+  the server to hold a sharer to it. A pinned log head lives in this browser only.
+- Fingerprints are compared by eye; confirmations are not remembered.
+- A recovery kit is given keys as other receive-only devices are, but no screen opens them
+  with a kit. This is not covered by a test.
 
 Known limits:
 
@@ -471,7 +502,6 @@ position.
 - **Admin-held org keys** (step 9): the choice is a recorded setting with no effect.
 - **Cross-tenant restriction** (step 9): grants to people of other tenants are always
   allowed. External hubs and chartered tenants (G7) are not followed.
-- The web screens (step 7).
 - The database alone is trusted for which devices hold a ring's keys: someone who writes
   to it can hide a *device* revocation from rekey detection by deleting its share rows (a
   revoked *grant* is in the signed log and cannot be hidden), or drop a device scope
@@ -515,8 +545,9 @@ M1a is done: `scripts/smoke.sh` passes, and the Docker image receives and reads 
 The server side of outbound mail (see "Outbound mail") is built and tested against a fake
 SMTP server on loopback; it has not delivered to a real one.
 
-Shared mailboxes and send-as (the rest of M1c) are built on the server and tested over
-HTTP and SMTP with native clients; the web client has no screen for them.
+Shared mailboxes and send-as (the rest of M1c) are built on the server, tested over HTTP
+and SMTP with native clients, and in the web client, which `scripts/web-smoke.mjs` covers
+with two accounts and three browsers. The Docker image has not been rebuilt with them.
 
 M1b is done: `scripts/web-smoke.mjs` passes against the server run from source. It last
 passed against the Compose stack's Docker image (`WEB_SMOKE_URL=http://localhost:8080

@@ -374,6 +374,7 @@ impl Setup {
             jmap: jmap.check(&glue::origin())?,
             session: self.session.clone(),
             keys: stored.receive_keys().map_err(keys)?,
+            signer: stored.signer().map_err(keys)?,
         })
     }
 }
@@ -478,7 +479,13 @@ pub fn stopped_view(ui: Ui, stopped: Stopped) -> impl IntoView {
                 on:click=move |_| {
                     let name = name.clone();
                     leptos::task::spawn_local(async move {
-                        match glue::db_delete(&name).await {
+                        // The shared mailboxes' keys go with the device's.
+                        let shared = name.replacen("device:", "shared:", 1);
+                        let done = match glue::db_delete(&shared).await {
+                            Ok(()) => glue::db_delete(&name).await,
+                            failed => failed,
+                        };
+                        match done {
                             Ok(()) => start(ui),
                             Err(e) => ui.alert.set(Some(format!("Could not delete the keys: {e}"))),
                         }

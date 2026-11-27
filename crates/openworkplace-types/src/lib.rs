@@ -27,6 +27,7 @@ pub mod meta;
 pub mod open;
 pub mod seal;
 pub mod shared;
+pub mod sharing;
 
 pub use address::EmailAddress;
 pub use blob::BlobId;

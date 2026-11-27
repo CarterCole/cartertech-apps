@@ -4,7 +4,9 @@ mod compose;
 mod glue;
 mod http;
 mod mailbox;
+mod panel;
 mod setup;
+mod shared;
 
 use std::sync::Arc;
 

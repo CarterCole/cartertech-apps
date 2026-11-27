@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use data_encoding::BASE64URL_NOPAD;
-use openworkplace_types::meta::ObjectWrap;
+use openworkplace_types::meta::{ObjectWrap, RingEpoch};
 use openworkplace_types::{AccountId, BlobId, ObjectId};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -170,6 +170,66 @@ impl JmapSession {
     }
 }
 
+/// An account the session may read or send from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    /// Its id.
+    pub id: AccountId,
+    /// Its address.
+    pub name: String,
+    /// The session's own.
+    pub own: bool,
+    /// Its mail may be read.
+    pub read: bool,
+    /// The organisation of a shared mailbox.
+    pub org: Option<String>,
+    /// For a shared mailbox, what this device has of its keys: `ok`, `waiting` or
+    /// `lost`.
+    pub keys_status: Option<String>,
+    /// How it sends, if something may be sent from it.
+    pub sending: Option<Sending>,
+}
+
+impl Account {
+    /// Whether it is a shared mailbox this device reads.
+    pub fn shared(&self) -> bool {
+        self.read && !self.own
+    }
+}
+
+impl JmapSession {
+    /// Every account: one's own first, then by address.
+    pub fn listed(&self) -> Vec<Account> {
+        let Some(accounts) = self.accounts.as_object() else {
+            return Vec::new();
+        };
+        let mut out: Vec<Account> = accounts
+            .iter()
+            .filter_map(|(id, value)| {
+                let id: AccountId = id.parse().ok()?;
+                let sealed = value.get("accountCapabilities").and_then(|c| c.get(SEALED));
+                let text = |name: &str| {
+                    sealed
+                        .and_then(|s| s.get(name))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                };
+                Some(Account {
+                    id,
+                    name: value.get("name").and_then(Value::as_str)?.to_owned(),
+                    own: value.get("isPersonal").and_then(Value::as_bool) == Some(true),
+                    read: sealed.is_some(),
+                    org: text("org"),
+                    keys_status: text("keysStatus"),
+                    sending: self.sending(id),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| (!a.own, &a.name, a.id).cmp(&(!b.own, &b.name, b.id)));
+        out
+    }
+}
+
 /// A mailbox, as `Mailbox/get` gives it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -238,6 +298,9 @@ pub struct Sealed {
     pub document: Inline,
     /// This device's wraps.
     pub wraps: Vec<WireWrap>,
+    /// In a shared mailbox, the key the mail was sealed to.
+    #[serde(default)]
+    pub ring: Option<RingEpoch>,
 }
 
 /// An email, as `Email/get` gives it: only what the server can read, and the sealed
@@ -336,13 +399,27 @@ pub fn list_calls(account: AccountId, mailbox: &str, position: usize) -> [Value;
     ]
 }
 
-/// An address the account may send as, as `Identity/get` gives it.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// An address to send from: as `Identity/get` gives it, and, once listed as a choice
+/// ([`crate::team::senders`]), which account it sends from and how.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Identity {
-    /// Its id.
+    /// Its id; as a choice, the account, the identity and the way of sending.
     pub id: String,
     /// The address.
     pub email: String,
+    /// The ways another account's address may be sent as.
+    #[serde(default)]
+    pub sealed_rights: Vec<String>,
+    /// The account it sends from.
+    #[serde(skip)]
+    pub account: Option<AccountId>,
+    /// The id the server knows it by.
+    #[serde(skip)]
+    pub jmap_id: String,
+    /// When sending on its behalf, the person's own address, for `Sender`.
+    #[serde(skip)]
+    pub sender: Option<String>,
 }
 
 /// One recipient in `deliveryStatus`.
@@ -388,14 +465,14 @@ pub fn submission_request(calls: Value) -> Value {
     json!({"using": [CORE, SEALED, SUBMISSION], "methodCalls": calls})
 }
 
-/// `Identity/get` of every identity, as call `i`.
-pub fn identity_call(account: AccountId) -> Value {
-    json!(["Identity/get", {"accountId": account, "ids": null}, "i"])
+/// `Identity/get` of every identity, as call `id`.
+pub fn identity_call(account: AccountId, id: &str) -> Value {
+    json!(["Identity/get", {"accountId": account, "ids": null}, id])
 }
 
-/// `EmailSubmission/get` of the newest submissions, as call `e`.
-pub fn submissions_call(account: AccountId) -> Value {
-    json!(["EmailSubmission/get", {"accountId": account, "ids": null}, "e"])
+/// `EmailSubmission/get` of the newest submissions, as call `id`.
+pub fn submissions_call(account: AccountId, id: &str) -> Value {
+    json!(["EmailSubmission/get", {"accountId": account, "ids": null}, id])
 }
 
 /// The `list` of the response to call `id`.

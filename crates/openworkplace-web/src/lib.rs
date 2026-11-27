@@ -7,8 +7,8 @@
 //! [`api`] (what the server says), [`device`] (this browser's keys and what they sign),
 //! [`mail`] (opening and showing a message), [`compose`] (writing an RFC 5322 message),
 //! [`draft`] (replies, forwards and their quotations), [`delivery`] (what became of a
-//! sent message) and [`keys`] (keyboard shortcuts). The user interface exists only on
-//! `wasm32`.
+//! sent message), [`team`] (shared mailboxes and sending for others) and [`keys`]
+//! (keyboard shortcuts). The user interface exists only on `wasm32`.
 
 #![cfg_attr(
     test,
@@ -27,6 +27,7 @@ pub mod device;
 pub mod draft;
 pub mod keys;
 pub mod mail;
+pub mod team;
 
 #[cfg(target_arch = "wasm32")]
 mod app;

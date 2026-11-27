@@ -475,8 +475,12 @@ or `direct`.
 
 ```json
 {"id": "i…", "name": "", "email": "u1a2b3c4d5e6f@openworkplace.test", "replyTo": null,
- "bcc": null, "textSignature": "", "htmlSignature": "", "mayDelete": false}
+ "bcc": null, "textSignature": "", "htmlSignature": "", "mayDelete": false,
+ "sealedRights": ["maySendAs"]}
 ```
+
+`sealedRights` (vendor) says how the address may be sent as: `maySendAs` for one's own;
+for another account's, whichever of `maySendAs` and `maySendOnBehalf` is granted.
 
 There is no `Identity/set`: names and signatures belong to the client.
 
@@ -620,8 +624,8 @@ still waiting after 4 and after 24 hours is also reported (`Action: delayed`).
 ## Shared mailboxes and send-as
 
 The design is [shared-mailboxes.md](shared-mailboxes.md); this is what the server
-implements. `crates/openworkplace-server/tests/shared/mod.rs` does everything below with
-native code, and is the reference for a client.
+implements. The client side is `openworkplace_types::sharing`, used by the web client and by
+`crates/openworkplace-server/tests/shared/mod.rs`.
 
 A shared mailbox is an account without an identity. **Rights** are Kith object grants in
 the tenant organisation's grant log (Kith spec 11). **Keys** are one Kith group ring per
@@ -804,7 +808,8 @@ fewer than two people or recovery kits are in `currentKeyHolders`.
 | Route | Answer |
 |---|---|
 | `GET /api/directory?address=` | `{did, address, accountId, keyLog, receiveKeys, deviceScopes}` of a person. For an administrator or someone who may share something (`403` otherwise). |
-| `GET /api/shares` | `{shares: [{n, accountId, org, node, lineage, fromEpoch, purpose, since, grantVersion, keyId, share, uploader: {did, device}}]}`, those sealed to the session's device |
+| `GET /api/directory?did=` | The same, of an identity named on a node the caller may share (`404` otherwise): how a steward finds the remaining readers' keys. |
+| `GET /api/shares` | `{shares: [{n, accountId, org, node, lineage, fromEpoch, purpose, since, grantVersion, keyId, share, uploader: {did, device}, uploaderScope}], deviceScope}`, those sealed to the session's device, with the newest scope record (or null) of each uploading device and of this one |
 | `GET /api/shares/pending` | `{pending: [{accountId, did, device, keyId, lineage, epoch, grantVersion, own} or {accountId, rekeyDue: true}], identities: {did: {keyLog, receiveKeys, deviceScopes, …}}}`: readers' devices with no share of the current lineage that this session may serve (its own identity's; for a steward, everyone's) |
 | `POST /api/shares` | `{accountId, shares, historyGrant?}` answers `{added}` |
 | `POST /api/shares/{n}/reject` | `{accountId}`: delete a share this device could not accept, so that it is pending again |

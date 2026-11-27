@@ -9,6 +9,7 @@ use super::mailbox::{Pane, State};
 use super::{glue, http};
 use crate::api::{self, Failure};
 use crate::draft::{Draft, Field, Invalid, Kind};
+use crate::team;
 
 /// How long an upload is sent again rather than made anew: the server keeps it an hour.
 const UPLOAD_KEPT: i64 = 55 * 60;
@@ -29,6 +30,7 @@ pub struct Writing {
 
 #[derive(Clone)]
 struct Upload {
+    account: AccountId,
     message: String,
     blob: String,
     at: i64,
@@ -130,9 +132,35 @@ pub fn begin(state: State, make: impl FnOnce(&[api::Identity]) -> Draft) {
     resume(state);
 }
 
-/// A new, empty message.
+/// A new, empty message, from the mailbox being read if one may send as it.
 pub fn new_message(state: State) {
-    begin(state, Draft::new);
+    let current = state.current.get_untracked();
+    begin(state, |identities| {
+        let mut draft = Draft::new(identities);
+        if let Some(mine) = identities.iter().find(|i| i.account == Some(current)) {
+            draft.identity = mine.id.clone();
+        }
+        draft
+    });
+    explain_from(state, current);
+}
+
+/// When writing from a shared mailbox's mail but not as it, say so.
+fn explain_from(state: State, current: AccountId) {
+    // Something else is being said already, such as that a draft is open.
+    if current == state.account() || state.notes.problem.with_untracked(Option::is_some) {
+        return;
+    }
+    let may = state
+        .identities
+        .with_untracked(|all| all.iter().any(|i| i.account == Some(current)));
+    if !may {
+        state.notes.problem.set(Some(
+            "You may not send as this mailbox's address, so this message goes from another \
+             of your addresses. A manager of the mailbox can allow it."
+                .to_owned(),
+        ));
+    }
 }
 
 /// Reply to, or forward, the message shown.
@@ -145,12 +173,18 @@ pub fn answer(state: State, kind: Kind) {
     };
     let when = glue::local_time(&email.received_at);
     let to = email.delivered_to;
-    begin(state, |identities| match kind {
-        Kind::New => Draft::new(identities),
-        Kind::Reply => Draft::reply(&original, identities, &to, &when, false),
-        Kind::ReplyAll => Draft::reply(&original, identities, &to, &when, true),
-        Kind::Forward => Draft::forward(&original, identities, &to, &when),
+    let (own, current) = (state.account(), state.current.get_untracked());
+    begin(state, |identities| {
+        let identities = team::answering_as(identities, own, current);
+        let identities = &identities;
+        match kind {
+            Kind::New => Draft::new(identities),
+            Kind::Reply => Draft::reply(&original, identities, &to, &when, false),
+            Kind::ReplyAll => Draft::reply(&original, identities, &to, &when, true),
+            Kind::Forward => Draft::forward(&original, identities, &to, &when),
+        }
     });
+    explain_from(state, current);
 }
 
 fn discard(state: State) {
@@ -183,26 +217,43 @@ fn session_trouble(e: &Failure) -> bool {
     e.status() == Some(401) || matches!(e.code(), Some("device_not_active" | "device_not_bound"))
 }
 
-async fn attempt(state: State, identity: String, message: String) -> Sent {
+/// Why sending from another account was refused, when it is no longer permitted.
+fn not_permitted(from: &api::Identity) -> String {
+    format!(
+        "The message was not sent: you may not send as {} this way. The permission was \
+         withdrawn, or your access ended. Choose another address in From, or ask whoever \
+         manages that address.",
+        from.email
+    )
+}
+
+async fn attempt(state: State, from: api::Identity, account: AccountId, message: String) -> Sent {
     let Some(open) = state.open.try_get_value() else {
         return Sent::No("The app is closing.".to_owned());
     };
-    let account = open.session.account_id;
+    let delegated = account != open.session.account_id;
     let earlier = state
         .ui
         .draft
         .with_untracked(|w| w.as_ref().and_then(|w| w.upload.clone()))
-        .filter(|u| u.message == message && glue::now() - u.at < UPLOAD_KEPT);
+        .filter(|u| {
+            u.account == account && u.message == message && glue::now() - u.at < UPLOAD_KEPT
+        });
     let again = earlier.is_some();
     let upload = match earlier {
         Some(upload) => upload,
         None => match http::upload_message(&open.jmap.upload(account), &message).await {
             Ok(blob) => Upload {
+                account,
                 message,
                 blob,
                 at: glue::now(),
             },
             Err(e) if session_trouble(&e) => return Sent::Elsewhere(e),
+            // Another account one has no part in does not exist for the session.
+            Err(e) if delegated && e.status() == Some(404) => {
+                return Sent::No(not_permitted(&from));
+            }
             Err(e) => return Sent::No(format!("The message was not sent: {e}.")),
         },
     };
@@ -213,7 +264,8 @@ async fn attempt(state: State, identity: String, message: String) -> Sent {
             w.upload = Some(upload);
         }
     });
-    let request = api::submission_request(vec![api::submit_call(account, &identity, &blob)].into());
+    let call = api::submit_call(account, &from.jmap_id, &blob);
+    let request = api::submission_request(vec![call].into());
     let answer = http::post(&open.jmap.api_url, Some(&request)).await;
     match answer.and_then(|a| api::submitted(&a)) {
         Ok(Ok(())) => Sent::Yes,
@@ -227,12 +279,26 @@ async fn attempt(state: State, identity: String, message: String) -> Sent {
                     }
                 });
             }
+            let unknown = refused.kind == "invalidProperties"
+                && refused.properties.iter().any(|p| p == "identityId");
+            if delegated && (unknown || refused.kind == "forbiddenFrom") {
+                return Sent::No(not_permitted(&from));
+            }
+            let waits = if delegated && refused.kind == "forbiddenToSend" {
+                " The mailbox may be waiting for a new key, which a manager of it makes \
+                 under Shared mailboxes."
+            } else {
+                ""
+            };
             Sent::No(format!(
-                "The message was not sent: {} ({}).",
+                "The message was not sent: {} ({}).{waits}",
                 refused.description, refused.kind
             ))
         }
         Err(e) if session_trouble(&e) => Sent::Elsewhere(e),
+        Err(e) if delegated && e.code() == Some("accountNotFound") => {
+            Sent::No(not_permitted(&from))
+        }
         Err(e) => Sent::No(format!(
             "It is not known whether the message was sent ({e}). Look in Sent, or choose \
              Send again without changing anything: it will not be sent twice."
@@ -246,14 +312,26 @@ pub fn send(state: State) {
     if notes.busy.get_untracked() {
         return;
     }
-    let Some(sending) = state.sending.get_value() else {
-        return;
-    };
     let Some(draft) = state
         .ui
         .draft
         .with_untracked(|w| w.as_ref().map(|w| w.draft.clone()))
     else {
+        return;
+    };
+    let from = state
+        .identities
+        .with_untracked(|all| all.iter().find(|i| i.id == draft.identity).cloned());
+    let chosen = from
+        .as_ref()
+        .and_then(|f| f.account)
+        .and_then(|account| Some((account, state.sending(account)?)));
+    let (Some(from), Some((account, sending))) = (from, chosen) else {
+        notes.wrong.set(vec![Invalid {
+            field: Field::From,
+            why: "You may no longer send from the address you chose. Choose another.".to_owned(),
+        }]);
+        glue::focus_later(id_of(Field::From));
         return;
     };
     notes.problem.set(None);
@@ -275,7 +353,7 @@ pub fn send(state: State) {
     notes.busy.set(true);
     state.ui.status.set("Sending…".to_owned());
     spawn_local(async move {
-        let sent = attempt(state, draft.identity, message).await;
+        let sent = attempt(state, from, account, message).await;
         // The mail screen may be gone; the draft is not.
         let here = notes.busy.try_set(false).is_none();
         match sent {
@@ -302,6 +380,8 @@ pub fn send(state: State) {
                 state.ui.status.set(String::new());
                 if here {
                     notes.problem.set(Some(why));
+                    // What may be sent from may have changed.
+                    super::mailbox::refresh(state, 0);
                 }
             }
             Sent::Elsewhere(e) => {
@@ -388,21 +468,34 @@ pub fn view(state: State) -> impl IntoView {
     else {
         return view! { <p class="empty">"There is no draft."</p> }.into_any();
     };
-    let sandbox = state
-        .sending
-        .get_value()
-        .is_some_and(|s| s.mail_mode == "sandbox");
-    let chosen = draft.identity.clone();
+    let sandbox = state.accounts.with_untracked(|all| {
+        all.iter()
+            .any(|a| a.sending.as_ref().is_some_and(|s| s.mail_mode == "sandbox"))
+    });
     let identities = move || {
-        state
-            .identities
-            .get()
+        let all = state.identities.get();
+        let chosen = state
+            .ui
+            .draft
+            .with_untracked(|w| w.as_ref().map(|w| w.draft.identity.clone()))
+            .unwrap_or_default();
+        // A choice that is gone stays shown, so that nothing else is chosen unseen.
+        let gone = (!all.iter().any(|i| i.id == chosen)).then(|| {
+            view! {
+                <option value=chosen.clone() selected=true>
+                    "An address you may no longer send from"
+                </option>
+            }
+        });
+        let rows = all
             .into_iter()
             .map(|i| {
                 let selected = i.id == chosen;
-                view! { <option value=i.id selected=selected>{i.email}</option> }
+                let label = team::sender_label(&i);
+                view! { <option value=i.id selected=selected>{label}</option> }
             })
-            .collect_view()
+            .collect_view();
+        view! { {gone} {rows} }
     };
     let left = (draft.attachments_left > 0).then(|| {
         view! {

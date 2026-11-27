@@ -356,8 +356,14 @@ impl Draft {
         let Some(from) = from.filter(|_| wrong.is_empty()) else {
             return Err(wrong);
         };
+        let sender = identities
+            .iter()
+            .find(|i| i.id == self.identity)
+            .and_then(|i| i.sender.as_deref())
+            .and_then(|own| Recipient::new("", own));
         let message = compose::build(&compose::Message {
             from: &from,
+            sender: sender.as_ref(),
             to: &to,
             cc: &cc,
             bcc: &bcc,
@@ -524,11 +530,29 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn sending_on_behalf_names_oneself_in_sender() {
+        let identities = [Identity {
+            id: "b".into(),
+            email: "support@example.com".into(),
+            sender: Some("me@example.com".into()),
+            ..Identity::default()
+        }];
+        let mut draft = Draft::new(&identities);
+        draft.to = "ann@example.org".into();
+        let message = draft.message(&identities, 10, 10_000).unwrap();
+        assert!(
+            message.starts_with("From: support@example.com\r\nSender: me@example.com\r\n"),
+            "{message}"
+        );
+    }
+
     fn identities() -> Vec<Identity> {
         [("i1", "me@example.com"), ("i2", "other@example.com")]
             .map(|(id, email)| Identity {
                 id: id.into(),
                 email: email.into(),
+                ..Identity::default()
             })
             .to_vec()
     }

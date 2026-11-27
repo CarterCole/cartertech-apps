@@ -17,10 +17,10 @@ use kith_core::grants::{
 use kith_core::kel::KeyState;
 use openworkplace_store::{InboundRow, NewShare, SharingChange};
 use openworkplace_types::shared::{InboundRecord, mailbox_node};
+pub use openworkplace_types::sharing::ShareUpload;
 use openworkplace_types::vault::rkey::{self, HighWater};
 use openworkplace_types::vault::share::{Access, History, HistoryGrant, Scope, share_key_id};
 use openworkplace_types::{AccountId, AccountScope, TenantId};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::ring::{READ, SHARE, holds};
@@ -32,33 +32,6 @@ const MAX_SHARE: usize = 4096;
 const MAX_SHARES: usize = 1000;
 /// The rights a person may delegate on their identity or a shared one.
 const DELEGABLE: [&str; 2] = ["Identity.maySendAs", "Identity.maySendOnBehalf"];
-
-/// A sealed key share, with what the server needs to know about it. The statement
-/// inside, which only its recipient reads, must say the same.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ShareUpload {
-    /// The recipient identity.
-    pub did: String,
-    /// The recipient device.
-    pub device: String,
-    /// Hex id of the receive key it is sealed to.
-    pub key_id: String,
-    /// `join`, `lineage` or `history`.
-    pub purpose: String,
-    /// The lineage whose key it carries.
-    pub lineage: u32,
-    /// The first epoch it opens.
-    pub from_epoch: u64,
-    /// For a recent history, since when.
-    #[serde(default)]
-    pub since: Option<i64>,
-    /// The `id` of the operation that made the grant it serves.
-    #[serde(default)]
-    pub grant_version: Option<String>,
-    /// The sealed share, base64url.
-    pub share: String,
-}
 
 /// What one change request holds.
 #[derive(Debug, Clone, Default)]

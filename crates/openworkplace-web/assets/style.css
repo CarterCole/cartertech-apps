@@ -144,3 +144,31 @@ kbd { font: .85rem var(--ow-mono); }
   .mailboxes button { width: auto; }
   .list { max-height: 45vh; border-bottom: 1px solid var(--ow-line); }
 }
+.side { display: flex; flex-direction: column; border-right: 1px solid var(--ow-line); }
+.side .mailboxes { border-right: 0; }
+.accounts { padding: 10px; border-bottom: 1px solid var(--ow-line); }
+.accounts button { display: flex; width: 100%; gap: 8px; justify-content: space-between; background: transparent; border-color: transparent; }
+.accounts .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .85rem; }
+.keys { margin: 10px; }
+.reader .keys, .box .keys { margin: 0 0 8px; }
+.keys p, .notice p { margin: 0 0 6px; }
+.sharing, .sharing fieldset.plain, .box { display: flex; flex-direction: column; gap: 10px; }
+fieldset.plain { border: 0; margin: 0; padding: 0; min-width: 0; }
+.box { background: var(--ow-surface); border: 1px solid var(--ow-line); border-radius: var(--ow-radius); padding: 12px 14px; }
+.box h3, .box h4 { margin: 0; overflow-wrap: anywhere; }
+.box p { margin: 0; }
+.box fieldset { border: 1px solid var(--ow-line); border-radius: var(--ow-radius); }
+.box label { color: var(--ow-text); display: block; }
+.sharing > button, .box > button, .box form > button, .members li > button { align-self: flex-start; }
+.add-member { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--ow-line); padding-top: 10px; }
+.choice, .box label.choice { display: flex; gap: 8px; align-items: flex-start; padding: 4px 0; }
+.found { border: 1px solid var(--ow-accent); border-radius: var(--ow-radius); padding: 8px 10px; }
+.members li, #waiting li { border-top: 1px solid var(--ow-line); padding: 8px 0; display: flex; flex-direction: column; gap: 4px; }
+.actions select, .actions input[type="text"] { width: auto; flex: 1 1 12em; min-width: 0; }
+.confirm { background: var(--ow-notice-bg); border-radius: var(--ow-radius); padding: 8px 10px; }
+.fingerprint, #my-fingerprint { font: .9rem var(--ow-mono); user-select: all; }
+@media (max-width: 800px) {
+  .side { border-right: 0; }
+  .accounts ul { display: flex; flex-wrap: wrap; gap: 4px; }
+  .accounts button { width: auto; }
+}

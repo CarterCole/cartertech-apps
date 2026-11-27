@@ -5,8 +5,12 @@
 // account in a second browser profile: compose, reply, reply all and forward, by keyboard
 // and by button; send in sandbox mode, see the delivery states and a bounce, check that
 // what was sent is stored only sealed and that a draft is stored nowhere. Over the DevTools
-// Network domain it checks that neither browser asked any host but the app's own for
-// anything.
+// Network domain it checks that no browser asked any host but the app's own for
+// anything. The two accounts also share a mailbox: the first creates it and adds the
+// second with its history and the right to send; both read it; the second sends as it and
+// on its behalf; a third browser, the second person's other device, is sent the keys; the
+// second is removed, mail waits until the key is replaced, and it can then neither read new
+// mail nor send as the address.
 //
 //   scripts/web-smoke.mjs      needs Node 22 or later (no packages), Google Chrome, cargo,
 //                              the wasm-bindgen command (scripts/build-web.sh) and Docker
@@ -156,8 +160,11 @@ async function server(tmp, { bin, web }) {
   throw new Error(`the server did not start listening:\n${log}`);
 }
 
-/** Send one message over SMTP, as another server does. */
-async function sendMail(port, to, message) {
+/**
+ * Send one message over SMTP, as another server does. With `deferred`, the recipient or
+ * the data is to be answered 451: the sender keeps the message.
+ */
+async function sendMail(port, to, message, { deferred = false } = {}) {
   const socket = connect({ host: "127.0.0.1", port });
   socket.setEncoding("utf8");
   socket.setTimeout(30_000, () => socket.destroy(new Error("SMTP timed out")));
@@ -166,13 +173,14 @@ async function sendMail(port, to, message) {
   let failure;
   socket.on("data", (d) => ((buffer += d), wake()));
   socket.on("error", (e) => ((failure = e), wake()));
-  const expect = async (code) => {
+  const expect = async (code, mayDefer = false) => {
     for (;;) {
       const last = buffer.match(/(?:^|\n)(\d{3}) [^\n]*\n/);
       if (last) {
+        if (mayDefer && last[1] === "451") return true;
         assert.equal(last[1], code, `SMTP said: ${buffer}`);
         buffer = buffer.slice(last.index + last[0].length);
-        return;
+        return false;
       }
       if (failure) throw failure;
       await new Promise((r) => (wake = r));
@@ -188,7 +196,11 @@ async function sendMail(port, to, message) {
     ["QUIT", "221"],
   ]) {
     socket.write(`${command}\r\n`);
-    await expect(code);
+    if (await expect(code, deferred)) {
+      socket.end();
+      return;
+    }
+    assert.ok(!(deferred && command.endsWith("\r\n.")), "the message was to be deferred");
   }
   socket.end();
 }
@@ -302,7 +314,7 @@ class Page {
   shown(selector) {
     return this.wait(
       `(() => { const e = document.querySelector(${JSON.stringify(selector)});
-        return !!e && !e.disabled && e.getClientRects().length > 0; })()`,
+        return !!e && !e.matches(":disabled") && e.getClientRects().length > 0; })()`,
       `${selector} to be usable`,
     );
   }
@@ -821,6 +833,332 @@ async function sending({ first, second, app, address, canary, shot }) {
   await chooseMailbox(page, "Inbox");
 }
 
+// ------------------------------------------------------------------ shared mailboxes
+
+/** Choose an option of a select, by value or by what it says. */
+async function choose(page, selector, wanted) {
+  await page.shown(selector);
+  await page.wait(
+    `(() => { const s = document.querySelector(${JSON.stringify(selector)});
+      const all = [...s.options];
+      const o = all.find((o) => o.value === ${JSON.stringify(wanted)}) ??
+        all.find((o) => o.textContent.includes(${JSON.stringify(wanted)}));
+      if (!o) return false;
+      s.value = o.value; s.dispatchEvent(new Event("change", { bubbles: true })); return true; })()`,
+    `an option "${wanted}" of ${selector}`,
+  );
+}
+
+const selectedText = (page, selector) =>
+  page.eval(`document.querySelector(${JSON.stringify(selector)})?.selectedOptions[0]?.textContent ?? ""`);
+
+const account = (name) =>
+  `[...document.querySelectorAll(".accounts button")]
+    .find((b) => b.querySelector(".name").textContent === ${JSON.stringify(name)})`;
+
+/** List the mail of an account, once the session has it. */
+async function chooseAccount(page, name) {
+  await refreshUntil(page, `!!${account(name)}`, `the account ${name}`);
+  await page.eval(`${account(name)}.click()`);
+  await page.wait(`${account(name)}?.getAttribute("aria-current") === "true" &&
+    !!${mailbox("Inbox")} && document.querySelector(".list").getAttribute("aria-busy") === "false"`);
+}
+
+async function openSharing(page) {
+  await page.click("#open-sharing");
+  await page.wait(
+    `!!document.querySelector("#sharing fieldset") && !document.querySelector("#sharing fieldset").disabled`,
+    "the shared mailboxes screen",
+  );
+}
+
+/** Wait until the last change is done, and fail on what the screen complains of. */
+async function changed(page, condition, what) {
+  await page.wait(
+    `(() => { const problem = document.querySelector("#sharing-problem:not(.hidden)")?.textContent;
+      if (problem) return true;
+      const f = document.querySelector("#sharing fieldset");
+      return !!f && !f.disabled && (${condition}); })()`,
+    what,
+  );
+  assert.equal(
+    await page.eval(`document.querySelector("#sharing-problem:not(.hidden)")?.textContent ?? ""`),
+    "",
+    what,
+  );
+}
+
+const message = (to, subject, text) =>
+  [
+    "From: Sender <sender@sender.example>",
+    `To: <${to}>`,
+    `Subject: ${subject}`,
+    "Date: Fri, 27 Nov 2026 10:00:00 +0000",
+    `Message-ID: <${randomBytes(8).toString("hex")}@sender.example>`,
+    "",
+    text,
+  ].join("\r\n");
+
+/** What a JMAP Email/query on `id` answers this browser's session. */
+const queried = (page, id) =>
+  page.eval(`(async () => {
+    const answer = await (await fetch("/jmap/api", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-OpenWorkplace-Request": "1" },
+      body: JSON.stringify({ using: ["urn:ietf:params:jmap:core", "https://apps.cartercole.net/ns/jmap/sealed"],
+        methodCalls: [["Email/query", { accountId: ${JSON.stringify(id)} }, "q"]] }) })).json();
+    const [name, result] = answer.methodResponses[0];
+    return name === "error" ? result.type : name;
+  })()`);
+
+/** Read the open message's frame and check it holds `text`. */
+async function reads(page, subject, text) {
+  await open(page, subject);
+  await sleep(500);
+  assert.ok((await renderedText(page)).includes(text), `"${subject}" holds its text`);
+}
+
+async function addMember(page, card, { address, fingerprint, history, send }) {
+  await page.fill(`${card} .member-address`, address);
+  await page.click(`${card} .member-lookup`);
+  await page.shown(`${card} .found .confirm-fingerprint`);
+  assert.equal(
+    (await page.text(`${card} .found .fingerprint`)).trim(),
+    fingerprint,
+    "both screens show the same fingerprint",
+  );
+  assert.ok(
+    await page.eval(`document.querySelector(${JSON.stringify(`${card} .member-add`)}).disabled`),
+    "nobody is added before the fingerprint is confirmed",
+  );
+  await page.click(`${card} .found .confirm-fingerprint`);
+  await choose(page, `${card} .history`, history);
+  if (send) await choose(page, `${card} select.send`, send);
+  await page.click(`${card} .member-add`);
+  await changed(page, `!!document.querySelector('li.member[data-member="${address}"]')`, "the member to be added");
+}
+
+async function sharedMailboxes({ first, second, tmp, app, address, shot }) {
+  const { page } = first;
+  const other = second.page;
+  const friend = (await other.text("#address")).trim();
+  const secret = randomBytes(6).toString("hex");
+  const shared = `support-${secret}@openworkplace.test`;
+  const card = `section[data-account="${shared}"]`;
+  const subject = (name) => `Shared ${name} ${secret}`;
+  const arrive = (name, options) =>
+    sendMail(app.smtp, shared, message(shared, subject(name), `The ${name} word is ${secret}-${name}.`), options);
+
+  step("A creates the organisation, after its warning, and a shared mailbox");
+  await openSharing(page);
+  await page.shown('#org-create input[value="admins_only"]');
+  assert.match(await page.text("#org-create"), /Warning: .*server holds the organisation keys/s);
+  assert.ok(await page.eval(`document.querySelector("#org-submit").disabled`));
+  await page.click('#org-create input[value="admins_only"]');
+  await page.click("#org-accept");
+  await page.click("#org-submit");
+  await changed(page, `!!document.querySelector("#new-shared-address")`, "the organisation");
+  await page.fill("#new-shared-address", shared);
+  await page.click("#new-shared-create");
+  await changed(page, `!!document.querySelector(${JSON.stringify(card)})`, "the shared mailbox");
+  assert.equal(await page.eval(`document.querySelectorAll(${JSON.stringify(`${card} .keys`)}).length`), 0);
+  assert.match(await page.text(`${card} .thin`), /Only one person/);
+  await arrive("first");
+
+  step("A adds B with all history and send-as, after comparing fingerprints");
+  await openSharing(other);
+  const fingerprint = (await other.text("#my-fingerprint")).trim();
+  assert.match(fingerprint, /^([0-9a-f]{4} ){7}[0-9a-f]{4}$/);
+  await openSharing(page);
+  await addMember(page, card, { address: friend, fingerprint, history: "all", send: "as" });
+  assert.equal(await page.eval(`!!document.querySelector(${JSON.stringify(`${card} .thin`)})`), false);
+  for (const [scheme, name] of [["dark", "sharing-dark"], ["light", "sharing"]]) {
+    await page.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: scheme }] });
+    await sleep(300);
+    await page.screenshot(shot(name));
+  }
+  await page.send("Emulation.setEmulatedMedia", { features: [] });
+
+  step("mail arrives and both read it, B with what came before it was added");
+  await arrive("second");
+  await chooseAccount(page, shared);
+  await refreshUntil(page, `!!${row(subject("second"))}`, "the shared mail");
+  await reads(page, subject("second"), `${secret}-second`);
+  await chooseAccount(other, shared);
+  await reads(other, subject("first"), `${secret}-first`);
+  await reads(other, subject("second"), `${secret}-second`);
+  await other.screenshot(shot("shared"));
+  const sharedId = await other.eval(`fetch("/.well-known/jmap").then((r) => r.json())
+    .then((s) => Object.entries(s.accounts).find(([, a]) => a.name === ${JSON.stringify(shared)})[0])`);
+  assert.equal(await queried(other, sharedId), "Email/query");
+
+  step("B sends as the shared address; the copy is the mailbox's");
+  const sendFrom = async (way, name) => {
+    await other.click("#compose");
+    await other.wait(composing("New message"));
+    if (way === "(send as)") {
+      assert.equal(await selectedText(other, "#compose-from"), `${shared} (send as)`);
+    } else {
+      await choose(other, "#compose-from", way);
+    }
+    await other.fill("#compose-to", address);
+    await other.fill("#compose-subject", subject(name));
+    await other.fill("#compose-body", `The ${name} word is ${secret}-${name}.`);
+    const before = uploads(second.seen).length;
+    await other.click("#send");
+    await other.wait(composeClosed, `the message ${way} to be sent`);
+    const upload = uploads(second.seen)[before];
+    assert.ok(new URL(upload.url).pathname.includes(sharedId), "uploaded to the shared account");
+    return upload.body;
+  };
+  const sentAs = await sendFrom("(send as)", "as");
+  assert.ok(sentAs.startsWith(`From: ${shared}\r\n`), sentAs);
+  assert.doesNotMatch(sentAs, /\r\nSender:/);
+  await chooseMailbox(other, "Sent");
+  await reads(other, subject("as"), `${secret}-as`);
+  await delivery(other, { [address]: "Delivered" });
+  await openSharing(page);
+  await chooseAccount(page, address);
+  await chooseMailbox(page, "Inbox");
+  await refreshUntil(page, `!!${row(subject("as"))}`, "the message sent as the mailbox");
+  await reads(page, subject("as"), `${secret}-as`);
+  // In one's own mail a reply goes to the shared address, from oneself.
+  await page.click("#reply");
+  await page.wait(composing("Reply"));
+  assert.equal(await page.value("#compose-to"), shared);
+  assert.equal(await selectedText(page, "#compose-from"), address);
+  await page.click("#discard");
+  await chooseAccount(page, shared);
+  await chooseMailbox(page, "Sent");
+  await reads(page, subject("as"), `${secret}-as`);
+
+  step("allowed to send on its behalf too, B does, with its own address in Sender");
+  await openSharing(page);
+  const member = `li.member[data-member="${friend}"]`;
+  await choose(page, `${member} .member-send`, "both");
+  await page.click(`${member} .member-send-save`);
+  await changed(page, `document.querySelector(${JSON.stringify(`${member} .member-send`)}).value === "both" &&
+    document.querySelector(${JSON.stringify(`${member} .member-send-save`)}).disabled`, "both ways");
+  await chooseAccount(other, shared);
+  await other.wait(`document.querySelector(".list").getAttribute("aria-busy") === "false"`);
+  await other.click("#refresh");
+  await sleep(1000);
+  const behalf = await sendFrom("on behalf", "behalf");
+  assert.ok(behalf.startsWith(`From: ${shared}\r\nSender: ${friend}\r\n`), behalf);
+  await chooseMailbox(other, "Sent");
+  await open(other, subject("behalf"));
+  await delivery(other, { [address]: "Delivered" });
+
+  step("B's other browser waits for the key, and B's first one sends it with the history");
+  const third = await browser(tmp, "chrome-profile-3");
+  const { credentials } = await other.send("WebAuthn.getCredentials", { authenticatorId: other.authenticatorId });
+  for (const credential of credentials) {
+    await third.page.send("WebAuthn.addCredential", { authenticatorId: third.page.authenticatorId, credential });
+  }
+  await third.page.send("Page.navigate", { url: `${app.origin}/` });
+  await third.page.click("#sign-in");
+  await third.page.click("#passkey");
+  await approveDevice(third);
+  await chooseAccount(third.page, shared);
+  await third.page.wait(`!!${row("Waiting for the key")}`, "the mail to wait for the key");
+  assert.match(await third.page.text(".list .keys"), /has no key for this mailbox yet/);
+  await openSharing(other);
+  await other.shown("#waiting .send-keys");
+  assert.match(await other.text("#waiting"), /Another browser of yours/);
+  await choose(other, "#waiting .history", "all");
+  await other.click("#waiting .send-keys");
+  await changed(other, `!document.querySelector("#waiting")`, "the keys to be sent");
+  await chooseAccount(third.page, shared);
+  await refreshUntil(third.page, `!!${row(subject("first"))}`, "the other browser to read");
+  await reads(third.page, subject("first"), `${secret}-first`);
+
+  step("A removes B's access: mail is deferred, and B cannot send as the address");
+  await chooseAccount(other, shared);
+  await other.click("#compose");
+  await other.wait(composing("New message"));
+  assert.match(await selectedText(other, "#compose-from"), /send as/);
+  await other.fill("#compose-to", address);
+  await other.fill("#compose-subject", subject("too-late"));
+  await openSharing(page);
+  await page.click(`${member} .member-remove`);
+  await page.click(`${member} .remove-only`);
+  await changed(page, `!!document.querySelector(${JSON.stringify(`${card} .rekey-due`)})`, "a new key to be due");
+  assert.match(await page.text(`${card} .rekey-due`), /access was removed/);
+  await arrive("deferred", { deferred: true });
+  await other.click("#send");
+  await other.wait(
+    `document.querySelector("#compose-problem")?.textContent.includes("you may not send as ${shared}")`,
+    "why it was not sent",
+  );
+  await other.wait(
+    `document.querySelector(".alert").textContent.includes("no longer have access to ${shared}")`,
+    "B to be told",
+  );
+  await other.wait(`!${account(shared)}`, "the account to go");
+  assert.match(await selectedText(other, "#compose-from"), /no longer send from/);
+  await other.click("#send");
+  await other.wait(
+    `document.querySelector("#compose-from-error").textContent.includes("no longer send")`,
+    "the From field to say why",
+  );
+
+  step("the manager sees the key is due, replaces it, and mail flows");
+  await chooseAccount(page, shared);
+  await page.shown(".list .rekey-due .rekey-now");
+  await page.screenshot(shot("rekey-due"));
+  await page.click(".list .rekey-due .rekey-now");
+  await page.wait(`!document.querySelector(".list .rekey-due")`, "the key to be replaced");
+  await arrive("after");
+  await refreshUntil(page, `!!${row(subject("after"))}`, "mail to flow again");
+  await reads(page, subject("after"), `${secret}-after`);
+  await reads(page, subject("first"), `${secret}-first`);
+
+  step("B reads no new mail, by the app or by asking");
+  await other.click("#discard");
+  await other.click("#discard");
+  await other.wait(composeClosed);
+  await other.click("#refresh");
+  await sleep(1000);
+  assert.equal(await queried(other, sharedId), "accountNotFound");
+  assert.equal(await queried(third.page, sharedId), "accountNotFound");
+  assert.equal(await other.eval(`document.body.innerText.includes(${JSON.stringify(subject("after"))})`), false);
+  assert.equal(await other.eval(`fetch("/api/shared/${sharedId}/state").then((r) => r.status)`), 404);
+
+  step("added again without history, B reads only new mail; removed with a new key at once");
+  await openSharing(page);
+  await addMember(page, card, { address: friend, fingerprint, history: "none" });
+  await arrive("again");
+  await chooseAccount(other, shared);
+  await refreshUntil(other, `!!${row(subject("again"))}`, "B to read new mail");
+  await reads(other, subject("again"), `${secret}-again`);
+  await other.wait(`!!${row("Sent before your access")}`, "earlier mail to be named so");
+  await other.eval(`${row("Sent before your access")}.click()`);
+  await other.wait(`document.querySelector(".reader").textContent.includes("start later than this message")`);
+  assert.equal(await other.eval(`document.body.innerText.includes("${secret}-after")`), false);
+  await openSharing(page);
+  await page.click(`${member} .member-remove`);
+  await page.click(`${member} .remove-rekey`);
+  await changed(page, `!document.querySelector(${JSON.stringify(member)})`, "B to be removed");
+  assert.equal(await page.eval(`!!document.querySelector(".rekey-due")`), false);
+  await arrive("final");
+  await chooseAccount(page, shared);
+  await refreshUntil(page, `!!${row(subject("final"))}`, "mail without a wait");
+  await reads(page, subject("final"), `${secret}-final`);
+  assert.equal(await queried(other, sharedId), "accountNotFound");
+
+  if (app.db) {
+    const dump = run("docker", ["exec", PG, "pg_dump", "-U", "postgres", app.db], { maxBuffer: 1 << 28 });
+    assert.ok(dump.includes(shared), "the dump holds the mailbox");
+    for (const word of [`${secret}-first`, subject("after"), `${secret}-behalf`]) {
+      assert.ok(!dump.includes(word) && !app.log().includes(word), "no shared mail in the clear");
+      for (const entry of readdirSync(app.blobs, { recursive: true, withFileTypes: true })) {
+        if (entry.isFile()) assert.ok(!readFileSync(join(entry.parentPath, entry.name)).includes(word));
+      }
+    }
+  }
+  await chooseAccount(page, address);
+  return third;
+}
+
 /** What a browser asked for: nothing of any host but the app's origin. */
 function onlyOwnOrigin(seen, origin) {
   assert.deepEqual(seen.failures, []);
@@ -851,6 +1189,7 @@ async function main() {
   const chrome = await browser(tmp);
   const { page, seen } = chrome;
   let second;
+  let third;
   try {
     await signUpAndIn(page, app.origin);
     await approveDevice(chrome);
@@ -916,6 +1255,15 @@ async function main() {
       shot: (name) => shot.replace(/\.png$/, `-${name}.png`),
     });
 
+    third = await sharedMailboxes({
+      first: chrome,
+      second,
+      tmp,
+      app,
+      address,
+      shot: (name) => shot.replace(/\.png$/, `-${name}.png`),
+    });
+
     step("a reload keeps the device and reads the same mail");
     await page.reload();
     await open(page, `Over SMTP ${canary}`);
@@ -951,7 +1299,7 @@ async function main() {
     assert.equal(joins().length, 2);
 
     // What the browsers asked for.
-    const requests = onlyOwnOrigin(seen, app.origin) + onlyOwnOrigin(second.seen, app.origin);
+    const requests = [chrome, second, third].reduce((n, b) => n + onlyOwnOrigin(b.seen, app.origin), 0);
     step(`${requests} requests, all to ${app.origin}`);
 
     // The check checks something: on a page without the app's policy, a sandboxed frame
@@ -966,12 +1314,14 @@ async function main() {
   } catch (e) {
     await page.screenshot(shot.replace(/\.png$/, "-failure.png")).catch(() => {});
     await second?.page.screenshot(shot.replace(/\.png$/, "-failure-2.png")).catch(() => {});
+    await third?.page.screenshot(shot.replace(/\.png$/, "-failure-3.png")).catch(() => {});
     console.error(`web-smoke: browser problems: ${JSON.stringify([...seen.failures, ...seen.problems, ...(second?.seen.problems ?? [])], null, 1)}`);
     console.error(`web-smoke: last lines of the server log:\n${app.log().split("\n").slice(-30).join("\n")}`);
     throw e;
   } finally {
     chrome.cdp.socket.close();
     second?.cdp.socket.close();
+    third?.cdp.socket.close();
   }
 }
 

@@ -30,9 +30,10 @@ notes follow.
 - Sending, on the server side: JMAP upload and `EmailSubmission`, a Postgres queue with
   retries and bounces, DKIM (RSA and Ed25519), a sealed Sent copy, and three
   [mail modes](#sending-mail). The default, `sandbox`, sends nothing off the machine.
-- Shared mailboxes and delegated sending, on the server side (the web screens are not
-  built): rights as Kith grants, one key ring per shared mailbox so mail is sealed once
-  however many read it, member removal with a new key, send-as and send-on-behalf. See
+- Shared mailboxes and delegated sending, on the server and in the web app: rights as Kith
+  grants, one key ring per shared mailbox so mail is sealed once however many read it,
+  members with a role and a choice of history, removal with a new key, keys for a new
+  device, send-as and send-on-behalf. All signing and sealing happens in the browser. See
   [Shared mailboxes](#shared-mailboxes).
 - A Docker image (about 46 MB) with the web client.
 
@@ -226,8 +227,26 @@ outbound secret loses queued mail and the DKIM keys. Limits of this version are 
 
 Needs the web app (the embedded hub, which keeps each organisation's grant log). The API a
 client uses is in [docs/web-api.md](docs/web-api.md#shared-mailboxes-and-send-as); the
-design in [docs/shared-mailboxes.md](docs/shared-mailboxes.md). There is no screen for it
-yet.
+design in [docs/shared-mailboxes.md](docs/shared-mailboxes.md).
+
+In the web app, with two accounts (two browser profiles):
+
+1. Both open **Shared mailboxes**. The first creates the organisation (choose who can
+   recover its keys, and accept the warning), then a shared mailbox such as
+   `support@openworkplace.test`. Its key is made in that browser.
+2. Under **Add a member**, look the second address up and compare the identity fingerprint
+   with the one the second person sees at the top of their screen. Choose a role, how much
+   earlier mail they get (none, the last 7, 30 or 90 days, or all) and whether they may
+   send as the address.
+3. Both pick the mailbox at the top left to read it. In **Compose**, **From** lists every
+   address one may send from, and whether it is sent as it or on its behalf.
+4. **Remove** a member to replace the key in the same step. "Remove access only" ends
+   their access and leaves mail waiting until a manager chooses **Replace the key now**,
+   which the app also offers when a key is due for another reason.
+5. A member's other browser says it is waiting for the key. Their first browser, or a
+   manager, sends it from **Devices waiting for keys**.
+
+Delegating a person's own address has no screen yet (the API does it).
 
 **Who holds the organisation's keys.** For now the server does (trial custody): one file
 per tenant, readable by the server only, in `org-keys` under
@@ -272,7 +291,8 @@ scripts/check.sh
 That formats, lints, tests, builds the browser crates for wasm32 and runs
 `scripts/smoke.sh`, which needs Docker for a throwaway Postgres, `python3` and `openssl`.
 With Google Chrome and Node 22 or later it also runs `scripts/web-smoke.mjs`: the web client
-in headless Chrome with virtual passkeys, two accounts sending to each other. The database
-tests run when `OPENWORKPLACE_TEST_DATABASE_URL` is set (`scripts/test-db.sh`).
+in headless Chrome with virtual passkeys, two accounts sending to each other and sharing a
+mailbox, with a second browser for one of them. The database tests run when
+`OPENWORKPLACE_TEST_DATABASE_URL` is set (`scripts/test-db.sh`).
 
 Apache-2.0. See [LICENSE](LICENSE).

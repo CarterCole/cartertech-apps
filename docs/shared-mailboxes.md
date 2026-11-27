@@ -1,6 +1,6 @@
 # Shared mailboxes and send-as (M1c design)
 
-Steps 1 to 6 and 8 of the build order are built on the server; where the code differs,
+Steps 1 to 8 of the build order are built (7 is the web client); where the code differs,
 [design.md](design.md#shared-mailboxes-and-send-as) says how, and
 [web-api.md](web-api.md#shared-mailboxes-and-send-as) is the API. Kith's G1, G2 and G4 are
 fixed. The design was checked against OpenWorkplace `39be9fc` (line numbers are that commit's; outbound mail was in

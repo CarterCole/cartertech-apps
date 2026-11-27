@@ -176,6 +176,8 @@ pub fn parse_list(text: &str) -> Result<Vec<Recipient>, String> {
 pub struct Message<'a> {
     /// The author.
     pub from: &'a Recipient,
+    /// `Sender`: who sends on behalf of `from`.
+    pub sender: Option<&'a Recipient>,
     /// `To`.
     pub to: &'a [Recipient],
     /// `Cc`.
@@ -374,6 +376,9 @@ fn quoted_printable(line: &str, out: &mut String) {
 pub fn build(m: &Message<'_>) -> String {
     let mut out = String::new();
     mailboxes(&mut out, "From", std::slice::from_ref(m.from));
+    if let Some(sender) = m.sender {
+        mailboxes(&mut out, "Sender", std::slice::from_ref(sender));
+    }
     mailboxes(&mut out, "To", m.to);
     mailboxes(&mut out, "Cc", m.cc);
     mailboxes(&mut out, "Bcc", m.bcc);
@@ -437,6 +442,7 @@ mod tests {
     fn simple<'a>(from: &'a Recipient, to: &'a [Recipient]) -> Message<'a> {
         Message {
             from,
+            sender: None,
             to,
             cc: &[],
             bcc: &[],

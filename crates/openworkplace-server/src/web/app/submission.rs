@@ -28,7 +28,7 @@ pub const MAX_CONCURRENT_UPLOADS: usize = 4;
 /// Submissions one `EmailSubmission/set` may create, update or destroy.
 const MAX_SET: usize = 10;
 
-const IDENTITY_PROPERTIES: [&str; 8] = [
+const IDENTITY_PROPERTIES: [&str; 9] = [
     "id",
     "name",
     "email",
@@ -37,6 +37,7 @@ const IDENTITY_PROPERTIES: [&str; 8] = [
     "textSignature",
     "htmlSignature",
     "mayDelete",
+    "sealedRights",
 ];
 const PROPERTIES: [&str; 11] = [
     "id",
@@ -194,28 +195,45 @@ pub async fn identity_get(
             .await
     }
     .map_err(|e| failed(&e))?;
-    let object = |id: IdentityId, email: &str| {
-        only(
-            json!({
-                "id": id, "name": "", "email": email, "replyTo": null, "bcc": null,
-                "textSignature": "", "htmlSignature": "", "mayDelete": false,
-            }),
-            &wanted,
-        )
-    };
-    let mut list = Vec::new();
+    let ids = ids.map(|ids| ids.into_iter().collect::<BTreeSet<_>>());
     let mut not_found = Vec::new();
-    match ids {
-        None => list = all.iter().map(|i| object(i.id, &i.email)).collect(),
+    let chosen = match &ids {
+        None => all.iter().collect(),
         Some(ids) => {
-            for id in ids.into_iter().collect::<BTreeSet<_>>() {
+            let mut chosen = Vec::new();
+            for id in ids {
                 let wanted_id = id.parse::<IdentityId>().ok();
                 match all.iter().find(|i| Some(i.id) == wanted_id) {
-                    Some(i) => list.push(object(i.id, &i.email)),
-                    None => not_found.push(id),
+                    Some(i) => chosen.push(i),
+                    None => not_found.push(id.clone()),
                 }
             }
+            chosen
         }
+    };
+    let mut list = Vec::new();
+    for i in chosen {
+        // The vendor property: which ways it may be sent as.
+        let (send_as, on_behalf) = if one.own {
+            (true, false)
+        } else {
+            outbound
+                .send_rights(one.scope, &i.email, &accounts::delegate(who))
+                .await
+                .map_err(|e| failed(&e))?
+        };
+        let rights: Vec<&str> = [(send_as, "maySendAs"), (on_behalf, "maySendOnBehalf")]
+            .into_iter()
+            .filter_map(|(held, name)| held.then_some(name))
+            .collect();
+        list.push(only(
+            json!({
+                "id": i.id, "name": "", "email": i.email, "replyTo": null, "bcc": null,
+                "textSignature": "", "htmlSignature": "", "mayDelete": false,
+                "sealedRights": rights,
+            }),
+            &wanted,
+        ));
     }
     Ok(json!({"accountId": account, "state": state, "list": list, "notFound": not_found}))
 }

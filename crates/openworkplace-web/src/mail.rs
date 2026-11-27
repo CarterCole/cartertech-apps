@@ -19,6 +19,18 @@ pub enum Unreadable {
          key."
     )]
     NoKey,
+    /// A shared mailbox's mail from before this browser's access.
+    #[error(
+        "Sent before your access: the keys you were given start later than this message. \
+         Someone who has them can share that history."
+    )]
+    BeforeAccess,
+    /// No share of the key a shared mailbox's mail was sealed to has arrived.
+    #[error(
+        "Waiting for the key: a teammate who manages this mailbox, or another browser of \
+         yours, has to send it to this browser."
+    )]
+    Waiting,
     /// What the server gave does not open or does not fit together.
     #[error("This message could not be opened: {0}.")]
     Damaged(String),

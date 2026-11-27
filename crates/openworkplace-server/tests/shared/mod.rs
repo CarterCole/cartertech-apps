@@ -4,9 +4,12 @@
 
 use std::collections::BTreeSet;
 
-use kith_core::grants::{Cond, NodeRef, OpBody, RekeyReason, SignedOp, Subject};
+use kith_core::grants::{Cond, NodeRef, OpBody, RekeyReason, Subject};
 use kith_core::kel::KeyState;
-use openworkplace_types::shared::InboundRecord;
+use openworkplace_types::sharing::{
+    self, AddMember, GrantLog, Keyring, MailboxKeys, Past, Person as Keys, Published, Reach,
+    Reader, Signing,
+};
 use openworkplace_types::vault::ring::{GroupKeyring, TemporalKey};
 use openworkplace_types::vault::rkey::{HighWater, Recipient, recipients};
 use openworkplace_types::vault::share::{
@@ -70,10 +73,18 @@ impl Member {
         self.person.did.clone()
     }
 
+    /// This device, as the client's code signs with it.
+    fn signing(&self) -> Signing<'_> {
+        Signing {
+            did: &self.person.did,
+            device: &self.device.id,
+            signer: &self.device.signer,
+            now: now(),
+        }
+    }
+
     fn op(&self, org: &str, body: OpBody) -> Value {
-        let mut op = SignedOp::new(org, &op_id(), now(), &self.person.did, body);
-        op.sign(&self.device.signer).unwrap();
-        serde_json::to_value(op).unwrap()
+        serde_json::to_value(self.signing().operation(org, body).unwrap()).unwrap()
     }
 
     fn sharer(&self) -> Sharer<'_> {
@@ -85,11 +96,7 @@ impl Member {
     }
 
     fn inbound(&self, org: &str, key: &TemporalKey) -> Value {
-        let record = InboundRecord::new(org, key, &self.person.did, &self.device.id, now())
-            .unwrap()
-            .sign(&self.device.signer)
-            .unwrap();
-        serde_json::to_value(record).unwrap()
+        serde_json::to_value(self.signing().inbound(org, key).unwrap()).unwrap()
     }
 
     async fn get(&mut self, path: &str) -> Reply {
@@ -254,12 +261,9 @@ fn upload_of(
 
 /// A share of `key` from `by` to each of `to`, as the request lists it.
 fn shares(by: &Member, key: &TemporalKey, to: &[Recipient], grant: Option<&str>) -> Vec<Value> {
-    to.iter()
-        .map(|r| {
-            let opts = ShareOpts::join(now()).with_grant(grant.map(str::to_owned));
-            let share = seal_share(&ShareKey::Container(key), r, &by.sharer(), &opts).unwrap();
-            upload_of(&share, r, "join", key, grant)
-        })
+    let made = by.signing().join_shares(key, to, grant).unwrap();
+    made.iter()
+        .map(|s| serde_json::to_value(s).unwrap())
         .collect()
 }
 
@@ -325,15 +329,12 @@ impl Shared {
     async fn first_ring(&self, admin: &mut Member) -> Value {
         let own = admin.address.clone();
         let mine = admin.keys_of(&own).await;
-        let key = self.ring.temporal_key();
-        json!({
-            "ops": [
-                self.rekeyed(admin, 0, RekeyReason::Shared),
-                self.attach(admin, admin, &self.version),
-            ],
-            "shares": shares(admin, &key, &mine, None),
-            "inbound": admin.inbound(&self.org, &key),
-        })
+        let account = self.account.parse().unwrap();
+        let change = admin
+            .signing()
+            .first_ring(&self.org, account, &self.version, &self.ring, &mine)
+            .unwrap();
+        serde_json::to_value(change).unwrap()
     }
 
     /// Add a viewer who reads from a new epoch on (`history` none).
@@ -1587,5 +1588,220 @@ async fn a_new_member_may_be_given_history_since_a_time() {
         dave.subjects(&team.account, &keys).await,
         [Some("Newest".into()), Some("Middle".into()), None]
     );
+    server.stop().await;
+}
+
+/// What a browser keeps and reads, all through the client's own code
+/// (`openworkplace_types::sharing`).
+impl Member {
+    async fn log(&mut self, org: &str) -> openworkplace_types::grants::Replica {
+        let log: GrantLog =
+            serde_json::from_value(self.get(&format!("/api/grant-log/{org}")).await.ok()).unwrap();
+        sharing::follow(&log, org, None, now()).unwrap()
+    }
+
+    /// The keys of someone the log names, as a sharer looks them up.
+    async fn by_did(&mut self, did: &str) -> Keys {
+        serde_json::from_value(self.get(&format!("/api/directory?did={did}")).await.ok()).unwrap()
+    }
+
+    /// Accept every new share into `held`, as the client does, with the scope records
+    /// the server gives beside them.
+    async fn take(&mut self, team: &Shared, held: &mut Keyring) {
+        let listed = self.get("/api/shares").await.ok();
+        assert!(
+            listed.as_object().unwrap().contains_key("deviceScope"),
+            "{listed}"
+        );
+        let replica = self.log(&team.org).await;
+        let stewards = sharing::stewards(&replica, &team.node, now());
+        for share in listed["shares"].as_array().unwrap() {
+            assert!(share.as_object().unwrap().contains_key("uploaderScope"));
+            let bytes = decoded(&share["share"]);
+            if held.accepted(&bytes) {
+                continue;
+            }
+            let from = share["uploader"]["did"].as_str().unwrap();
+            let log = self.get(&format!("/v1/kel/{from}")).await.ok();
+            let sharer = state_of(&log);
+            let check = ShareCheck {
+                did: &self.person.did,
+                device: &self.device.id,
+                sharer: &sharer,
+                signer_history: History::ALL,
+                signer_access: &Access::All,
+                recipient_access: &Access::All,
+                stewards: &stewards,
+                now: now(),
+            };
+            let account = team.account.parse().unwrap();
+            held.accept(
+                account,
+                &bytes,
+                std::slice::from_ref(&self.device.receive),
+                &check,
+            )
+            .unwrap();
+        }
+    }
+
+    /// Which of a shared inbox's messages `held` reaches, newest first.
+    async fn reached(&mut self, account: &str, held: &Keyring) -> Vec<bool> {
+        let mailbox = inbox(&mut self.person.browser, account).await;
+        list(&mut self.person.browser, account, &mailbox)
+            .await
+            .iter()
+            .map(|email| {
+                let ring = &email["sealed"]["ring"];
+                let lineage = u32::try_from(ring["lineage"].as_u64().unwrap()).unwrap();
+                let epoch = ring["epoch"].as_u64().unwrap();
+                held.reach(account, lineage, epoch) == Reach::Open
+            })
+            .collect()
+    }
+
+    /// Add `to` with the history asked for, as the client does.
+    async fn adds(&mut self, team: &Shared, held: &mut Keyring, to: &Member, past: Past) {
+        self.take(team, held).await;
+        let state = self.get(&team.path("state")).await.ok();
+        let published: Vec<Published> = serde_json::from_value(state["inbound"].clone()).unwrap();
+        let replica = self.log(&team.org).await;
+        let found: Keys = serde_json::from_value(
+            self.get(&format!("/api/directory?address={}", to.address))
+                .await
+                .ok(),
+        )
+        .unwrap();
+        let recipients = found
+            .recipients(&to.did(), &replica, &team.node, now())
+            .unwrap();
+        let change = self
+            .signing()
+            .add_member(
+                held,
+                &AddMember {
+                    org: &team.org,
+                    mailbox: MailboxKeys {
+                        account: team.account.parse().unwrap(),
+                        current: (
+                            u32::try_from(state["ring"]["lineage"].as_u64().unwrap()).unwrap(),
+                            state["ring"]["epoch"].as_u64().unwrap(),
+                        ),
+                        published: &published,
+                        fresh: None,
+                    },
+                    member: &to.did(),
+                    role: "viewer",
+                    version: None,
+                    send: Some((team.identity.clone(), vec!["Identity.maySendAs".into()])),
+                    past,
+                    to: &recipients,
+                },
+            )
+            .unwrap();
+        self.post(&team.path("members"), serde_json::to_value(change).unwrap())
+            .await
+            .ok();
+        self.take(team, held).await;
+    }
+}
+
+#[tokio::test]
+async fn the_clients_own_steps_share_remove_and_rekey() {
+    let Some(server) = Server::start(true).await else {
+        return;
+    };
+    let mut ada = Member::new(&server).await;
+    let mut bob = Member::new(&server).await;
+    let mut carol = Member::new(&server).await;
+    let team = ready(&mut ada, "desk").await;
+    let (mut adas, mut bobs, mut carols) =
+        (Keyring::default(), Keyring::default(), Keyring::default());
+    assert_eq!(offer(&server, &team.address, "Old").await, "250");
+
+    // Keys by identity are for those who share something that identity is named on.
+    ada.get(&format!("/api/directory?did={}", bob.did()))
+        .await
+        .refused(404, "not_found");
+    ada.adds(&team, &mut adas, &bob, Past::Nothing).await;
+    ada.adds(&team, &mut adas, &carol, Past::Since(now() - 3600))
+        .await;
+    assert_eq!(offer(&server, &team.address, "New").await, "250");
+    bob.take(&team, &mut bobs).await;
+    carol.take(&team, &mut carols).await;
+    assert_eq!(bob.reached(&team.account, &bobs).await, [true, false]);
+    assert_eq!(carol.reached(&team.account, &carols).await, [true, true]);
+    assert_eq!(
+        ada.by_did(&bob.did()).await.did,
+        bob.did(),
+        "a steward is given a reader's keys"
+    );
+    bob.get(&format!("/api/directory?did={}", ada.did()))
+        .await
+        .refused(403, "forbidden");
+
+    // What an identity may do as the address is said with the identity.
+    let found = submission(
+        &mut bob.person.browser,
+        json!([["Identity/get", {"accountId": team.account}, "i"]]),
+    )
+    .await;
+    assert_eq!(
+        found["methodResponses"][0][1]["list"][0]["sealedRights"],
+        json!(["maySendAs"]),
+        "{found}"
+    );
+
+    // Bob goes, with a new lineage for those who remain.
+    let replica = ada.log(&team.org).await;
+    let mut readers = Vec::new();
+    for grant in sharing::grants_on(&replica, &team.node, now()) {
+        if grant.did == bob.did() {
+            continue;
+        }
+        let recipients = ada
+            .by_did(&grant.did)
+            .await
+            .recipients(&grant.did, &replica, &team.node, now())
+            .unwrap();
+        readers.push(Reader {
+            version: grant.version,
+            recipients,
+        });
+    }
+    let me = ada.signing();
+    let revoke = vec![
+        me.revoke(&team.org, team.node.clone(), &bob.did()).unwrap(),
+        me.revoke(&team.org, team.identity.clone(), &bob.did())
+            .unwrap(),
+    ];
+    let change = me
+        .rekey(
+            &team.org,
+            team.account.parse().unwrap(),
+            1,
+            RekeyReason::Revoked,
+            revoke,
+            &readers,
+        )
+        .unwrap();
+    ada.post(&team.path("rekey"), serde_json::to_value(change).unwrap())
+        .await
+        .ok();
+    assert_eq!(offer(&server, &team.address, "Without Bob").await, "250");
+    carol.take(&team, &mut carols).await;
+    assert_eq!(
+        carol.reached(&team.account, &carols).await,
+        [true, true, true]
+    );
+    assert_eq!(bobs.reach(&team.account, 1, 0), Reach::Waiting);
+    // A log shorter than one seen is refused.
+    let log: GrantLog =
+        serde_json::from_value(ada.get(&format!("/api/grant-log/{}", team.org)).await.ok())
+            .unwrap();
+    let replica = sharing::follow(&log, &team.org, None, now()).unwrap();
+    let mut head = sharing::head_of(&replica).unwrap();
+    head.seq += 1;
+    assert!(sharing::follow(&log, &team.org, Some(&head), now()).is_err());
     server.stop().await;
 }

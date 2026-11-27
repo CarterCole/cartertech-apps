@@ -655,13 +655,31 @@ async fn public_keys(app: &App, scope: AccountScope) -> Result<Value, Problem> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Named {
-    address: String,
+    #[serde(default)]
+    address: Option<String>,
+    #[serde(default)]
+    did: Option<String>,
+}
+
+/// Whether the caller may share a node whose grants name `did`: whoever may is already
+/// told of that identity by the sharing log, and needs its keys to give it new ones.
+async fn shares_with(app: &App, who: &Bound, did: &str) -> Result<bool, Problem> {
+    let asking = who.asking();
+    for (tenant, node) in app.grants.naming(did).await? {
+        let rights = app.grants.rights(tenant, &asking, &node).await;
+        if rights.iter().any(|r| r.ends_with(".mayShare")) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `GET /api/directory?address=`: whose an address is, for someone who shares. The
 /// mapping from address to identity is the server's word: the person adding them
-/// compares the DID with its owner.
+/// compares the DID with its owner. `?did=` gives the keys of an identity that holds a
+/// grant on something the caller may share.
 pub async fn directory(
     State(app): State<App>,
     headers: HeaderMap,
@@ -688,21 +706,58 @@ pub async fn directory(
     }
     app.limits.take(&who.did, 0)?;
     let missing = || Problem::not_found("no such person");
-    let address: EmailAddress = asked.address.parse().map_err(|_| missing())?;
-    let route = app
-        .store
-        .resolve_address(&address)
-        .await?
-        .filter(|route| app.directory.is_authentic(&address, route))
-        .ok_or_else(missing)?;
-    if app.store.account(route.scope()).await?.shared {
-        return Err(missing());
-    }
-    let mut found = public_keys(&app, route.scope()).await?;
+    let (scope, address) = match (asked.address, asked.did) {
+        (Some(address), None) => {
+            let address: EmailAddress = address.parse().map_err(|_| missing())?;
+            let route = app
+                .store
+                .resolve_address(&address)
+                .await?
+                .filter(|route| app.directory.is_authentic(&address, route))
+                .ok_or_else(missing)?;
+            if app.store.account(route.scope()).await?.shared {
+                return Err(missing());
+            }
+            (route.scope(), Some(address.as_str().to_owned()))
+        }
+        (None, Some(did)) => {
+            if !shares_with(&app, &who, &did).await? {
+                return Err(missing());
+            }
+            let scope = app
+                .directory
+                .identity_scopes(&did)
+                .await?
+                .first()
+                .copied()
+                .ok_or_else(missing)?;
+            (scope, session::address(&app, scope).await?)
+        }
+        _ => return Err(Problem::bad_request("name an address or a did")),
+    };
+    let mut found = public_keys(&app, scope).await?;
     if let Some(found) = found.as_object_mut() {
-        found.insert("address".into(), address.as_str().into());
+        found.insert("address".into(), address.into());
     }
     Ok(Json(found))
+}
+
+/// The newest scope record of a device of `did`, if it has any, for a client to verify.
+async fn newest_scope(app: &App, did: &str, device: &str) -> Result<Option<Value>, Problem> {
+    let mut newest: Option<(u32, Value)> = None;
+    for account in app.directory.identity_scopes(did).await? {
+        for record in app.store.device_scopes(account, device).await? {
+            let bad = |_| Problem::internal("scope");
+            let value: Value = serde_json::from_str(&record).map_err(bad)?;
+            let n = serde_json::from_value::<DeviceScope>(value.clone())
+                .map_err(bad)?
+                .n;
+            if newest.as_ref().is_none_or(|(held, _)| n > *held) {
+                newest = Some((n, value));
+            }
+        }
+    }
+    Ok(newest.map(|(_, value)| value))
 }
 
 // ------------------------------------------------------------------ shares
@@ -735,7 +790,8 @@ pub async fn readable(app: &App, who: &Bound) -> Result<Vec<AccountScope>, Probl
     Ok(out)
 }
 
-/// `GET /api/shares`: the shares sealed to this session's device.
+/// `GET /api/shares`: the shares sealed to this session's device, with the scope
+/// records the recipient checks them against.
 pub async fn shares(State(app): State<App>, headers: HeaderMap) -> Result<Json<Value>, Problem> {
     let who = bound(&app, &headers).await?;
     let asking = who.asking();
@@ -772,11 +828,13 @@ pub async fn shares(State(app): State<App>, headers: HeaderMap) -> Result<Json<V
                 "grantVersion": s.grant_version,
                 "keyId": HEXLOWER.encode(&s.key_id),
                 "share": BASE64URL_NOPAD.encode(&s.share),
+                "uploaderScope": newest_scope(&app, &s.uploader_did, &s.uploader_device).await?,
                 "uploader": {"did": s.uploader_did, "device": s.uploader_device},
             }));
         }
     }
-    Ok(Json(json!({"shares": out})))
+    let own = newest_scope(&app, &who.did, &who.device).await?;
+    Ok(Json(json!({"shares": out, "deviceScope": own})))
 }
 
 /// `GET /api/shares/pending`: devices that read a mailbox, have no share of its current
