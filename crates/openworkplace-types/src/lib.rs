@@ -21,6 +21,7 @@ pub mod binding;
 pub mod blob;
 pub mod codec;
 pub mod error;
+pub mod files;
 pub mod ids;
 pub mod mail;
 pub mod meta;
@@ -33,8 +34,8 @@ pub use address::EmailAddress;
 pub use blob::BlobId;
 pub use error::{Error, Result};
 pub use ids::{
-    AccountId, AccountScope, EmailId, IdentityId, MailboxId, ObjectId, SubmissionId, TenantId,
-    ThreadId,
+    AccountId, AccountScope, EmailId, FileNodeId, IdentityId, MailboxId, ObjectId, SubmissionId,
+    TenantId, ThreadId,
 };
 /// Kith's grant log and replica, re-exported likewise.
 pub use kith_core::grants;

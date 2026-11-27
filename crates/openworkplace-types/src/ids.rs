@@ -173,6 +173,13 @@ number_id!(
     's'
 );
 number_id!(
+    /// A file or folder, unique in its account: 63 random bits its creator chooses, so
+    /// that the sealed name can say which node it names.
+    FileNodeId,
+    i64,
+    'n'
+);
+number_id!(
     /// A sending identity: the number of the delivery address's mailbox.
     IdentityId,
     i32,
