@@ -29,12 +29,13 @@ mod error;
 mod isolation;
 mod outbox;
 mod postgres;
+mod shared;
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 use openworkplace_types::meta::{
-    Account, AuthVerdicts, Mailbox, MessageRecord, ObjectWrap, RawObject, SealedPart,
+    Account, AuthVerdicts, Mailbox, MessageRecord, ObjectWrap, RawObject, RingEpoch, SealedPart,
 };
 use openworkplace_types::vault::wrap::KeyId;
 use openworkplace_types::{
@@ -46,11 +47,15 @@ pub use blob::{BlobStore, DirBlobStore};
 pub use error::{Error, Result};
 pub use isolation::migrate;
 pub use outbox::{
-    Batch, DelayNotices, DeliveryRecord, DeliveryState, MAX_CLAIM, NewDkimKey, NewRecipient,
+    Actor, Batch, DelayNotices, DeliveryRecord, DeliveryState, MAX_CLAIM, NewDkimKey, NewRecipient,
     NewSubmission, Next, NoticeKind, Outbox, Outcome, RateLimit, Report, StoredReply,
     SubmissionRecord, TlsState, Upload,
 };
 pub use postgres::PgStore;
+pub use shared::{
+    IdentityNodeRow, InboundRow, NewShare, OrgRow, RingRow, ShareRow, SharedStore, SharingChange,
+    StoredEntry,
+};
 
 /// Where mail for an address goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +137,9 @@ pub struct NewMessage {
     pub keys_revision: u64,
     /// For each of the three objects, one wrap per key in `recipients`.
     pub wraps: Vec<ObjectWrap>,
+    /// For a shared mailbox, the ring epoch whose inbound key is the one recipient;
+    /// `keys_revision` is then the ring's revision.
+    pub ring: Option<RingEpoch>,
 }
 
 /// What a commit created.
@@ -212,6 +220,10 @@ pub enum ChangeKind {
     RecipientKey,
     /// An outbound submission.
     Submission,
+    /// A shared mailbox's sealed key share.
+    Share,
+    /// A shared mailbox's key ring.
+    Ring,
 }
 
 /// How it changed.
@@ -247,8 +259,10 @@ pub trait CrossTenant: Send + Sync + 'static {
     /// Create a tenant.
     async fn create_tenant(&self) -> Result<TenantId>;
 
-    /// Whose an account is, for an administrator who names only the account. Not for a
-    /// request of a user: its tenant comes from who is signed in.
+    /// Whose an account is, for an administrator who names only the account, and for a
+    /// request that names a shared mailbox, whose grant log then decides what the caller
+    /// may do. Never for a person's own account in a user's request: that tenant comes
+    /// from who is signed in.
     async fn account_scope(&self, account: AccountId) -> Result<AccountScope>;
 
     /// Where mail for exactly this address goes.
@@ -287,8 +301,36 @@ pub trait Store: CrossTenant {
     /// mailbox `Addresses`.
     async fn create_account(&self, tenant: TenantId) -> Result<Account>;
 
+    /// Create the account of a shared mailbox: it has no identity.
+    async fn create_shared_account(&self, tenant: TenantId) -> Result<Account>;
+
     /// An account.
     async fn account(&self, scope: AccountScope) -> Result<Account>;
+
+    /// Every scope record of a device of the account's identity, as JSON, by number.
+    async fn device_scopes(&self, scope: AccountScope, device: &str) -> Result<Vec<String>>;
+
+    /// Keep a verified scope record, numbered above every one held
+    /// ([`Error::RecipientsChanged`] otherwise), and advance the key revision, so that
+    /// mail being sealed meanwhile is sealed again.
+    async fn add_device_scope(
+        &self,
+        scope: AccountScope,
+        device: &str,
+        n: u32,
+        record: &str,
+    ) -> Result<()>;
+
+    /// The history grants given to a device of the account's identity, oldest first.
+    async fn history_grants(&self, scope: AccountScope, device: &str) -> Result<Vec<String>>;
+
+    /// Keep a verified history grant.
+    async fn add_history_grant(
+        &self,
+        scope: AccountScope,
+        device: &str,
+        record: &str,
+    ) -> Result<()>;
 
     /// Give an account a delivery address and create the address's mailbox. An address
     /// has one owner across all tenants. `binding` is kept with it; adding an address

@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 use crate::auth::{AuthInput, AuthReport, Authenticator, Disposition, disposition};
 use crate::build;
 use crate::directory::{Directory, DirectoryError, Recipients};
+use crate::grants::Grants;
 use crate::headers::{self, Refused};
 use crate::smtp::{Backend, Envelope, RecipientCheck, Reply};
 
@@ -65,6 +66,8 @@ pub struct MailService {
     directory: Arc<Directory>,
     auth: Arc<dyn Authenticator>,
     config: MailConfig,
+    /// The grant logs; without them mail to a shared mailbox waits.
+    shared: Option<Arc<Grants>>,
 }
 
 /// A message the server itself files into one account's mailbox: the Sent copy of a
@@ -212,6 +215,7 @@ fn prepare(raw: Zeroizing<Vec<u8>>, copy: Copy) -> Result<Prepared, Reply> {
     let (summary, summary_wraps) = part(sealed_summary);
     Ok(Prepared {
         message: NewMessage {
+            ring: copy.recipients.ring,
             account: copy.account,
             received_at: copy.received_at,
             size: raw.len() as u64,
@@ -249,6 +253,26 @@ impl MailService {
             directory,
             auth,
             config,
+            shared: None,
+        }
+    }
+
+    /// Also deliver to shared mailboxes, whose keys `grants` verifies.
+    #[must_use]
+    pub fn with_shared(mut self, grants: Option<Arc<Grants>>) -> Self {
+        self.shared = grants;
+        self
+    }
+
+    /// The keys to seal an account's mail to now: a person's own, or the one inbound
+    /// key of a shared mailbox's ring.
+    async fn recipients_for(&self, scope: AccountScope) -> Result<Recipients, DirectoryError> {
+        if !self.store.account(scope).await?.shared {
+            return self.directory.recipients(scope).await;
+        }
+        match &self.shared {
+            Some(grants) => grants.ring_recipient(scope).await,
+            None => Err(DirectoryError::NoRecipient),
         }
     }
 
@@ -292,11 +316,12 @@ impl MailService {
             }))
     }
 
-    /// Whether the account may send as this address: it is one the server gave to this
-    /// account (or such an address with a `+tag`). Returns the address's route.
+    /// Whether the address is the account's: one the server gave to it (or such an
+    /// address with a `+tag`). Returns the address's route.
     ///
-    /// This is the one place that decides who may send as what. Shared mailboxes and
-    /// send-as will replace the ownership test with a Kith grant check.
+    /// An account sends as its own addresses. Anyone else, and every member of a shared
+    /// mailbox, also needs a grant on the address's `Identity` node, which the
+    /// submission checks.
     pub async fn may_send_as(
         &self,
         scope: AccountScope,
@@ -329,8 +354,7 @@ impl MailService {
         let mut mailbox_ids = vec![role];
         mailbox_ids.extend(filing.address_mailbox.filter(|m| *m != role));
         let recipients = self
-            .directory
-            .recipients(scope)
+            .recipients_for(scope)
             .await
             .map_err(|e| keys_failed(scope.account, &e))?;
         let received_at = now_millis().ok_or_else(unavailable)?;
@@ -529,8 +553,7 @@ impl MailService {
         for target in &targets {
             // Verified now, whatever RCPT found.
             let recipients = self
-                .directory
-                .recipients(target.scope())
+                .recipients_for(target.scope())
                 .await
                 .map_err(|e| keys_failed(target.account, &e))?;
             used.push(recipients.clone());
@@ -654,14 +677,12 @@ impl Backend for MailService {
                 );
                 return Ok(RecipientCheck::Refused(no_key()));
             }
-            Ok::<_, openworkplace_store::Error>(
-                match self.directory.recipients(route.scope()).await {
-                    Ok(_) => RecipientCheck::Accepted {
-                        group: route.tenant.0,
-                    },
-                    Err(e) => RecipientCheck::Refused(keys_failed(route.account, &e)),
+            Ok::<_, openworkplace_store::Error>(match self.recipients_for(route.scope()).await {
+                Ok(_) => RecipientCheck::Accepted {
+                    group: route.tenant.0,
                 },
-            )
+                Err(e) => RecipientCheck::Refused(keys_failed(route.account, &e)),
+            })
         };
         checked
             .await

@@ -17,7 +17,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use openworkplace_types::mail::Verdict;
 use openworkplace_types::meta::{
-    Account, AuthVerdicts, Mailbox, MessageRecord, ObjectWrap, RawObject, Role, SealedPart,
+    Account, AuthVerdicts, Mailbox, MessageRecord, ObjectWrap, RawObject, RingEpoch, Role,
+    SealedPart,
 };
 use openworkplace_types::vault::wrap::KeyId;
 use openworkplace_types::{
@@ -224,6 +225,16 @@ fn record(account: AccountId, row: &PgRow) -> Result<MessageRecord> {
             dkim: verdict(&text("dkim")?)?,
             dmarc: verdict(&text("dmarc")?)?,
         },
+        ring: match (
+            row.try_get::<Option<i64>, _>("lineage")?,
+            row.try_get::<Option<i64>, _>("epoch")?,
+        ) {
+            (Some(lineage), Some(epoch)) => Some(RingEpoch {
+                lineage: u32::try_from(lineage).map_err(|_| Error::Invalid("stored lineage"))?,
+                epoch: unsigned(epoch)?,
+            }),
+            _ => None,
+        },
         raw: RawObject {
             object_id: object_id(row.try_get("raw_object")?)?,
             blob_id: BlobId::from_bytes(&raw_blob).map_err(|_| Error::Invalid("stored blob id"))?,
@@ -329,6 +340,46 @@ impl PgStore {
         rows.iter().map(|row| record(scope.account, row)).collect()
     }
 
+    async fn new_account(&self, tenant: TenantId, shared: bool) -> Result<Account> {
+        let id = Uuid::now_v7();
+        let mut tx = self.begin(tenant).await?;
+        let tenant_no: i32 = sqlx::query_scalar("SELECT no FROM tenant WHERE id = $1")
+            .bind(Uuid::from_bytes(tenant.0))
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::NotFound("tenant"))?;
+        let account: i64 = sqlx::query_scalar(
+            "INSERT INTO account (tenant_no, id, kind) VALUES ($1, $2, $3) RETURNING no",
+        )
+        .bind(tenant_no)
+        .bind(id)
+        .bind(if shared { "shared" } else { "person" })
+        .fetch_one(&mut *tx)
+        .await?;
+        let keys = Keys {
+            tenant: tenant_no,
+            account,
+        };
+        let modseq = bump(&mut tx, keys).await?;
+        for (role, name) in [
+            (Some(Role::Inbox), "Inbox"),
+            (Some(Role::Junk), "Junk"),
+            (Some(Role::Trash), "Trash"),
+            (Some(Role::Sent), "Sent"),
+            (Some(Role::Drafts), "Drafts"),
+            (None, "Addresses"),
+        ] {
+            new_mailbox(&mut tx, keys, modseq, None, role, name, None).await?;
+        }
+        tx.commit().await?;
+        Ok(Account {
+            id: AccountId(id.into_bytes()),
+            tenant,
+            modseq: unsigned(modseq)?,
+            shared,
+        })
+    }
+
     pub(crate) async fn commit_one(
         tx: &mut PgConnection,
         keys: Keys,
@@ -337,13 +388,43 @@ impl PgStore {
     ) -> Result<EmailId> {
         // The keys must not have changed since the caller verified them, and the wraps
         // must be exactly for those, for each of the three objects.
-        let revision: Option<i64> = sqlx::query_scalar(
-            "SELECT revision FROM account_identity WHERE tenant_no = $1 AND account_no = $2",
-        )
-        .bind(keys.tenant)
-        .bind(keys.account)
-        .fetch_optional(&mut *tx)
-        .await?;
+        // A shared mailbox's ring must be as it was, with no new lineage due.
+        let revision: Option<i64> = match m.ring {
+            None => {
+                sqlx::query_scalar(
+                    "SELECT revision FROM account_identity \
+                     WHERE tenant_no = $1 AND account_no = $2",
+                )
+                .bind(keys.tenant)
+                .bind(keys.account)
+                .fetch_optional(&mut *tx)
+                .await?
+            }
+            Some(ring) => {
+                let row = sqlx::query(
+                    "SELECT r.revision, r.rekey_due, r.lineage, r.epoch FROM ring r \
+                     JOIN account a ON a.tenant_no = r.tenant_no AND a.no = r.account_no \
+                     WHERE r.tenant_no = $1 AND r.account_no = $2 AND a.kind = 'shared'",
+                )
+                .bind(keys.tenant)
+                .bind(keys.account)
+                .fetch_optional(&mut *tx)
+                .await?;
+                match row {
+                    None => None,
+                    Some(row) => {
+                        if row.try_get::<bool, _>("rekey_due")?
+                            || row.try_get::<i64, _>("lineage")? != i64::from(ring.lineage)
+                            || row.try_get::<i64, _>("epoch")? != signed(ring.epoch)?
+                            || m.recipients.len() != 1
+                        {
+                            return Err(Error::RecipientsChanged);
+                        }
+                        Some(row.try_get("revision")?)
+                    }
+                }
+            }
+        };
         let expected: BTreeSet<Vec<u8>> = m.recipients.iter().map(|k| k.0.to_vec()).collect();
         let Some(revision) = revision.filter(|_| !expected.is_empty()) else {
             return Err(Error::NoRecipientKey);
@@ -393,9 +474,9 @@ impl PgStore {
             let inserted = sqlx::query(
                 "INSERT INTO message (tenant_no, account_no, id, thread_id, received_at, size, \
                  keywords, delivered_to, spf, dkim, dmarc, raw_object, raw_blob, raw_sealed_size, \
-                 summary_object, summary, doc_object, doc, modseq) \
+                 summary_object, summary, doc_object, doc, modseq, lineage, epoch) \
                  VALUES ($1, $2, $3, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-                 $16, $17, $18) ON CONFLICT (tenant_no, account_no, id) DO NOTHING",
+                 $16, $17, $18, $19, $20) ON CONFLICT (tenant_no, account_no, id) DO NOTHING",
             )
             .bind(keys.tenant)
             .bind(keys.account)
@@ -415,6 +496,8 @@ impl PgStore {
             .bind(m.document.object_id.0.as_slice())
             .bind(m.document.sealed.as_slice())
             .bind(modseq)
+            .bind(m.ring.map(|r| i64::from(r.lineage)))
+            .bind(m.ring.map(|r| signed(r.epoch)).transpose()?)
             .execute(&mut *tx)
             .await?;
             if inserted.rows_affected() == 1 {
@@ -588,56 +671,123 @@ impl CrossTenant for PgStore {
 #[async_trait]
 impl Store for PgStore {
     async fn create_account(&self, tenant: TenantId) -> Result<Account> {
-        let id = Uuid::now_v7();
-        let mut tx = self.begin(tenant).await?;
-        let tenant_no: i32 = sqlx::query_scalar("SELECT no FROM tenant WHERE id = $1")
-            .bind(Uuid::from_bytes(tenant.0))
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(Error::NotFound("tenant"))?;
-        let account: i64 =
-            sqlx::query_scalar("INSERT INTO account (tenant_no, id) VALUES ($1, $2) RETURNING no")
-                .bind(tenant_no)
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
-        let keys = Keys {
-            tenant: tenant_no,
-            account,
-        };
-        let modseq = bump(&mut tx, keys).await?;
-        for (role, name) in [
-            (Some(Role::Inbox), "Inbox"),
-            (Some(Role::Junk), "Junk"),
-            (Some(Role::Trash), "Trash"),
-            (Some(Role::Sent), "Sent"),
-            (Some(Role::Drafts), "Drafts"),
-            (None, "Addresses"),
-        ] {
-            new_mailbox(&mut tx, keys, modseq, None, role, name, None).await?;
-        }
-        tx.commit().await?;
-        Ok(Account {
-            id: AccountId(id.into_bytes()),
-            tenant,
-            modseq: unsigned(modseq)?,
-        })
+        self.new_account(tenant, false).await
+    }
+
+    async fn create_shared_account(&self, tenant: TenantId) -> Result<Account> {
+        self.new_account(tenant, true).await
     }
 
     async fn account(&self, scope: AccountScope) -> Result<Account> {
         let (mut tx, keys) = self.open(scope).await?;
-        let modseq: i64 =
-            sqlx::query_scalar("SELECT modseq FROM account WHERE tenant_no = $1 AND no = $2")
-                .bind(keys.tenant)
-                .bind(keys.account)
-                .fetch_one(&mut *tx)
-                .await?;
+        let row = sqlx::query("SELECT modseq, kind FROM account WHERE tenant_no = $1 AND no = $2")
+            .bind(keys.tenant)
+            .bind(keys.account)
+            .fetch_one(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(Account {
             id: scope.account,
             tenant: scope.tenant,
-            modseq: unsigned(modseq)?,
+            modseq: unsigned(row.try_get("modseq")?)?,
+            shared: row.try_get::<&str, _>("kind")? == "shared",
         })
+    }
+
+    async fn device_scopes(&self, scope: AccountScope, device: &str) -> Result<Vec<String>> {
+        let (mut tx, keys) = self.open(scope).await?;
+        let records = sqlx::query_scalar(
+            "SELECT record FROM device_scope WHERE tenant_no = $1 AND account_no = $2 \
+             AND device = $3 ORDER BY n",
+        )
+        .bind(keys.tenant)
+        .bind(keys.account)
+        .bind(device)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(records)
+    }
+
+    async fn add_device_scope(
+        &self,
+        scope: AccountScope,
+        device: &str,
+        n: u32,
+        record: &str,
+    ) -> Result<()> {
+        let (mut tx, keys) = self.open(scope).await?;
+        let revision: i64 = sqlx::query_scalar(
+            "SELECT revision FROM account_identity WHERE tenant_no = $1 AND account_no = $2 \
+             FOR NO KEY UPDATE",
+        )
+        .bind(keys.tenant)
+        .bind(keys.account)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(Error::NotFound("identity"))?;
+        revise(&mut tx, keys, unsigned(revision)?).await?;
+        let top: Option<i64> = sqlx::query_scalar(
+            "SELECT max(n) FROM device_scope WHERE tenant_no = $1 AND account_no = $2 \
+             AND device = $3",
+        )
+        .bind(keys.tenant)
+        .bind(keys.account)
+        .bind(device)
+        .fetch_one(&mut *tx)
+        .await?;
+        if top.is_some_and(|top| i64::from(n) <= top) {
+            return Err(Error::RecipientsChanged);
+        }
+        sqlx::query(
+            "INSERT INTO device_scope (tenant_no, account_no, device, n, record) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(keys.tenant)
+        .bind(keys.account)
+        .bind(device)
+        .bind(i64::from(n))
+        .bind(record)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn history_grants(&self, scope: AccountScope, device: &str) -> Result<Vec<String>> {
+        let (mut tx, keys) = self.open(scope).await?;
+        let records = sqlx::query_scalar(
+            "SELECT record FROM history_grant WHERE tenant_no = $1 AND account_no = $2 \
+             AND device = $3 ORDER BY no",
+        )
+        .bind(keys.tenant)
+        .bind(keys.account)
+        .bind(device)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(records)
+    }
+
+    async fn add_history_grant(
+        &self,
+        scope: AccountScope,
+        device: &str,
+        record: &str,
+    ) -> Result<()> {
+        let (mut tx, keys) = self.open(scope).await?;
+        sqlx::query(
+            "INSERT INTO history_grant (tenant_no, account_no, device, record) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(keys.tenant)
+        .bind(keys.account)
+        .bind(device)
+        .bind(record)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn add_address(
@@ -1187,6 +1337,8 @@ impl Store for PgStore {
                         "mailbox" => ChangeKind::Mailbox,
                         "recipient-key" => ChangeKind::RecipientKey,
                         "submission" => ChangeKind::Submission,
+                        "share" => ChangeKind::Share,
+                        "ring" => ChangeKind::Ring,
                         _ => return Err(Error::Invalid("stored change")),
                     },
                     object: row.try_get("object")?,

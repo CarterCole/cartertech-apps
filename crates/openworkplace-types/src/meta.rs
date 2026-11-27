@@ -21,6 +21,10 @@ pub struct Account {
     pub tenant: TenantId,
     /// The change counter: one more for every write to the account.
     pub modseq: u64,
+    /// A shared mailbox: an account without an identity, whose mail is sealed to its
+    /// key ring (`docs/shared-mailboxes.md`).
+    #[serde(default)]
+    pub shared: bool,
 }
 
 impl Account {
@@ -31,6 +35,15 @@ impl Account {
             account: self.id,
         }
     }
+}
+
+/// The epoch of a shared mailbox's key ring that a message was sealed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RingEpoch {
+    /// The ring's lineage.
+    pub lineage: u32,
+    /// The epoch within it.
+    pub epoch: u64,
 }
 
 /// A mailbox's JMAP role.
@@ -176,4 +189,7 @@ pub struct MessageRecord {
     pub document: SealedPart,
     /// The account's change counter when it last changed.
     pub modseq: u64,
+    /// For a shared mailbox, the ring epoch it was sealed to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring: Option<RingEpoch>,
 }

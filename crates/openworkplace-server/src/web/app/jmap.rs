@@ -11,17 +11,19 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use data_encoding::BASE64URL_NOPAD;
+use kith_core::grants::{Subject, Target};
 use mail_parser::DateTime;
 use openworkplace_store::{BlobStore, Store};
 use openworkplace_types::meta::{Mailbox, MessageRecord, ObjectWrap, Role};
 use openworkplace_types::vault::wrap::KeyId;
-use openworkplace_types::{AccountId, BlobId, EmailId, MailboxId};
+use openworkplace_types::{AccountId, AccountScope, BlobId, EmailId, MailboxId};
 use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value, json};
 
+use super::accounts::{self, Seen};
 use super::session::{self, Bound, bound};
-use super::submission;
 use super::{App, MAX_BODY, Problem, same_origin, sha256};
+use super::{shared, submission};
 
 /// RFC 8620.
 const CORE: &str = "urn:ietf:params:jmap:core";
@@ -42,7 +44,7 @@ const MAX_QUERY: u32 = 100;
 /// The largest number JMAP allows, 2^53 - 1.
 const MAX_INT: i64 = (1 << 53) - 1;
 
-const MAILBOX_PROPERTIES: [&str; 12] = [
+const MAILBOX_PROPERTIES: [&str; 13] = [
     "id",
     "name",
     "parentId",
@@ -55,6 +57,7 @@ const MAILBOX_PROPERTIES: [&str; 12] = [
     "myRights",
     "isSubscribed",
     "deliveryAddress",
+    "shareWith",
 ];
 const EMAIL_PROPERTIES: [&str; 10] = [
     "id",
@@ -71,9 +74,43 @@ const EMAIL_PROPERTIES: [&str; 10] = [
 
 // ------------------------------------------------------------------ session
 
+/// The rights a Mailbox object names.
+const MAILBOX_RIGHTS: [&str; 9] = [
+    "mayReadItems",
+    "mayAddItems",
+    "mayRemoveItems",
+    "maySetSeen",
+    "maySetKeywords",
+    "mayCreateChild",
+    "mayRename",
+    "mayDelete",
+    "maySubmit",
+];
+/// Rights that change a mailbox.
+const WRITES: [&str; 7] = [
+    "mayAddItems",
+    "mayRemoveItems",
+    "maySetSeen",
+    "maySetKeywords",
+    "mayCreateChild",
+    "mayRename",
+    "mayDelete",
+];
+
+/// A `MailboxRights` object of qualified rights.
+fn mailbox_rights<'a>(held: impl Fn(&str) -> bool + 'a) -> Value {
+    MAILBOX_RIGHTS
+        .iter()
+        .map(|name| {
+            let right = format!("Mailbox.{name}");
+            ((*name).to_owned(), Value::Bool(held(&right)))
+        })
+        .collect::<Map<_, _>>()
+        .into()
+}
+
 /// The session resource, with its `state` (RFC 8620 section 2).
-async fn resource(app: &App, who: &Bound) -> Result<Value, Problem> {
-    let account = who.scope.account.to_string();
+async fn resource(app: &App, who: &Bound, seen: &[Seen]) -> Result<Value, Problem> {
     let address = session::address(app, who.scope).await?.unwrap_or_default();
     let origin = app.public.origin();
     let mut session = json!({
@@ -90,18 +127,8 @@ async fn resource(app: &App, who: &Bound) -> Result<Value, Problem> {
             },
             SEALED: {},
         },
-        "accounts": {
-            account.as_str(): {
-                "name": address,
-                "isPersonal": true,
-                "isReadOnly": true,
-                "accountCapabilities": {
-                    CORE: {},
-                    SEALED: {"deviceId": who.device},
-                },
-            },
-        },
-        "primaryAccounts": {SEALED: account},
+        "accounts": {},
+        "primaryAccounts": {},
         "username": address,
         "apiUrl": format!("{origin}/jmap/api"),
         "downloadUrl": format!("{origin}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?type={{type}}"),
@@ -111,8 +138,65 @@ async fn resource(app: &App, who: &Bound) -> Result<Value, Problem> {
             "{origin}/jmap/eventsource/?types={{types}}&closeafter={{closeafter}}&ping={{ping}}"
         ),
     });
+    for one in seen {
+        let id = one.scope.account.to_string();
+        let mut capabilities = Map::new();
+        capabilities.insert(CORE.into(), json!({}));
+        let mut writable = false;
+        if one.read {
+            let mut sealed = json!({"deviceId": who.device});
+            if let Some(node) = &one.node {
+                let rights = app
+                    .grants
+                    .rights(one.scope.tenant, &who.asking(), node)
+                    .await;
+                writable = WRITES
+                    .iter()
+                    .any(|w| rights.contains(&format!("Mailbox.{w}")));
+                if let Some(sealed) = sealed.as_object_mut() {
+                    sealed.insert("node".into(), json!(node));
+                    sealed.insert(
+                        "org".into(),
+                        json!(app.grants.org_of(one.scope.tenant).await?),
+                    );
+                    sealed.insert(
+                        "keysStatus".into(),
+                        shared::keys_status(app, one.scope, who).await?.into(),
+                    );
+                }
+            }
+            capabilities.insert(SEALED.into(), sealed);
+        }
+        let account = json!({
+            "name": if one.own {
+                address.clone()
+            } else {
+                session::address(app, one.scope).await?.unwrap_or_default()
+            },
+            "isPersonal": one.own,
+            "isReadOnly": !writable,
+            "accountCapabilities": capabilities,
+        });
+        if let Some(accounts) = session.get_mut("accounts").and_then(Value::as_object_mut) {
+            accounts.insert(id.clone(), account);
+        }
+        if one.own
+            && let Some(primary) = session
+                .get_mut("primaryAccounts")
+                .and_then(Value::as_object_mut)
+        {
+            primary.insert(SEALED.into(), id.into());
+        }
+    }
     if let Some(outbound) = &app.outbound {
-        submission::advertise(&mut session, &account, outbound);
+        for one in seen.iter().filter(|s| s.send) {
+            submission::advertise(
+                &mut session,
+                &one.scope.account.to_string(),
+                one.own,
+                outbound,
+            );
+        }
     }
     let state = BASE64URL_NOPAD.encode(&sha256(&[session.to_string().as_bytes()]));
     if let Some(object) = session.as_object_mut() {
@@ -124,7 +208,8 @@ async fn resource(app: &App, who: &Bound) -> Result<Value, Problem> {
 /// `GET /.well-known/jmap`.
 pub async fn session(State(app): State<App>, headers: HeaderMap) -> Result<Response, Problem> {
     let who = bound(&app, &headers).await?;
-    let mut response = Json(resource(&app, &who).await?).into_response();
+    let seen = accounts::all(&app, &who).await?;
+    let mut response = Json(resource(&app, &who, &seen).await?).into_response();
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache, no-store, must-revalidate"),
@@ -299,13 +384,14 @@ pub async fn api(
     if asked.calls.len() > MAX_CALLS {
         return Err(limit("maxCallsInRequest"));
     }
+    let seen = accounts::all(&app, &who).await?;
     let mut responses: Vec<(String, Value, String)> = Vec::new();
     let mut budget = MAX_REFERENCED;
     // What this request created, by creation id.
     let mut made = Map::new();
     for call in asked.calls {
         let result = match resolve(call.arguments, &responses, &mut budget) {
-            Ok(arguments) => invoke(&app, &who, &asked.using, &call.name, arguments).await,
+            Ok(arguments) => invoke(&app, &who, &seen, &asked.using, &call.name, arguments).await,
             Err(e) => Err(e),
         };
         if let Ok(response) = &result
@@ -322,7 +408,8 @@ pub async fn api(
             Err(e) => ("error".into(), e.to_json(), call.id),
         });
     }
-    let state = resource(&app, &who).await?;
+    let seen = accounts::all(&app, &who).await?;
+    let state = resource(&app, &who, &seen).await?;
     let mut response = json!({
         "methodResponses": responses,
         "sessionState": state.get("state"),
@@ -456,20 +543,22 @@ fn resolve(
     Ok(out)
 }
 
-/// The arguments of a method on an account: `accountId` is the session's, and nothing
-/// but `known` besides.
-pub(super) fn account_arguments(
-    who: &Bound,
+/// The arguments of a method on an account: `accountId` is one the session sees, and
+/// nothing but `known` besides.
+pub(super) fn account_arguments<'a>(
+    seen: &'a [Seen],
     arguments: &Map<String, Value>,
     known: &[&str],
-) -> Result<AccountId, MethodError> {
+) -> Result<&'a Seen, MethodError> {
     let account = arguments
         .get("accountId")
         .and_then(Value::as_str)
         .ok_or_else(|| MethodError::arguments("accountId is required"))?;
-    if account.parse().ok() != Some(who.scope.account) {
-        return Err(MethodError::new("accountNotFound"));
-    }
+    let account: Option<AccountId> = account.parse().ok();
+    let found = seen
+        .iter()
+        .find(|s| Some(s.scope.account) == account)
+        .ok_or_else(|| MethodError::new("accountNotFound"))?;
     if let Some(unknown) = arguments
         .keys()
         .find(|k| *k != "accountId" && !known.contains(&k.as_str()))
@@ -478,7 +567,43 @@ pub(super) fn account_arguments(
             "unknown argument {unknown}"
         )));
     }
-    Ok(who.scope.account)
+    Ok(found)
+}
+
+/// Whether the session may do `action` in a shared mailbox, asked of the grant log
+/// now; its own account needs no grant. A refusal says the account is unknown.
+async fn permit(app: &App, who: &Bound, seen: &Seen, action: &str) -> Result<(), MethodError> {
+    if !seen.read {
+        return Err(MethodError::new("accountNotSupportedByMethod"));
+    }
+    let Some(node) = &seen.node else {
+        return Ok(());
+    };
+    let target = Target::Node(node);
+    if app
+        .grants
+        .allows(seen.scope.tenant, &who.asking(), action, &target)
+        .await
+    {
+        Ok(())
+    } else {
+        Err(MethodError::new("accountNotFound"))
+    }
+}
+
+/// [`permit`] for one message of the mailbox.
+async fn permit_email(app: &App, who: &Bound, seen: &Seen, id: &str) -> bool {
+    let Some(node) = &seen.node else {
+        return seen.own;
+    };
+    let target = Target::Item {
+        kind: "Email",
+        id,
+        containers: std::slice::from_ref(node),
+    };
+    app.grants
+        .allows(seen.scope.tenant, &who.asking(), "Email.get", &target)
+        .await
 }
 
 /// An argument that may be left out or null.
@@ -529,6 +654,7 @@ pub(super) fn only(object: Value, wanted: &BTreeSet<&str>) -> Value {
 async fn invoke(
     app: &App,
     who: &Bound,
+    seen: &[Seen],
     using: &BTreeSet<String>,
     name: &str,
     arguments: Map<String, Value>,
@@ -544,16 +670,16 @@ async fn invoke(
     }
     match name {
         "Core/echo" => Ok(Value::Object(arguments)),
-        "Mailbox/get" => mailbox_get(app, who, &arguments).await,
-        "Email/query" => email_query(app, who, &arguments).await,
-        "Identity/get" => submission::identity_get(app, who, &arguments).await,
-        "EmailSubmission/get" => submission::get(app, who, &arguments).await,
-        "EmailSubmission/set" => submission::set(app, who, &arguments).await,
-        _ => email_get(app, who, &arguments).await,
+        "Mailbox/get" => mailbox_get(app, who, seen, &arguments).await,
+        "Email/query" => email_query(app, who, seen, &arguments).await,
+        "Identity/get" => submission::identity_get(app, who, seen, &arguments).await,
+        "EmailSubmission/get" => submission::get(app, who, seen, &arguments).await,
+        "EmailSubmission/set" => submission::set(app, who, seen, &arguments).await,
+        _ => email_get(app, who, seen, &arguments).await,
     }
 }
 
-fn mailbox(m: &Mailbox) -> Value {
+fn mailbox(m: &Mailbox, rights: &Value, share_with: &Value) -> Value {
     let order = match m.role {
         Some(Role::Inbox) => 1,
         Some(Role::Drafts) => 2,
@@ -573,35 +699,69 @@ fn mailbox(m: &Mailbox) -> Value {
         // Every message is a thread of its own so far.
         "totalThreads": m.total_emails,
         "unreadThreads": m.unread_emails,
-        "myRights": {
-            "mayReadItems": true, "mayAddItems": false, "mayRemoveItems": false,
-            "maySetSeen": false, "maySetKeywords": false, "mayCreateChild": false,
-            "mayRename": false, "mayDelete": false, "maySubmit": false,
-        },
+        "myRights": rights,
+        "shareWith": share_with,
         "isSubscribed": true,
         "deliveryAddress": m.delivery_address,
     })
 }
 
 /// The account's change counter, as a JMAP state.
-pub(super) async fn state(app: &App, who: &Bound) -> Result<String, MethodError> {
-    Ok(app.store.account(who.scope).await?.modseq.to_string())
+pub(super) async fn state(app: &App, scope: AccountScope) -> Result<String, MethodError> {
+    Ok(app.store.account(scope).await?.modseq.to_string())
+}
+
+/// What the session may do in the account's mailboxes, and, for who may share a shared
+/// one, who else may do what.
+async fn rights_in(app: &App, who: &Bound, seen: &Seen) -> Result<(Value, Value), MethodError> {
+    let Some(node) = &seen.node else {
+        let read = mailbox_rights(|r| r == "Mailbox.mayReadItems");
+        return Ok((read, Value::Null));
+    };
+    let held = app
+        .grants
+        .rights(seen.scope.tenant, &who.asking(), node)
+        .await;
+    let mine = mailbox_rights(|r| held.contains(r));
+    if !held.contains("Mailbox.mayShare") {
+        return Ok((mine, Value::Null));
+    }
+    let replica = app
+        .grants
+        .snapshot(seen.scope.tenant)
+        .await
+        .map_err(|e| MethodError::server(e.code()))?;
+    let others: Map<String, Value> = replica
+        .grants_on(node)
+        .filter_map(|g| match &g.subject {
+            Subject::Did { did } if *did != who.did => {
+                Some((did.clone(), mailbox_rights(|r| g.rights.contains(r))))
+            }
+            _ => None,
+        })
+        .collect();
+    Ok((mine, others.into()))
 }
 
 async fn mailbox_get(
     app: &App,
     who: &Bound,
+    seen: &[Seen],
     arguments: &Map<String, Value>,
 ) -> Result<Value, MethodError> {
-    let account = account_arguments(who, arguments, &["ids", "properties"])?;
+    let one = account_arguments(seen, arguments, &["ids", "properties"])?;
+    permit(app, who, one, "Mailbox.get").await?;
+    let account = one.scope.account;
     let wanted = properties(arguments, &MAILBOX_PROPERTIES)?;
     let ids = strings(arguments, "ids")?;
     if ids.as_ref().is_some_and(|ids| ids.len() > MAX_GET) {
         return Err(MethodError::new("requestTooLarge"));
     }
     // Read first: a change in between then shows as a newer state later.
-    let state = state(app, who).await?;
-    let all = app.store.mailboxes(who.scope).await?;
+    let state = state(app, one.scope).await?;
+    let all = app.store.mailboxes(one.scope).await?;
+    let (rights, share_with) = rights_in(app, who, one).await?;
+    let mailbox = |m: &Mailbox| mailbox(m, &rights, &share_with);
     let mut list = Vec::new();
     let mut not_found = Vec::new();
     match ids {
@@ -669,10 +829,11 @@ fn flag(arguments: &Map<String, Value>, name: &str) -> Result<bool, MethodError>
 async fn email_query(
     app: &App,
     who: &Bound,
+    seen: &[Seen],
     arguments: &Map<String, Value>,
 ) -> Result<Value, MethodError> {
-    let account = account_arguments(
-        who,
+    let one = account_arguments(
+        seen,
         arguments,
         &[
             "filter",
@@ -685,6 +846,8 @@ async fn email_query(
             "collapseThreads",
         ],
     )?;
+    permit(app, who, one, "Email.query").await?;
+    let account = one.scope.account;
     let mailbox = filter(arguments)?;
     sort(arguments)?;
     if optional(arguments, "anchor").is_some() {
@@ -709,7 +872,7 @@ async fn email_query(
         .map_or(MAX_QUERY, |l| l.min(MAX_QUERY));
     let page = app
         .store
-        .message_page(who.scope, mailbox, position, limit)
+        .message_page(one.scope, mailbox, position, limit)
         .await?;
     let mut response = json!({
         "accountId": account,
@@ -750,7 +913,7 @@ fn email(record: &MessageRecord, wraps: &[ObjectWrap]) -> Value {
             .collect::<Map<_, _>>()
             .into()
     };
-    json!({
+    let mut email = json!({
         "id": record.id,
         "blobId": record.raw.blob_id.to_string(),
         "threadId": record.thread_id,
@@ -775,51 +938,71 @@ fn email(record: &MessageRecord, wraps: &[ObjectWrap]) -> Value {
             },
             "wraps": wraps,
         },
-    })
+    });
+    // The inbound key the one wrap of each object is for.
+    if let (Some(ring), Some(sealed)) = (
+        record.ring,
+        email.get_mut("sealed").and_then(Value::as_object_mut),
+    ) {
+        sealed.insert("ring".into(), json!(ring));
+    }
+    email
 }
 
 async fn email_get(
     app: &App,
     who: &Bound,
+    seen: &[Seen],
     arguments: &Map<String, Value>,
 ) -> Result<Value, MethodError> {
-    let account = account_arguments(who, arguments, &["ids", "properties"])?;
+    let one = account_arguments(seen, arguments, &["ids", "properties"])?;
+    permit(app, who, one, "Mailbox.get").await?;
+    let account = one.scope.account;
     let wanted = properties(arguments, &EMAIL_PROPERTIES)?;
     // Without ids it would be every message of the account.
     let ids = strings(arguments, "ids")?.ok_or_else(|| MethodError::new("requestTooLarge"))?;
     if ids.len() > MAX_GET {
         return Err(MethodError::new("requestTooLarge"));
     }
-    let state = state(app, who).await?;
+    let state = state(app, one.scope).await?;
     let mut records = Vec::new();
     let mut not_found = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut asked = BTreeSet::new();
     for id in ids {
-        if !seen.insert(id.clone()) {
+        if !asked.insert(id.clone()) {
             continue;
         }
         let record = match id.parse::<EmailId>() {
-            Ok(id) => app.store.message(who.scope, id).await?,
+            Ok(id) => app.store.message(one.scope, id).await?,
             Err(_) => None,
         };
         match record {
-            Some(record) => records.push(record),
-            None => not_found.push(id),
+            Some(record) if permit_email(app, who, one, &id).await => records.push(record),
+            _ => not_found.push(id),
         }
     }
     let mut wraps: BTreeMap<_, Vec<ObjectWrap>> = BTreeMap::new();
     if wanted.contains("sealed") && !records.is_empty() {
-        let mine: Vec<KeyId> = app
-            .directory
-            .device_key_ids(who.scope, &who.device)
-            .await
-            .map_err(|e| MethodError::server(e.code()))?;
+        // A shared mailbox's objects have one wrap each, to its ring's inbound key,
+        // which a reader derives from a share. A person's have one per device key.
+        let mine: Option<Vec<KeyId>> = match one.node {
+            Some(_) => None,
+            None => Some(
+                app.directory
+                    .device_key_ids(one.scope, &who.device)
+                    .await
+                    .map_err(|e| MethodError::server(e.code()))?,
+            ),
+        };
         let objects: Vec<_> = records
             .iter()
             .flat_map(|r| [r.raw.object_id, r.summary.object_id, r.document.object_id])
             .collect();
-        for wrap in app.store.wraps(who.scope, &objects, None).await? {
-            if wrap.key_id().is_ok_and(|id| mine.contains(&id)) {
+        for wrap in app.store.wraps(one.scope, &objects, None).await? {
+            if wrap
+                .key_id()
+                .is_ok_and(|id| mine.as_ref().is_none_or(|mine| mine.contains(&id)))
+            {
                 wraps.entry(wrap.object_id).or_default().push(wrap);
             }
         }
@@ -852,18 +1035,24 @@ pub async fn download(
 ) -> Result<Response, Problem> {
     let who = bound(&app, &headers).await?;
     let missing = || Problem::not_found("no such blob");
-    if account.parse().ok() != Some(who.scope.account) {
-        return Err(missing());
-    }
+    let account: Option<AccountId> = account.parse().ok();
+    let seen = accounts::all(&app, &who).await?;
+    let one = seen
+        .iter()
+        .find(|s| s.read && Some(s.scope.account) == account)
+        .ok_or_else(missing)?;
     let blob: BlobId = blob.parse().map_err(|_| missing())?;
     let record = app
         .store
-        .message_by_blob(who.scope, blob)
+        .message_by_blob(one.scope, blob)
         .await?
         .ok_or_else(missing)?;
+    if !permit_email(&app, &who, one, &record.id.to_string()).await {
+        return Err(missing());
+    }
     let bytes = app
         .blobs
-        .get(who.scope.tenant, record.raw.object_id)
+        .get(one.scope.tenant, record.raw.object_id)
         .await?;
     if BlobId::of(&bytes).ok() != Some(blob) {
         return Err(Problem::internal("corrupt_blob"));

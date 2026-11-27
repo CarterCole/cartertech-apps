@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
+use openworkplace_mail::grants::Grants;
 use openworkplace_mail::mailauth::DnsAuthentication;
 use openworkplace_mail::{
     Authenticator, Directory, MailConfig, MailService, NoAuthentication, SmtpConfig, SmtpServer,
@@ -26,6 +27,9 @@ use crate::{identity, outbound};
 const CONNECTIONS: u32 = 20;
 /// The most objects one call to the sweeper's store takes.
 const SWEEP_BATCH: u64 = 1000;
+/// Between looks at the grant logs.
+#[cfg(feature = "embedded-hub")]
+const FOLLOW_INTERVAL: Duration = Duration::from_secs(5);
 /// Between looks at the certificate files for a change.
 const TLS_RELOAD_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -67,6 +71,26 @@ async fn sweeper(
         }
     };
     // Safe to cut off anywhere: a claimed object is picked up by the next sweep.
+    tokio::select! {
+        () = work => {}
+        () = stopped(stop) => {}
+    }
+}
+
+/// Follow every tenant's grant log, and check every shared mailbox for a new key
+/// being due.
+#[cfg(feature = "embedded-hub")]
+async fn follower(grants: Arc<Grants>, stop: watch::Receiver<bool>) {
+    let mut ticks = tokio::time::interval(FOLLOW_INTERVAL);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let work = async {
+        loop {
+            ticks.tick().await;
+            if let Err(e) = grants.tick().await {
+                tracing::error!(code = e.code(), "the grant logs were not followed");
+            }
+        }
+    };
     tokio::select! {
         () = work => {}
         () = stopped(stop) => {}
@@ -217,13 +241,25 @@ pub async fn run(env: &Env) -> Result<(), Error> {
             Arc::new(NoAuthentication)
         }
     };
+    // Shared mailboxes need the grant logs, which the embedded hub sequences.
+    #[cfg(feature = "embedded-hub")]
+    let grants = match &hub {
+        Some(hub) => Some(Arc::new(
+            Grants::new(hub.clone(), Arc::new(store.clone()), directory.clone())
+                .map_err(|e| Error::Hub(e.to_string()))?,
+        )),
+        None => None,
+    };
+    #[cfg(not(feature = "embedded-hub"))]
+    let grants: Option<Arc<Grants>> = None;
     let service = MailService::new(
         Arc::new(store.clone()),
         Arc::new(blobs.clone()),
         directory.clone(),
         auth,
         MailConfig::new(config.hostname.clone()),
-    );
+    )
+    .with_shared(grants.clone());
     let outbound = match config.outbound {
         Some(settings) => {
             if let Some(domain) = &config.web.trial {
@@ -236,14 +272,16 @@ pub async fn run(env: &Env) -> Result<(), Error> {
                 directory.clone(),
                 Arc::new(NoAuthentication),
                 MailConfig::new(config.hostname.clone()),
-            );
+            )
+            .with_shared(grants.clone());
             tracing::info!(mode = settings.config.mode.as_str(), "outbound mail");
-            Some(Arc::new(Outbound::new(
+            let outbound = Outbound::new(
                 store.clone(),
                 Arc::new(local),
                 settings.key,
                 settings.config,
-            )))
+            );
+            Some(Arc::new(outbound.with_shared(grants.clone())))
         }
         None => {
             tracing::warn!(
@@ -259,8 +297,14 @@ pub async fn run(env: &Env) -> Result<(), Error> {
 
     let health = Health::new(store.clone(), config.blob_dir.clone(), config.tls.is_some());
     #[cfg(feature = "embedded-hub")]
-    let (app, hub_sweeping) = match hub {
-        Some(hub) => {
+    let (app, hub_sweeping) = match hub.zip(grants.clone()) {
+        Some((hub, grants)) => {
+            let org_dir = config
+                .web
+                .hub_data
+                .as_ref()
+                .map(|data| data.join("org-keys"))
+                .unwrap_or_default();
             let sweeping = hub.clone();
             let app = web::app::App::new(
                 &config.web,
@@ -268,6 +312,7 @@ pub async fn run(env: &Env) -> Result<(), Error> {
                 store.clone(),
                 blobs.clone(),
                 directory.clone(),
+                web::app::SharedParts { grants, org_dir },
                 &config.hostname,
                 outbound.clone(),
             )?;
@@ -317,6 +362,8 @@ pub async fn run(env: &Env) -> Result<(), Error> {
         stop.clone(),
     ));
     let reloading = tokio::spawn(reloader(config.tls.clone(), hangups, stop.clone()));
+    #[cfg(feature = "embedded-hub")]
+    let following = grants.map(|grants| tokio::spawn(follower(grants, stop.clone())));
     let sending = outbound.map(|outbound| tokio::spawn(outbound.run(stopped(stop.clone()))));
     #[cfg(feature = "embedded-hub")]
     let hub_sweeping = hub_sweeping.map(|hub| tokio::spawn(hub.sweeper(stopped(stop.clone()))));
@@ -362,6 +409,12 @@ pub async fn run(env: &Env) -> Result<(), Error> {
         && sweeping.await.is_err()
     {
         tracing::error!("the hub sweeper failed");
+    }
+    #[cfg(feature = "embedded-hub")]
+    if let Some(following) = following
+        && following.await.is_err()
+    {
+        tracing::error!("the grant log follower failed");
     }
     if let Some(sending) = sending
         && sending.await.is_err()

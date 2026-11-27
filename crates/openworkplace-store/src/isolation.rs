@@ -10,11 +10,11 @@ use crate::{Error, PgStore, Result};
 static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// Every table of tenant data, and the privileges of the runtime role on it.
-const TABLES: [(&str, &str); 16] = [
+const TABLES: [(&str, &str); 25] = [
     ("tenant", "SELECT, INSERT (id)"),
     (
         "account",
-        "SELECT, INSERT (tenant_no, id), UPDATE (modseq, next_mailbox)",
+        "SELECT, INSERT (tenant_no, id, kind), UPDATE (modseq, next_mailbox)",
     ),
     ("mailbox", "SELECT, INSERT, UPDATE (modseq)"),
     ("address", "SELECT, INSERT, UPDATE (binding)"),
@@ -44,13 +44,25 @@ const TABLES: [(&str, &str); 16] = [
          updated_at)",
     ),
     ("dkim_key", "SELECT, INSERT"),
+    ("tenant_org", "SELECT, INSERT, UPDATE (recovery, binding)"),
+    ("tenant_admin", "SELECT, INSERT"),
+    ("grant_entry", "SELECT, INSERT"),
+    (
+        "ring",
+        "SELECT, INSERT, UPDATE (lineage, epoch, revision, rekey_due, reason)",
+    ),
+    ("ring_inbound", "SELECT, INSERT"),
+    ("ring_share", "SELECT, INSERT, DELETE"),
+    ("device_scope", "SELECT, INSERT"),
+    ("history_grant", "SELECT, INSERT"),
+    ("identity_node", "SELECT, INSERT"),
 ];
 
 /// The record of applied migrations, which the runtime role reads and nothing more.
 const HISTORY: &str = "_sqlx_migrations";
 
 /// The functions the runtime role calls.
-const FUNCTIONS: [&str; 9] = [
+const FUNCTIONS: [&str; 10] = [
     "openworkplace_tenant()",
     "openworkplace_tenant_no()",
     "openworkplace_account_tenant(uuid)",
@@ -60,6 +72,7 @@ const FUNCTIONS: [&str; 9] = [
     "openworkplace_identity_accounts(text)",
     "openworkplace_outbound_work(int)",
     "openworkplace_dkim_keys(text)",
+    "openworkplace_orgs()",
 ];
 
 /// A role name as an SQL identifier.

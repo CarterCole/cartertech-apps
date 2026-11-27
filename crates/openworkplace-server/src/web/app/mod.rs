@@ -3,13 +3,17 @@
 //! session cookie, and every route that gives out mail asks for a session bound to a
 //! device that is active in the account's key log.
 
+mod accounts;
 mod auth;
 mod hub;
 mod jmap;
+pub mod orgs;
 mod sample;
 mod session;
+pub mod shared;
 mod submission;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::Router;
@@ -17,7 +21,8 @@ use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, get, post, put};
+use openworkplace_mail::grants::Grants;
 use openworkplace_mail::{Directory, DirectoryError, MailConfig, MailService, NoAuthentication};
 use openworkplace_outbound::Outbound;
 use openworkplace_store::{DirBlobStore, PgStore};
@@ -36,6 +41,14 @@ const MAX_BODY: usize = 1 << 20;
 #[derive(Clone)]
 pub struct App(Arc<Inner>);
 
+/// What shared mailboxes need.
+pub struct SharedParts {
+    /// Rights, from each tenant's grant log.
+    pub grants: Arc<Grants>,
+    /// Where the keys of the orgs the server holds are.
+    pub org_dir: PathBuf,
+}
+
 pub struct Inner {
     public: PublicUrl,
     /// In trial mode, the domain of new addresses.
@@ -44,6 +57,12 @@ pub struct Inner {
     store: PgStore,
     blobs: DirBlobStore,
     directory: Arc<Directory>,
+    /// Rights, from each tenant's grant log.
+    grants: Arc<Grants>,
+    /// Where the keys of the orgs the server holds are.
+    org_dir: PathBuf,
+    /// Limits on changes to sharing.
+    limits: shared::Limits,
     /// The ingest path of the trial's sample message.
     samples: MailService,
     /// Outbound mail; none, no submission is offered.
@@ -62,15 +81,19 @@ impl std::ops::Deref for App {
 }
 
 impl App {
+    // Each is one part of the server, made once, in `serve`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: &WebConfig,
         hub: Arc<EmbeddedHub>,
         store: PgStore,
         blobs: DirBlobStore,
         directory: Arc<Directory>,
+        sharing: SharedParts,
         hostname: &str,
         outbound: Option<Arc<Outbound>>,
     ) -> Result<Self, Error> {
+        let SharedParts { grants, org_dir } = sharing;
         // The sample is made here, so there is no sender to authenticate over DNS.
         let samples = MailService::new(
             Arc::new(store.clone()),
@@ -78,7 +101,8 @@ impl App {
             directory.clone(),
             Arc::new(NoAuthentication),
             MailConfig::new(hostname),
-        );
+        )
+        .with_shared(Some(grants.clone()));
         Ok(App(Arc::new(Inner {
             public: config.public.clone(),
             trial: config.trial.clone(),
@@ -86,6 +110,9 @@ impl App {
             store,
             blobs,
             directory,
+            grants,
+            org_dir,
+            limits: shared::Limits::default(),
             samples,
             outbound,
             uploads: tokio::sync::Semaphore::new(submission::MAX_CONCURRENT_UPLOADS),
@@ -113,6 +140,21 @@ impl App {
                 get(session::receive_keys).post(session::add_receive_keys),
             )
             .route("/api/trial/sample", post(sample::deliver))
+            .route("/api/org", get(shared::org_get).post(shared::org_create))
+            .route("/api/shared", post(shared::create))
+            .route("/api/shared/{account}/state", get(shared::state))
+            .route("/api/shared/{account}/ring", post(shared::ring))
+            .route("/api/shared/{account}/members", post(shared::members))
+            .route("/api/shared/{account}/rekey", post(shared::rekey))
+            .route("/api/shared/{account}/managers", post(shared::add_manager))
+            .route("/api/directory", get(shared::directory))
+            .route("/api/shares", get(shared::shares).post(shared::add_shares))
+            .route("/api/shares/pending", get(shared::pending))
+            .route("/api/shares/{n}/reject", post(shared::reject))
+            .route("/api/identities", post(shared::identities))
+            .route("/api/grants", post(shared::grants))
+            .route("/api/device-scopes", put(shared::device_scopes))
+            .route("/api/grant-log/{org}", get(shared::grant_log))
             .route("/.well-known/jmap", get(jmap::session))
             .route("/jmap/api", post(jmap::api))
             .route("/jmap/upload/{account}/", post(submission::upload))
@@ -234,6 +276,11 @@ impl From<DirectoryError> for Problem {
     fn from(e: DirectoryError) -> Self {
         match e {
             DirectoryError::Refused(why) => Problem::new(StatusCode::BAD_REQUEST, "refused", why),
+            DirectoryError::RekeyDue => Problem::new(
+                StatusCode::CONFLICT,
+                "rekey_required",
+                "the shared mailbox needs a new key first",
+            ),
             DirectoryError::Stale => Problem::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "stale_key_log",

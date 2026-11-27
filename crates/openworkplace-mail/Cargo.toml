@@ -14,7 +14,9 @@ mail-auth = ["dep:mail-auth"]
 [dependencies]
 openworkplace-types.workspace = true
 openworkplace-store.workspace = true
-kith-core.workspace = true
+# With Cedar, for grant decisions (grants/decide.rs).
+kith-core = { workspace = true, features = ["authz"] }
+data-encoding = "2"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
@@ -31,7 +33,7 @@ serde_json.workspace = true
 zstd = "0.13"
 
 [dev-dependencies]
-data-encoding = "2"
+kith-hub.workspace = true
 rcgen.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres"] }

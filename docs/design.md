@@ -26,7 +26,7 @@ mailboxes through Kith grants, outbound mail).
 | `openworkplace-sanitizer` | HTML mail to a safe render tree; lists remote content, loads none | yes |
 | `openworkplace-dns` | record generator, ownership proof, setup check against a resolver trait | no (resolver), records yes |
 | `openworkplace-store` | Postgres rows, blob store (directory or S3), change log | no |
-| `openworkplace-mail` | SMTP receive and STARTTLS, parse, authenticate, verify recipient keys, seal, store | no |
+| `openworkplace-mail` | SMTP receive and STARTTLS, parse, authenticate, verify recipient keys, seal, store; follow grant logs and decide from them | no |
 | `openworkplace-outbound` | Submission checks, the queue's workers, SMTP client, MX, DKIM, bounces | no |
 | `openworkplace-server` | the `openworkplace` binary: HTTP API, SMTP listener, admin CLI | no |
 | `openworkplace-web` | The web client (Leptos): sign in, add the browser as a device, read and send mail | yes |
@@ -362,9 +362,10 @@ mail, and with the key signs for every hosted domain.
 
 ### Envelope
 
-`MailService::may_send_as(account, address)` is the one decision on who may send as what:
-the account's own delivery addresses, with `+tag`. Shared mailboxes and send-as replace
-its ownership test with a grant check. `From` is parsed strictly (one plain mailbox, so no
+`MailService::may_send_as(account, address)` says whether an address (with any `+tag`) is
+the account's own, which is all a person needs to send from their own account. Anyone
+else, a member of a shared mailbox included, also needs a grant on the address's
+`Identity` node ([Shared mailboxes](#shared-mailboxes-and-send-as)). `From` is parsed strictly (one plain mailbox, so no
 receiver can read another author); `MAIL FROM` is the author (D9, personal stream);
 `Bcc` and server-only fields are removed; recipients are checked addresses, so nothing a
 client sends can add to a command line or header. Limits: 36 MiB (D24), 100 recipients per
@@ -424,6 +425,66 @@ crosses tenants because trial accounts, each a tenant, share one domain.
   authentication-rejection handling.
 - The Sent copy's thread is its own; local recipients see authentication results `none`.
 
+## Shared mailboxes and send-as
+
+Steps 1 to 6 and 8 of [shared-mailboxes.md](shared-mailboxes.md#12-build-order), on the
+server; the API is in [web-api.md](web-api.md#shared-mailboxes-and-send-as).
+
+| Where | What |
+|---|---|
+| `openworkplace-types::shared` | node ids and the signed inbound-key record (wasm32) |
+| migration `0006_shared.sql`, `openworkplace-store` | the org, the stored grant log, rings, inbound records, sealed shares, device scopes, history grants; all under row-level security |
+| `openworkplace-mail::grants` | the follower, the decision (Kith's two Cedar engines), checks of every change, rekey detection, the key mail is sealed to |
+| `openworkplace-mail` | ingest seals a shared mailbox's mail once, to the ring's inbound key; a person's mail is not sealed to a device limited by a scope |
+| `openworkplace-outbound` | `submit_as`; permission checked again before each delivery attempt |
+| `openworkplace-server` | the routes, JMAP with several accounts, trial org custody, `org` commands |
+
+### The log
+
+One replica per tenant org, looked at every 5 s, before a decision if older, and after
+each write. Nothing is decided when the newest heartbeat is over 120 s old, when an entry
+is skipped, or when the hub's log is shorter than or forks from the entries stored here;
+after a restart those are replayed first. A fork or skip stays until the process is
+restarted (and the stored log is looked into); a shorter log is followed again once the
+hub's reaches the stored one.
+
+**Replay and today's settings.** Kith replays a log with the key states each entry cites,
+but judges set memberships, submitters and administrators as they are now, which could
+skip old operations. This server depends on none: the replicas get an empty directory and
+no submitter, and set subjects and submitters are refused before sequencing.
+`openworkplace-mail/tests/grants.rs` revokes the actor's device, rotates the org's manage
+key and restarts, and every operation stays. Anything later that grants to sets, lists a
+submitter or uses Kith's administrator role must first make Kith record those at each
+position.
+
+### Where this differs from the design
+
+| Design | Built | Why |
+|---|---|---|
+| Rows stored as pending, then activated | The request is checked, sequenced, then stored in one transaction; sent again it completes | The operations are idempotent, and a ring behind the log defers mail |
+| Org signs the first admin's grant on `Account::"shared"` (section 4) | No grant on the container; `tenant_admin` lists who may ask the org to sign, bound with the binding key | The later decision: admins hold rights only over mailboxes they are added to |
+| Browser signs the creator's manager grant (6.1) | The org signs it when the mailbox is made | The creator holds no right to sign it with |
+| Person container owned by the person, identity created by the org (6.6) | The org makes the container; the person signs the `Identity` node into it | In Kith the org is not the owner under an owned node, so it cannot create there; this keeps its key out of personal identities |
+
+### Not built, and limits
+
+- **Admin-held org keys** (step 9): the choice is a recorded setting with no effect.
+- **Cross-tenant restriction** (step 9): grants to people of other tenants are always
+  allowed. External hubs and chartered tenants (G7) are not followed.
+- The web screens (step 7).
+- The database alone is trusted for which devices hold a ring's keys: someone who writes
+  to it can hide a *device* revocation from rekey detection by deleting its share rows (a
+  revoked *grant* is in the signed log and cannot be hidden), or drop a device scope
+  across a restart.
+- A device with no history grant on record counts as holding all history.
+- The hub rereads a whole log for each heartbeat, replicas are rebuilt at start, and
+  every ring is checked each round: fine for a trial, not for large logs.
+- A delegate's uploads share the owner's upload quota. A bounce for a shared mailbox
+  that waits for a new key is given up after a day, like any bounce that cannot be filed.
+- Admins find people by address (`GET /api/directory`), in any tenant, rate limited.
+- Shared addresses outside trial mode: only on the domain of the administrator's own
+  address; there is no domain verification.
+
 ## Known gaps in the first slice
 
 - **Recipient keys** (see "Recipient keys"): revoking a device stops new wraps but does not
@@ -431,7 +492,8 @@ crosses tenants because trial accounts, each a tenant, share one domain.
   administrator imports records (devices cannot upload them, and the Kith CLI cannot make
   them); one hub, no witnesses, and logs are fetched only when mail or a command needs
   them. The binding key cannot be rotated.
-- **Grants, hub charters and DPoP** are not enforced by the server yet.
+- **Hub charters and DPoP** are not enforced by the server yet; grants are
+  ([Shared mailboxes](#shared-mailboxes-and-send-as)).
 - **No spam filtering.** The Docker image has no health check yet (the
   image has no shell, and the server needs a `healthcheck` command).
 - **SMTP abuse.** Enough addresses can still fill the connections or message slots: four
@@ -451,8 +513,10 @@ crosses tenants because trial accounts, each a tenant, share one domain.
 M1a is done: `scripts/smoke.sh` passes, and the Docker image receives and reads mail.
 
 The server side of outbound mail (see "Outbound mail") is built and tested against a fake
-SMTP server on loopback; it has not delivered to a real one. Shared mailboxes (the rest of
-M1c) are not built.
+SMTP server on loopback; it has not delivered to a real one.
+
+Shared mailboxes and send-as (the rest of M1c) are built on the server and tested over
+HTTP and SMTP with native clients; the web client has no screen for them.
 
 M1b is done: `scripts/web-smoke.mjs` passes against the server run from source. It last
 passed against the Compose stack's Docker image (`WEB_SMOKE_URL=http://localhost:8080

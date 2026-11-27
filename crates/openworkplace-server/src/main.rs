@@ -15,6 +15,7 @@
 
 mod admin;
 mod config;
+mod custody;
 mod device;
 mod dns;
 mod error;
@@ -121,6 +122,9 @@ enum Command {
     /// Accounts.
     #[command(subcommand)]
     Account(AccountCommand),
+    /// A tenant's organisation: who administers sharing, and who holds its keys.
+    #[command(subcommand)]
+    Org(OrgCommand),
     /// Delivery addresses.
     #[command(subcommand)]
     Address(AddressCommand),
@@ -154,6 +158,38 @@ enum Command {
 enum TenantCommand {
     /// Create a tenant and print its id.
     Create,
+}
+
+#[derive(Subcommand)]
+enum OrgCommand {
+    /// List an account's identity as an administrator of its tenant. It may set up
+    /// shared mailboxes and have the organisation sign their managers; it reads nothing
+    /// by that.
+    Admin {
+        /// The account.
+        #[arg(long)]
+        account: AccountId,
+    },
+    /// Show a tenant's organisation, its custody and its recovery choice.
+    Show {
+        /// The tenant.
+        #[arg(long)]
+        tenant: TenantId,
+    },
+    /// Choose who will hold the organisation keys once administrators can: admins_only
+    /// (company admins only) or cartertech_share (CarterTech also keeps a recovery
+    /// share). Without --accept-warning it prints the warning and changes nothing.
+    Recovery {
+        /// The tenant.
+        #[arg(long)]
+        tenant: TenantId,
+        /// admins_only or cartertech_share.
+        #[arg(long)]
+        choice: String,
+        /// The warning of the choice was read and accepted.
+        #[arg(long)]
+        accept_warning: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -347,6 +383,17 @@ async fn run(command: Command, env: &Env) -> Result<ExitCode, Error> {
         Command::Account(AccountCommand::Create { tenant }) => {
             admin::create_account(env, tenant, &mut out).await?;
         }
+        Command::Org(OrgCommand::Admin { account }) => {
+            custody::add_admin(env, account, &mut out).await?;
+        }
+        Command::Org(OrgCommand::Show { tenant }) => {
+            custody::show(env, tenant, &mut out).await?;
+        }
+        Command::Org(OrgCommand::Recovery {
+            tenant,
+            choice,
+            accept_warning,
+        }) => custody::recovery(env, tenant, &choice, accept_warning, &mut out).await?,
         Command::Address(AddressCommand::Add {
             account,
             address,
@@ -440,6 +487,22 @@ mod tests {
             vec!["migrate"],
             vec!["serve"],
             vec!["tenant", "create"],
+            vec!["org", "admin", "--account", &account],
+            vec![
+                "org",
+                "show",
+                "--tenant",
+                "00000000000000000000000000000000",
+            ],
+            vec![
+                "org",
+                "recovery",
+                "--tenant",
+                "00000000000000000000000000000000",
+                "--choice",
+                "admins_only",
+                "--accept-warning",
+            ],
             vec!["device", "new", "key"],
             vec!["device", "add", "--account", &account, "record.json"],
             vec!["binding-key", "new", "file"],

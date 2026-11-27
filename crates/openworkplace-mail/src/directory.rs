@@ -26,11 +26,12 @@ use async_trait::async_trait;
 use hmac::{Hmac, Mac};
 use kith_core::kel::{Device, Event, KeyState, extends, verify_log};
 use kith_core::keys::VerifyOptions;
-use openworkplace_store::{Route, Store, StoredReceiveKey};
-use openworkplace_types::meta::Mailbox;
+use openworkplace_store::{OrgRow, Route, Store, StoredReceiveKey};
+use openworkplace_types::meta::{Mailbox, RingEpoch};
 use openworkplace_types::vault::rkey::{self, HighWater, ReceiveKey, Recipient};
+use openworkplace_types::vault::share::{Access, DeviceScope};
 use openworkplace_types::vault::wrap::{self, KeyId};
-use openworkplace_types::{AccountId, AccountScope, EmailAddress};
+use openworkplace_types::{AccountId, AccountScope, EmailAddress, TenantId};
 use sha2::Sha256;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
@@ -108,6 +109,9 @@ pub enum DirectoryError {
     /// A key log or record that was offered is not acceptable.
     #[error("{0}")]
     Refused(String),
+    /// A shared mailbox waits for a steward to start a new key lineage.
+    #[error("the shared mailbox needs a new key")]
+    RekeyDue,
     /// Storage failed.
     #[error(transparent)]
     Store(#[from] openworkplace_store::Error),
@@ -122,6 +126,7 @@ impl DirectoryError {
             DirectoryError::Stale => "stale_key_log",
             DirectoryError::NoRecipient => "no_recipient_key",
             DirectoryError::Refused(_) => "refused",
+            DirectoryError::RekeyDue => "rekey_required",
             DirectoryError::Store(e) => e.code(),
         }
     }
@@ -138,7 +143,9 @@ pub struct Recipients {
     pub keys: Vec<Recipient>,
     /// The stored key revision they were computed at.
     pub revision: u64,
-    fresh_until: Option<Instant>,
+    /// For a shared mailbox, the ring epoch of the one key.
+    pub ring: Option<RingEpoch>,
+    pub(crate) fresh_until: Option<Instant>,
 }
 
 impl Recipients {
@@ -181,12 +188,42 @@ struct Hub {
     max_age: Duration,
 }
 
+fn org_parts<'a>(tenant: &'a TenantId, row: [&'a str; 3]) -> [&'a [u8]; 5] {
+    let [did, custody, recovery] = row;
+    [
+        b"openworkplace org v1",
+        &tenant.0,
+        did.as_bytes(),
+        custody.as_bytes(),
+        recovery.as_bytes(),
+    ]
+}
+
+fn admin_parts<'a>(tenant: &'a TenantId, did: &'a str) -> [&'a [u8]; 3] {
+    [b"openworkplace tenant admin v1", &tenant.0, did.as_bytes()]
+}
+
+/// An identity with its verified key log and signed receive-key records.
+#[derive(Debug, Clone)]
+pub struct IdentityKeys {
+    /// An account bound to it, with its tenant.
+    pub scope: AccountScope,
+    /// The key log.
+    pub log: Vec<Event>,
+    /// Its state.
+    pub state: KeyState,
+    /// The receive-key records of that account.
+    pub records: Vec<ReceiveKey>,
+}
+
 /// The accounts' identities and receive keys.
 pub struct Directory {
     store: Arc<dyn Store>,
     binding: BindingKey,
     hub: Option<Hub>,
     seen: Mutex<HashMap<AccountId, Seen>>,
+    /// The highest scope record number accepted for each identity's device.
+    scopes: Mutex<HashMap<(String, String), u32>>,
 }
 
 /// Verify a log that claims to be `did`'s.
@@ -270,6 +307,7 @@ impl Directory {
             binding,
             hub: None,
             seen: Mutex::default(),
+            scopes: Mutex::default(),
         }
     }
 
@@ -360,6 +398,143 @@ impl Directory {
             self.binding
                 .check(&address_parts(address, &route.account), tag)
         })
+    }
+
+    /// The server's tag over a tenant's org: its identity, custody and recovery choice.
+    pub fn org_binding(
+        &self,
+        tenant: TenantId,
+        did: &str,
+        custody: &str,
+        recovery: &str,
+    ) -> Result<Vec<u8>, DirectoryError> {
+        self.binding
+            .tag(&org_parts(&tenant, [did, custody, recovery]))
+    }
+
+    /// Whether this server wrote the row.
+    pub fn is_own_org(&self, row: &OrgRow) -> bool {
+        self.binding.check(
+            &org_parts(&row.tenant, [&row.org_did, &row.custody, &row.recovery]),
+            &row.binding,
+        )
+    }
+
+    /// The server's tag that lists `did` as an administrator of a tenant.
+    pub fn admin_binding(&self, tenant: TenantId, did: &str) -> Result<Vec<u8>, DirectoryError> {
+        self.binding.tag(&admin_parts(&tenant, did))
+    }
+
+    /// Whether this server listed `did` so.
+    pub fn is_admin_binding(&self, tenant: TenantId, did: &str, tag: &[u8]) -> bool {
+        self.binding.check(&admin_parts(&tenant, did), tag)
+    }
+
+    /// The accounts whose binding to `did` verifies, oldest first.
+    pub async fn identity_scopes(&self, did: &str) -> Result<Vec<AccountScope>, DirectoryError> {
+        Ok(self
+            .store
+            .identity_accounts(did)
+            .await?
+            .iter()
+            .filter(|a| {
+                self.binding
+                    .check(&identity_parts(&a.scope.account, did), &a.binding)
+            })
+            .map(|a| a.scope)
+            .collect())
+    }
+
+    /// An account's identity, with its key log (confirmed by the hub, with one) and
+    /// records.
+    pub async fn identity_keys(&self, scope: AccountScope) -> Result<IdentityKeys, DirectoryError> {
+        let current = self.current(scope, self.hub.as_ref()).await?;
+        let records = self.records(scope).await?;
+        Ok(IdentityKeys {
+            scope,
+            log: current.log,
+            state: current.state,
+            records,
+        })
+    }
+
+    /// Which containers a device of `did`, whose key state is `state`, may reach (Kith
+    /// spec 6.3.4): everything without a scope record; what the newest record lists,
+    /// signed by the identity's manage policy; and nothing if that record does not
+    /// verify, has expired, or is older than one accepted before.
+    pub async fn device_access(
+        &self,
+        state: &KeyState,
+        device: &str,
+    ) -> Result<Access, DirectoryError> {
+        let nothing = || Ok(Access::Only(BTreeSet::new()));
+        let mut newest: Option<DeviceScope> = None;
+        for scope in self.identity_scopes(&state.did).await? {
+            for record in self.store.device_scopes(scope, device).await? {
+                let Ok(record) = serde_json::from_str::<DeviceScope>(&record) else {
+                    return nothing();
+                };
+                if newest.as_ref().is_none_or(|held| record.n > held.n) {
+                    newest = Some(record);
+                }
+            }
+        }
+        let key = (state.did.clone(), device.to_owned());
+        let mut high = self.scopes.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = high.get(&key).copied().unwrap_or(0);
+        let Some(record) = newest else {
+            return if seen == 0 {
+                Ok(Access::All)
+            } else {
+                nothing()
+            };
+        };
+        // Temporary devices, whose scope another device signs, are not offered yet.
+        if record.n < seen || record.device != device || record.by.is_some() {
+            return nothing();
+        }
+        high.insert(key, record.n);
+        record
+            .access_at(state, unix_time()?, &Access::All)
+            .or_else(|_| nothing())
+    }
+
+    /// Keep a scope record of a device of the account's identity: the next number,
+    /// signed by the identity's manage policy.
+    pub async fn set_device_scope(
+        &self,
+        scope: AccountScope,
+        record: &DeviceScope,
+    ) -> Result<(), DirectoryError> {
+        self.refresh(scope).await?;
+        let current = self.current(scope, self.hub.as_ref()).await?;
+        if record.by.is_some() {
+            return Err(refused("temporary devices are not supported yet"));
+        }
+        record
+            .verify(&current.state, unix_time()?, &Access::All)
+            .map_err(|e| refused(e.to_string()))?;
+        let json = encode(record)?;
+        // Every account of the identity learns it, so that none seals to the device
+        // what it may no longer read.
+        for other in self.identity_scopes(&current.did).await? {
+            let held = self.store.device_scopes(other, &record.device).await?;
+            let top = held
+                .iter()
+                .filter_map(|r| serde_json::from_str::<DeviceScope>(r).ok())
+                .map(|r| r.n)
+                .max();
+            if top.is_some_and(|top| record.n <= top) {
+                if other == scope {
+                    return Err(refused("a scope record needs a higher number"));
+                }
+                continue;
+            }
+            self.store
+                .add_device_scope(other, &record.device, record.n, &json)
+                .await?;
+        }
+        Ok(())
     }
 
     /// The account this server bound to `did`: the oldest, if there are several. For a
@@ -656,18 +831,28 @@ impl Directory {
         let listed = rkey::recipients(&current.state, &records, &mut HighWater::default(), now)
             .map_err(untrusted)?;
         let mut unique = BTreeSet::new();
-        let keys: Vec<Recipient> = listed
-            .into_iter()
+        let mut keys: Vec<Recipient> = Vec::new();
+        for r in listed {
             // A signing device's `xkey` (number 0) is not a signed record.
-            .filter(|r| r.receive_only || r.n > 0)
-            .filter(|r| unique.insert(r.key))
-            .collect();
+            if !(r.receive_only || r.n > 0) {
+                continue;
+            }
+            // A person's own mail is in no container: a device limited to a list of
+            // containers gets no key to it.
+            if self.device_access(&current.state, &r.device).await? != Access::All {
+                continue;
+            }
+            if unique.insert(r.key) {
+                keys.push(r);
+            }
+        }
         if keys.is_empty() {
             return Err(DirectoryError::NoRecipient);
         }
         Ok(Recipients {
             keys,
             revision: current.revision,
+            ring: None,
             fresh_until: current.fresh_until,
         })
     }

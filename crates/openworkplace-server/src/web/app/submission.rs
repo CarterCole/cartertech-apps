@@ -12,10 +12,11 @@ use mail_parser::DateTime;
 use openworkplace_outbound::{
     MAX_RECIPIENTS, Outbound, SubmissionStatus, SubmitError, SubmitRequest,
 };
-use openworkplace_store::{DeliveryState, Store};
-use openworkplace_types::{IdentityId, ObjectId, SubmissionId};
+use openworkplace_store::DeliveryState;
+use openworkplace_types::{AccountId, IdentityId, ObjectId, SubmissionId};
 use serde_json::{Map, Value, json};
 
+use super::accounts::{self, Seen};
 use super::jmap::{
     MAX_GET, MethodError, SUBMISSION, account_arguments, only, optional, properties, state, strings,
 };
@@ -58,8 +59,8 @@ fn put(object: &mut Value, name: &str, value: impl Into<Value>) {
     }
 }
 
-/// Add submission to the session resource.
-pub fn advertise(session: &mut Value, account: &str, outbound: &Outbound) {
+/// Add submission from an account to the session resource.
+pub fn advertise(session: &mut Value, account: &str, primary_account: bool, outbound: &Outbound) {
     let config = outbound.config();
     if let Some(core) = session
         .get_mut("capabilities")
@@ -86,7 +87,7 @@ pub fn advertise(session: &mut Value, account: &str, outbound: &Outbound) {
             put(capabilities, SUBMISSION, submission);
         }
     }
-    if let Some(primary) = session.get_mut("primaryAccounts") {
+    if primary_account && let Some(primary) = session.get_mut("primaryAccounts") {
         put(primary, SUBMISSION, account);
     }
 }
@@ -110,9 +111,13 @@ pub async fn upload(
     same_origin(&headers, &app.public)?;
     let who = bound(&app, &headers).await?;
     let missing = || Problem::not_found("no such upload endpoint");
-    if account.parse().ok() != Some(who.scope.account) {
-        return Err(missing());
-    }
+    let account: Option<AccountId> = account.parse().ok();
+    let seen = accounts::all(&app, &who).await?;
+    let scope = seen
+        .iter()
+        .find(|s| s.send && Some(s.scope.account) == account)
+        .ok_or_else(missing)?
+        .scope;
     let outbound = app.outbound.as_ref().ok_or_else(missing)?;
     let media_type = headers
         .get(header::CONTENT_TYPE)
@@ -137,14 +142,14 @@ pub async fn upload(
     };
     let bytes = to_bytes(body, max).await.map_err(|_| too_large())?;
     let id = outbound
-        .upload(who.scope, &bytes, &media_type)
+        .upload(scope, &bytes, &media_type)
         .await
         .map_err(|e| match e {
             SubmitError::TooLarge(_) => too_large(),
             _ => Problem::internal("upload"),
         })?;
     let answer = json!({
-        "accountId": who.scope.account,
+        "accountId": scope.account,
         "blobId": upload_id(id),
         "type": media_type,
         "size": bytes.len(),
@@ -168,19 +173,27 @@ fn failed(e: &SubmitError) -> MethodError {
 pub async fn identity_get(
     app: &App,
     who: &Bound,
+    seen: &[Seen],
     arguments: &Map<String, Value>,
 ) -> Result<Value, MethodError> {
-    let account = account_arguments(who, arguments, &["ids", "properties"])?;
+    let one = account_arguments(seen, arguments, &["ids", "properties"])?;
+    let account = one.scope.account;
     let wanted = properties(arguments, &IDENTITY_PROPERTIES)?;
     let ids = strings(arguments, "ids")?;
     if ids.as_ref().is_some_and(|ids| ids.len() > MAX_GET) {
         return Err(MethodError::new("requestTooLarge"));
     }
-    let state = state(app, who).await?;
-    let all = offered(app)?
-        .identities(who.scope)
-        .await
-        .map_err(|e| failed(&e))?;
+    let state = state(app, one.scope).await?;
+    let outbound = offered(app)?;
+    // The identities this session may use: its own account's, or those granted to it.
+    let all = if one.own {
+        outbound.identities(one.scope).await
+    } else {
+        outbound
+            .delegated_identities(one.scope, &accounts::delegate(who))
+            .await
+    }
+    .map_err(|e| failed(&e))?;
     let object = |id: IdentityId, email: &str| {
         only(
             json!({
@@ -285,23 +298,29 @@ fn submission(s: &SubmissionStatus) -> Value {
 pub async fn get(
     app: &App,
     who: &Bound,
+    seen: &[Seen],
     arguments: &Map<String, Value>,
 ) -> Result<Value, MethodError> {
-    let account = account_arguments(who, arguments, &["ids", "properties"])?;
+    let one = account_arguments(seen, arguments, &["ids", "properties"])?;
+    let account = one.scope.account;
     let wanted = properties(arguments, &PROPERTIES)?;
     let ids = strings(arguments, "ids")?;
     if ids.as_ref().is_some_and(|ids| ids.len() > MAX_GET) {
         return Err(MethodError::new("requestTooLarge"));
     }
     let outbound = offered(app)?;
-    let state = state(app, who).await?;
+    let state = state(app, one.scope).await?;
     let parsed: Option<Vec<SubmissionId>> = ids
         .as_ref()
         .map(|ids| ids.iter().filter_map(|i| i.parse().ok()).collect());
-    let found = outbound
-        .submissions(who.scope, parsed.as_deref())
+    let mut found = outbound
+        .submissions(one.scope, parsed.as_deref())
         .await
         .map_err(|e| failed(&e))?;
+    // From another's account, one sees what one sent.
+    if !one.own {
+        found.retain(|s| s.record.actor.as_ref().is_some_and(|a| a.did == who.did));
+    }
     let not_found: BTreeSet<String> = ids
         .unwrap_or_default()
         .into_iter()
@@ -442,7 +461,7 @@ fn request(object: &Value) -> Result<SubmitRequest, Value> {
 }
 
 /// Cancel, the one change a client may make.
-async fn cancel(app: &App, who: &Bound, id: &str, patch: &Value) -> Result<(), Value> {
+async fn cancel(app: &App, who: &Bound, one: &Seen, id: &str, patch: &Value) -> Result<(), Value> {
     let outbound = app
         .outbound
         .as_deref()
@@ -458,7 +477,18 @@ async fn cancel(app: &App, who: &Bound, id: &str, patch: &Value) -> Result<(), V
     }
     let missing = || set_error("notFound", "no such submission");
     let id: SubmissionId = id.parse().map_err(|_| missing())?;
-    match outbound.cancel(who.scope, id).await {
+    if !one.own {
+        let theirs = outbound
+            .submissions(one.scope, Some(&[id]))
+            .await
+            .map_err(|_| set_error("serverFail", "try again later"))?
+            .iter()
+            .any(|s| s.record.actor.as_ref().is_some_and(|a| a.did == who.did));
+        if !theirs {
+            return Err(missing());
+        }
+    }
+    match outbound.cancel(one.scope, id).await {
         Ok(true) => Ok(()),
         Ok(false) => Err(set_error("cannotUnsend", "it is too late to cancel")),
         Err(openworkplace_store::Error::NotFound(_)) => Err(missing()),
@@ -472,10 +502,11 @@ async fn cancel(app: &App, who: &Bound, id: &str, patch: &Value) -> Result<(), V
 pub async fn set(
     app: &App,
     who: &Bound,
+    seen: &[Seen],
     arguments: &Map<String, Value>,
 ) -> Result<Value, MethodError> {
-    let account = account_arguments(
-        who,
+    let one = account_arguments(
+        seen,
         arguments,
         &[
             "ifInState",
@@ -486,7 +517,11 @@ pub async fn set(
             "onSuccessDestroyEmail",
         ],
     )?;
+    let account = one.scope.account;
     let outbound = offered(app)?;
+    if !one.send {
+        return Err(MethodError::new("accountNotSupportedByMethod"));
+    }
     // There is no `Email/set` yet to run them with.
     for name in ["onSuccessUpdateEmail", "onSuccessDestroyEmail"] {
         if optional(arguments, name).is_some() {
@@ -509,7 +544,7 @@ pub async fn set(
     if create.len() + update.len() + destroy.len() > MAX_SET {
         return Err(MethodError::new("requestTooLarge"));
     }
-    let old = state(app, who).await?;
+    let old = state(app, one.scope).await?;
     if let Some(expected) = optional(arguments, "ifInState")
         && expected.as_str() != Some(old.as_str())
     {
@@ -519,12 +554,16 @@ pub async fn set(
     let mut not_created = Map::new();
     for (key, value) in create {
         let sent = match request(&value) {
-            Ok(request) => outbound.submit(who.scope, &request).await.map_err(refusal),
+            Ok(request) if one.own => outbound.submit(one.scope, &request).await.map_err(refusal),
+            Ok(request) => outbound
+                .submit_as(one.scope, &request, &accounts::delegate(who))
+                .await
+                .map_err(refusal),
             Err(e) => Err(e),
         };
         match sent {
             Ok(sent) => {
-                let found = outbound.submissions(who.scope, Some(&[sent.id])).await;
+                let found = outbound.submissions(one.scope, Some(&[sent.id])).await;
                 let object = found
                     .ok()
                     .and_then(|f| f.first().map(submission))
@@ -542,7 +581,7 @@ pub async fn set(
     let mut updated = Map::new();
     let mut not_updated = Map::new();
     for (id, patch) in update {
-        match cancel(app, who, &id, &patch).await {
+        match cancel(app, who, one, &id, &patch).await {
             Ok(()) => {
                 updated.insert(id, Value::Null);
             }
@@ -558,7 +597,7 @@ pub async fn set(
             (id, e)
         })
         .collect();
-    let new = app.store.account(who.scope).await?.modseq.to_string();
+    let new = state(app, one.scope).await?;
     let or_null = |m: Map<String, Value>| (!m.is_empty()).then_some(m);
     Ok(json!({
         "accountId": account,

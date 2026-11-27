@@ -48,6 +48,20 @@ pub struct NewRecipient {
     pub domain: String,
 }
 
+/// Who submitted, when it was not the account itself: a delegate, or a member of a
+/// shared mailbox. What they may send is checked again before it leaves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Actor {
+    /// Their own account.
+    pub scope: AccountScope,
+    /// Their identity.
+    pub did: String,
+    /// The device they submitted with.
+    pub device: String,
+    /// Sent on behalf of the address's owner, naming the actor in `Sender`.
+    pub on_behalf: bool,
+}
+
 /// A message to queue, already sealed.
 #[derive(Debug, Clone)]
 pub struct NewSubmission {
@@ -69,6 +83,8 @@ pub struct NewSubmission {
     pub expires_in: Duration,
     /// At least one, no address twice.
     pub recipients: Vec<NewRecipient>,
+    /// Who submitted it, if not the account itself.
+    pub actor: Option<Actor>,
 }
 
 /// How many recipients an account may send to.
@@ -235,6 +251,8 @@ pub struct SubmissionRecord {
     pub dsn_blobs: Vec<BlobId>,
     /// By address.
     pub deliveries: Vec<DeliveryRecord>,
+    /// Who submitted it, if not the account itself.
+    pub actor: Option<Actor>,
 }
 
 /// Deliveries of one submission that one worker holds.
@@ -254,6 +272,8 @@ pub struct Batch {
     pub deliveries: Vec<DeliveryRecord>,
     /// What an outcome must name.
     pub lease: ObjectId,
+    /// Who submitted it, if not the account itself.
+    pub actor: Option<Actor>,
 }
 
 /// What follows an attempt.
@@ -473,6 +493,25 @@ fn delivery(row: &PgRow) -> Result<DeliveryRecord> {
     })
 }
 
+/// The actor columns of a submission row.
+fn actor(row: &PgRow) -> Result<Option<Actor>> {
+    let (Some(tenant), Some(account)) = (
+        row.try_get::<Option<Uuid>, _>("actor_tenant")?,
+        row.try_get::<Option<Uuid>, _>("actor_account")?,
+    ) else {
+        return Ok(None);
+    };
+    Ok(Some(Actor {
+        scope: AccountScope {
+            tenant: TenantId(tenant.into_bytes()),
+            account: AccountId(account.into_bytes()),
+        },
+        did: row.try_get("actor_did")?,
+        device: row.try_get("actor_device")?,
+        on_behalf: row.try_get("on_behalf")?,
+    }))
+}
+
 async fn deliveries_of(
     tx: &mut PgConnection,
     keys: Keys,
@@ -664,8 +703,9 @@ impl Outbox for PgStore {
         let email = Self::commit_one(&mut tx, keys, modseq, sent).await?;
         sqlx::query(
             "INSERT INTO submission (tenant_no, account_no, id, identity, email_id, mail_from, \
-             size, content, headers, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, \
-             clock_timestamp() + make_interval(secs => $10))",
+             size, content, headers, expires_at, actor_tenant, actor_account, actor_did, \
+             actor_device, on_behalf) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, \
+             clock_timestamp() + make_interval(secs => $10), $11, $12, $13, $14, $15)",
         )
         .bind(keys.tenant)
         .bind(keys.account)
@@ -677,6 +717,15 @@ impl Outbox for PgStore {
         .bind(s.content.as_slice())
         .bind(s.headers.as_slice())
         .bind(s.expires_in.as_secs_f64())
+        .bind(s.actor.as_ref().map(|a| Uuid::from_bytes(a.scope.tenant.0)))
+        .bind(
+            s.actor
+                .as_ref()
+                .map(|a| Uuid::from_bytes(a.scope.account.0)),
+        )
+        .bind(s.actor.as_ref().map(|a| a.did.as_str()))
+        .bind(s.actor.as_ref().map(|a| a.device.as_str()))
+        .bind(s.actor.as_ref().is_some_and(|a| a.on_behalf))
         .execute(&mut *tx)
         .await?;
         for r in &s.recipients {
@@ -709,7 +758,8 @@ impl Outbox for PgStore {
             "SELECT s.id, s.identity, s.email_id, m.thread_id, s.mail_from, \
              (extract(epoch FROM s.created_at) * 1000)::bigint AS created_ms, \
              s.content IS NOT NULL AS has_content, s.headers IS NOT NULL AS has_headers, \
-             s.dsn_blobs \
+             s.dsn_blobs, s.actor_tenant, s.actor_account, s.actor_did, s.actor_device, \
+             s.on_behalf \
              FROM submission s JOIN message m ON m.tenant_no = s.tenant_no \
                AND m.account_no = s.account_no AND m.id = s.email_id \
              WHERE s.tenant_no = $1 AND s.account_no = $2 \
@@ -740,6 +790,7 @@ impl Outbox for PgStore {
                     .map(|b| BlobId::from_bytes(b).map_err(|_| Error::Invalid("stored blob id")))
                     .collect::<Result<_>>()?,
                 deliveries: deliveries_of(&mut tx, keys, id).await?,
+                actor: actor(&row)?,
             });
         }
         tx.commit().await?;
@@ -921,8 +972,8 @@ impl Outbox for PgStore {
         .execute(&mut *tx)
         .await?;
         let row = sqlx::query(
-            "SELECT mail_from, content, \
-             (extract(epoch FROM created_at) * 1000)::bigint AS created_ms \
+            "SELECT mail_from, content, actor_tenant, actor_account, actor_did, actor_device, \
+             on_behalf, (extract(epoch FROM created_at) * 1000)::bigint AS created_ms \
              FROM submission WHERE tenant_no = $1 AND account_no = $2 AND id = $3",
         )
         .bind(keys.tenant)
@@ -946,6 +997,7 @@ impl Outbox for PgStore {
             created_at: row.try_get("created_ms")?,
             deliveries,
             lease: token,
+            actor: actor(&row)?,
         };
         tx.commit().await?;
         Ok(Some(batch))

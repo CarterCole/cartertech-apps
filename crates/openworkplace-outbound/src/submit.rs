@@ -4,9 +4,11 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use openworkplace_mail::grants::{Asking, Grants, Verdict};
 use openworkplace_mail::{Filing, MailService};
 use openworkplace_store::{
-    DeliveryRecord, NewRecipient, NewSubmission, Outbox, PgStore, Store, SubmissionRecord, Upload,
+    Actor, DeliveryRecord, NewRecipient, NewSubmission, Outbox, PgStore, Store, SubmissionRecord,
+    Upload,
 };
 use openworkplace_types::meta::Role;
 use openworkplace_types::{
@@ -23,8 +25,20 @@ const UPLOAD_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60 *
 /// Uploads held per account, as a multiple of the largest message.
 const UPLOAD_QUOTA: u64 = 3;
 
+/// Someone submitting from an account that is not their own: a delegate, or a member of
+/// a shared mailbox.
+#[derive(Debug, Clone)]
+pub struct Delegate {
+    /// Their own account.
+    pub account: AccountScope,
+    /// Their session, as verified.
+    pub asking: Asking,
+}
+
 /// Outbound mail: submissions and the queue's workers.
 pub struct Outbound {
+    /// The grant logs; without them nobody sends from another account.
+    pub(crate) grants: Option<Arc<Grants>>,
     pub(crate) store: PgStore,
     /// The ingest path, for local recipients, Sent copies and bounces.
     pub(crate) mail: Arc<MailService>,
@@ -191,12 +205,20 @@ impl Outbound {
         config: OutboundConfig,
     ) -> Self {
         Outbound {
+            grants: None,
             store,
             mail,
             key,
             config,
             wake: Notify::new(),
         }
+    }
+
+    /// Also let delegates and members of shared mailboxes send, as `grants` allows.
+    #[must_use]
+    pub fn with_shared(mut self, grants: Option<Arc<Grants>>) -> Self {
+        self.grants = grants;
+        self
     }
 
     /// The configuration.
@@ -252,6 +274,34 @@ impl Outbound {
         Ok(out)
     }
 
+    /// The addresses of another account that `who` may send as, or on behalf of.
+    pub async fn delegated_identities(
+        &self,
+        scope: AccountScope,
+        who: &Delegate,
+    ) -> Result<Vec<Identity>, SubmitError> {
+        let Some(grants) = &self.grants else {
+            return Ok(Vec::new());
+        };
+        let shared = self.store.account(scope).await?.shared;
+        let mut out = Vec::new();
+        for identity in self.identities(scope).await? {
+            let Ok(address) = identity.email.parse::<EmailAddress>() else {
+                continue;
+            };
+            for on_behalf in [false, true] {
+                let verdict = grants
+                    .may_send(scope, shared, &address, &who.asking, on_behalf)
+                    .await;
+                if verdict == Verdict::Allowed {
+                    out.push(identity);
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Accept an uploaded message: check it, file the sealed Sent copy and queue it, in
     /// one transaction that consumes the upload.
     pub async fn submit(
@@ -259,15 +309,77 @@ impl Outbound {
         scope: AccountScope,
         request: &SubmitRequest,
     ) -> Result<Submitted, SubmitError> {
-        let identity = MailboxId(request.identity.0);
-        if !self
-            .identities(scope)
-            .await?
-            .iter()
-            .any(|i| i.id == request.identity)
-        {
+        // A shared mailbox is nobody's own account.
+        if self.store.account(scope).await?.shared {
             return Err(SubmitError::UnknownIdentity);
         }
+        self.accept(scope, request, None).await
+    }
+
+    /// [`Outbound::submit`] from another account, by the grant on its identity. The
+    /// message, its Sent copy and its limits are that account's, and the permission is
+    /// checked again before it leaves.
+    pub async fn submit_as(
+        &self,
+        scope: AccountScope,
+        request: &SubmitRequest,
+        who: &Delegate,
+    ) -> Result<Submitted, SubmitError> {
+        self.accept(scope, request, Some(who)).await
+    }
+
+    /// Check what a delegate's message says of its author against their grant. Returns
+    /// whether it is sent on behalf of the address: then `Sender` names the delegate.
+    async fn delegated(
+        &self,
+        scope: AccountScope,
+        address: &str,
+        checked: &message::Checked,
+        who: &Delegate,
+    ) -> Result<bool, SubmitError> {
+        let grants = self.grants.as_ref().ok_or(SubmitError::UnknownIdentity)?;
+        let address: EmailAddress = address.parse().map_err(|_| SubmitError::UnknownIdentity)?;
+        let sender = checked
+            .sender
+            .as_ref()
+            .filter(|s| s.address != checked.from.address);
+        if let Some(sender) = sender
+            && self
+                .mail
+                .may_send_as(who.account, &sender.address)
+                .await?
+                .is_none()
+        {
+            return Err(SubmitError::ForbiddenFrom);
+        }
+        let on_behalf = sender.is_some();
+        let shared = self.store.account(scope).await?.shared;
+        match grants
+            .may_send(scope, shared, &address, &who.asking, on_behalf)
+            .await
+        {
+            Verdict::Allowed => Ok(on_behalf),
+            Verdict::Denied => Err(SubmitError::ForbiddenFrom),
+            Verdict::Unavailable => Err(SubmitError::ForbiddenToSend(
+                "the sharing log is not confirmed; try again",
+            )),
+        }
+    }
+
+    async fn accept(
+        &self,
+        scope: AccountScope,
+        request: &SubmitRequest,
+        who: Option<&Delegate>,
+    ) -> Result<Submitted, SubmitError> {
+        let identity = MailboxId(request.identity.0);
+        let usable = match who {
+            None => self.identities(scope).await?,
+            Some(who) => self.delegated_identities(scope, who).await?,
+        };
+        let Some(chosen) = usable.into_iter().find(|i| i.id == request.identity) else {
+            return Err(SubmitError::UnknownIdentity);
+        };
         let upload = self
             .store
             .upload(scope, request.upload)
@@ -297,7 +409,16 @@ impl Outbound {
             .await?
             .filter(|route| route.address_mailbox == identity)
             .ok_or(SubmitError::ForbiddenFrom)?;
-        if let Some(sender) = &checked.sender
+        let mut actor = None;
+        if let Some(who) = who {
+            let on_behalf = self.delegated(scope, &chosen.email, &checked, who).await?;
+            actor = Some(Actor {
+                scope: who.account,
+                did: who.asking.did.clone(),
+                device: who.asking.device.clone(),
+                on_behalf,
+            });
+        } else if let Some(sender) = &checked.sender
             && self
                 .mail
                 .may_send_as(scope, &sender.address)
@@ -368,6 +489,7 @@ impl Outbound {
             headers: seal("headers", checked.headers())?,
             expires_in: self.config.expiry,
             recipients,
+            actor,
         };
         let filing = Filing {
             role: Role::Sent,
@@ -381,7 +503,8 @@ impl Outbound {
         let sent = self.mail.seal_own(scope, copy, filing).await.map_err(|r| {
             if r.code == 451 {
                 SubmitError::ForbiddenToSend(
-                    "the Sent copy cannot be sealed: no device has a valid receive key",
+                    "the Sent copy cannot be sealed: no device has a valid receive key, or the \
+                     shared mailbox needs a new one",
                 )
             } else {
                 SubmitError::Failed("sent_copy")

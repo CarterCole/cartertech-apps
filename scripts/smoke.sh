@@ -347,6 +347,23 @@ refused refused "$tmp/trial/record.json"
 "$bin" mail list --account "$account" --device "$device" >"$tmp/list"
 [ "$(wc -l <"$tmp/list" | tr -d ' ')" = 1 ] || fail "expected still one message"
 
+step "a shared mailbox: mail to support@ is sealed once, read by members, deferred for a rekey"
+# Creating and reading one takes a signed-in identity's own signatures and keys, so this
+# part is the test that plays the browsers, against a server of its own: mail to support@
+# has one wrap for each object and opens for its creator and members, waits while a new
+# key is due, and its canary is in no table, blob or log line.
+shared=shared::a_shared_mailbox_takes_mail_gains_and_loses_members
+OPENWORKPLACE_TEST_DATABASE_URL="$url" cargo test --quiet -p openworkplace-server \
+  --features embedded-hub --test web "$shared" -- --exact >"$tmp/shared" 2>&1 ||
+  fail "the shared mailbox test failed: $(cat "$tmp/shared")"
+has "$tmp/shared" "1 passed"
+
+step "the organisation commands refuse a tenant without one"
+if "$bin" org show --tenant "$tenant" >"$tmp/refused" 2>&1; then
+  fail "a tenant has an organisation it was never given"
+fi
+has "$tmp/refused" "[not_found]"
+
 step "stopping the server"
 kill -TERM "$server"
 for _ in $(seq 1 400); do kill -0 "$server" 2>/dev/null || break; sleep 0.1; done

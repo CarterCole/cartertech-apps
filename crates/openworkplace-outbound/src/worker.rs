@@ -6,10 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openworkplace_mail::Filing;
+use openworkplace_mail::grants::Verdict as Permission;
 use openworkplace_mail::smtp::Envelope;
 use openworkplace_store::{
     Batch, CrossTenant, DelayNotices, DeliveryRecord, DeliveryState, Next, Outbox, Outcome, Report,
-    StoredReply, TlsState,
+    Store, StoredReply, TlsState,
 };
 use openworkplace_types::meta::Role;
 use openworkplace_types::{AccountScope, EmailAddress, ObjectId, TenantId};
@@ -244,6 +245,56 @@ impl Outbound {
         }
     }
 
+    /// Whether whoever submitted a batch may still send it: the grant stands, in a log
+    /// confirmed within the bound, and their device is still theirs. A person's own
+    /// submission needs no grant.
+    async fn still_allowed(&self, scope: AccountScope, batch: &Batch) -> Permission {
+        let shared = match self.store.account(scope).await {
+            Ok(account) => account.shared,
+            Err(_) => return Permission::Unavailable,
+        };
+        let Some(actor) = &batch.actor else {
+            // A shared mailbox sends only for a member.
+            return if shared {
+                Permission::Denied
+            } else {
+                Permission::Allowed
+            };
+        };
+        let Some(grants) = &self.grants else {
+            return Permission::Unavailable;
+        };
+        let asking = match grants.asking(actor.scope, &actor.did, &actor.device).await {
+            Ok(Some(asking)) => asking,
+            Ok(None) => return Permission::Denied,
+            Err(_) => return Permission::Unavailable,
+        };
+        let Ok(author) = batch.mail_from.parse::<EmailAddress>() else {
+            return Permission::Denied;
+        };
+        // The sending address, without any tag the author added.
+        let address = match self.mail.may_send_as(scope, &author).await {
+            Ok(Some(route)) => match self.store.mailboxes(scope).await {
+                Ok(all) => all
+                    .into_iter()
+                    .find(|m| m.id == route.address_mailbox)
+                    .and_then(|m| m.delivery_address)
+                    .and_then(|a| a.parse::<EmailAddress>().ok()),
+                Err(_) => return Permission::Unavailable,
+            },
+            Ok(None) => None,
+            Err(_) => return Permission::Unavailable,
+        };
+        match address {
+            Some(address) => {
+                grants
+                    .may_send(scope, shared, &address, &asking, actor.on_behalf)
+                    .await
+            }
+            None => Permission::Denied,
+        }
+    }
+
     /// Try every recipient of a batch.
     async fn attempt(&self, scope: AccountScope, batch: &Batch) -> Vec<(String, Found)> {
         let id = batch.submission.0.to_be_bytes();
@@ -257,6 +308,26 @@ impl Outbound {
                 })
                 .collect()
         };
+        match self.still_allowed(scope, batch).await {
+            Permission::Allowed => {}
+            Permission::Denied => {
+                return batch
+                    .deliveries
+                    .iter()
+                    .map(|d| {
+                        let reply = Reply::new(
+                            550,
+                            "5.7.1",
+                            "The permission to send as this address was withdrawn",
+                        );
+                        (d.address.clone(), Found::done(DeliveryState::Failed, reply))
+                    })
+                    .collect();
+            }
+            Permission::Unavailable => {
+                return deferred("The permission to send cannot be confirmed yet");
+            }
+        }
         let Ok(message) = self
             .key
             .open(&context("content", &scope, &id), &batch.content)

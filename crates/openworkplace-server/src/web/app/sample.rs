@@ -8,6 +8,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Json;
 use mail_parser::DateTime;
 use openworkplace_mail::{DirectoryError, Envelope};
+use openworkplace_types::vault::share::Access;
 use openworkplace_types::{EmailAddress, ObjectId};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -60,6 +61,12 @@ pub async fn deliver(State(app): State<App>, headers: HeaderMap) -> Result<Json<
     let who = bound(&app, &headers).await?;
     if app.trial.is_none() {
         return Err(Problem::not_found("this server is not in trial mode"));
+    }
+    if who.access != Access::All {
+        return Err(Problem::forbidden(
+            "device_scope",
+            "this device's access scope does not include the person's own mail",
+        ));
     }
     let address: EmailAddress = session::address(&app, who.scope)
         .await?

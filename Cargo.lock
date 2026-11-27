@@ -3397,6 +3397,7 @@ dependencies = [
  "data-encoding",
  "hmac 0.12.1",
  "kith-core",
+ "kith-hub",
  "mail-auth",
  "mail-parser",
  "openworkplace-store",

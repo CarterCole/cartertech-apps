@@ -289,6 +289,7 @@ mod tests {
             sealed: Default::default(),
         };
         MessageRecord {
+            ring: None,
             account: AccountId([1; 16]),
             id: EmailId(5),
             thread_id: ThreadId(5),

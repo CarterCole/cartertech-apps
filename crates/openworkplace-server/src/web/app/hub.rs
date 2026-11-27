@@ -9,10 +9,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use axum::Router;
 use data_encoding::BASE64URL_NOPAD;
-use kith_core::kel::Event;
+use kith_core::grants::{Entry, Heartbeat, SignedOp};
+use kith_core::kel::{Event, KeyState};
+use kith_core::vault::Signer;
 use kith_hub::oidc::{Client, Consent};
 use kith_hub::{Hub, HubConfig};
 use openworkplace_mail::LogSource;
+use openworkplace_mail::grants::{GrantHub, Refused};
 use zeroize::Zeroizing;
 
 use crate::config::PublicUrl;
@@ -144,6 +147,56 @@ impl EmbeddedHub {
             () = work => {}
             () = stop => {}
         }
+    }
+}
+
+/// The grant logs of the embedded hub, in this process.
+impl GrantHub for EmbeddedHub {
+    fn key_log(&self, did: &str) -> Option<Vec<Event>> {
+        self.hub.get_kel(did)
+    }
+
+    fn entries_after(&self, org: &str, after: u64) -> Result<Vec<Entry>, String> {
+        self.hub
+            .grants
+            .store
+            .entries_after(org, after, usize::MAX)
+            .map_err(|e| format!("{e:#}"))
+    }
+
+    // The hub signs heartbeats itself only when it runs on its own.
+    fn heartbeat(&self, org: &str) -> Result<Heartbeat, String> {
+        self.hub.beat_grants(org, None).map_err(|e| e.2)
+    }
+
+    fn sequencer(&self) -> &dyn Signer {
+        &self.hub.grants.sequencer
+    }
+
+    fn sequence(&self, org: &str, ops: Vec<SignedOp>) -> Result<Entry, Refused> {
+        self.hub.sequence_ops(org, ops).map_err(|e| Refused {
+            code: e.1,
+            detail: e.2,
+        })
+    }
+}
+
+impl EmbeddedHub {
+    /// Publish a key log, which must extend the one held.
+    pub fn publish(&self, did: &str, log: Vec<Event>) -> Result<KeyState, Error> {
+        self.hub.put_kel(did, log).map_err(|e| Error::Hub(e.2))
+    }
+
+    /// The id of the hub's sequencer key, which an org adds to its key log.
+    pub fn sequencer_key(&self) -> &str {
+        &self.hub.grants.sequencer.id
+    }
+
+    /// The sequencer's signature over an event that adds it.
+    pub fn sign_event(&self, event: &mut Event) -> Result<(), Error> {
+        event
+            .sign(&self.hub.grants.sequencer)
+            .map_err(|e| Error::Hub(e.to_string()))
     }
 }
 

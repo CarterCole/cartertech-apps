@@ -14,7 +14,8 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use openworkplace_store::{
-    CrossTenant, Error, MessageQuery, NewMessage, PgStore, Store, StoredReceiveKey, migrate,
+    CrossTenant, Error, MessageQuery, NewMessage, OrgRow, PgStore, SharedStore, SharingChange,
+    Store, StoredEntry, StoredReceiveKey, migrate,
 };
 use openworkplace_types::meta::{AuthVerdicts, RawObject, SealedPart};
 use openworkplace_types::seal::{self, PartKind};
@@ -30,7 +31,16 @@ use support::{APP, OWNER, Scratch, connect, execute, role};
 use uuid::Uuid;
 
 /// Every table of tenant data, in an order in which their rows may be deleted.
-const TABLES: [&str; 16] = [
+const TABLES: [&str; 25] = [
+    "identity_node",
+    "history_grant",
+    "device_scope",
+    "ring_share",
+    "ring_inbound",
+    "ring",
+    "grant_entry",
+    "tenant_admin",
+    "tenant_org",
     "dkim_key",
     "delivery",
     "submission",
@@ -71,6 +81,7 @@ fn message(account: AccountId) -> NewMessage {
         sealed: ByteBuf::from(s.bytes.clone()),
     };
     NewMessage {
+        ring: None,
         account,
         received_at: 1_795_000_000_000,
         size: 3,
@@ -157,6 +168,42 @@ async fn tenant(db: &Scratch, store: &PgStore, name: &str) -> Tenant {
             "INSERT INTO dkim_key (tenant_no, domain, slot, public_key, private) \
              VALUES ({no}, '{name}.example', 'e1', 'p{name}', 's{name}')"
         ),
+        format!(
+            "INSERT INTO tenant_org (tenant_no, org_did, custody, recovery, binding) \
+             VALUES ({no}, 'did:kith:{name}', 'server', 'admins_only', \
+             decode(repeat('05', 32), 'hex'))"
+        ),
+        format!(
+            "INSERT INTO tenant_admin VALUES ({no}, 'did:kith:x', decode(repeat('06', 32), 'hex'))"
+        ),
+        format!("INSERT INTO grant_entry VALUES ({no}, 1, 'd{name}', '{{}}')"),
+        format!(
+            "INSERT INTO ring (tenant_no, account_no, lineage, epoch) \
+             SELECT {no}, no, 0, 0 FROM account WHERE tenant_no = {no}"
+        ),
+        format!(
+            "INSERT INTO ring_inbound (tenant_no, account_no, lineage, epoch, record) \
+             SELECT {no}, no, 0, 0, '{{}}' FROM account WHERE tenant_no = {no}"
+        ),
+        format!(
+            "INSERT INTO ring_share (tenant_no, account_no, lineage, from_epoch, did, device, \
+             key_id, purpose, digest, share, uploader_did, uploader_device) \
+             SELECT {no}, no, 0, 0, 'did:kith:x', 'd', decode(repeat('07', 8), 'hex'), 'join', \
+             decode(repeat('08', 32), 'hex'), 'x', 'did:kith:x', 'd' \
+             FROM account WHERE tenant_no = {no}"
+        ),
+        format!(
+            "INSERT INTO device_scope (tenant_no, account_no, device, n, record) \
+             SELECT {no}, no, 'd', 1, '{{}}' FROM account WHERE tenant_no = {no}"
+        ),
+        format!(
+            "INSERT INTO history_grant (tenant_no, account_no, device, record) \
+             SELECT {no}, no, 'd', '{{}}' FROM account WHERE tenant_no = {no}"
+        ),
+        format!(
+            "INSERT INTO identity_node (tenant_no, node_id, account_no, mailbox_id) \
+             SELECT {no}, 'i{name}', no, 1 FROM account WHERE tenant_no = {no}"
+        ),
     ] {
         execute(&db.url, &sql).await.unwrap();
     }
@@ -230,8 +277,14 @@ async fn snapshot(db: &Scratch) -> Vec<String> {
         if !present {
             continue;
         }
+        // Without the columns later migrations added, whose values are only defaults here.
+        let added = match table {
+            "account" => " - 'kind'",
+            "message" => " - 'lineage' - 'epoch'",
+            _ => "",
+        };
         let rows: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "SELECT to_jsonb(t)::text FROM {table} t ORDER BY 1"
+            "SELECT (to_jsonb(t){added})::text FROM {table} t ORDER BY 1"
         )))
         .fetch_all(&mut c)
         .await
@@ -462,6 +515,23 @@ async fn the_runtime_role_has_only_the_privileges_the_store_uses() {
         "DELETE FROM delivery",
         "UPDATE upload SET content = 'x'",
         "DELETE FROM dkim_key",
+        "UPDATE account SET kind = 'shared'",
+        "DELETE FROM tenant_org",
+        "UPDATE tenant_org SET org_did = 'did:kith:z'",
+        "UPDATE tenant_org SET custody = 'admins'",
+        "DELETE FROM tenant_admin",
+        "UPDATE tenant_admin SET did = 'x'",
+        "DELETE FROM grant_entry",
+        "UPDATE grant_entry SET entry = 'x'",
+        "DELETE FROM ring",
+        "DELETE FROM ring_inbound",
+        "UPDATE ring_inbound SET record = 'x'",
+        "UPDATE ring_share SET share = 'x'",
+        "DELETE FROM device_scope",
+        "UPDATE device_scope SET record = 'x'",
+        "DELETE FROM history_grant",
+        "UPDATE identity_node SET account_no = 0",
+        "UPDATE message SET lineage = 1",
         "UPDATE dkim_key SET private = 'x'",
         "UPDATE web_session SET account_no = 0",
         "UPDATE web_session SET expires_at = now() + interval '1 year'",
@@ -636,6 +706,61 @@ async fn the_store_of_one_tenant_cannot_touch_another() {
     ));
     assert_eq!(snapshot(&db).await, reserved);
 
+    // Shared mailboxes' rows: another tenant's account does not exist either, and a
+    // read by tenant gives only that tenant's.
+    none(s.device_scopes(wrong, "d").await.unwrap_err());
+    none(s.add_device_scope(wrong, "d", 9, "{}").await.unwrap_err());
+    none(s.history_grants(wrong, "d").await.unwrap_err());
+    none(s.add_history_grant(wrong, "d", "{}").await.unwrap_err());
+    none(
+        s.add_identity_node(wrong, "ix", MailboxId(1))
+            .await
+            .unwrap_err(),
+    );
+    none(s.identity_nodes(wrong).await.unwrap_err());
+    none(s.ring(wrong).await.unwrap_err());
+    none(s.mark_rekey_due(wrong, "x").await.unwrap_err());
+    none(s.inbound_records(wrong).await.unwrap_err());
+    none(s.ring_shares(wrong).await.unwrap_err());
+    none(
+        s.change_sharing(wrong, &SharingChange::default())
+            .await
+            .unwrap_err(),
+    );
+    none(
+        s.reject_share(wrong, 1, "did:kith:x", "d")
+            .await
+            .unwrap_err(),
+    );
+    let org = s.tenant_org(a.scope.tenant).await.unwrap().unwrap();
+    assert_eq!(org.org_did, "did:kith:a");
+    assert!(
+        s.identity_node(a.scope.tenant, "ib")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let entries = s.grant_entries(a.scope.tenant, 0).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].digest, "da");
+    assert_eq!(s.rings(a.scope.tenant).await.unwrap(), [a.scope.account]);
+    // Another entry under a held number is a fork; another tenant's org is not taken.
+    let other = StoredEntry {
+        seq: 1,
+        digest: "other".into(),
+        entry: "{}".into(),
+    };
+    assert!(matches!(
+        s.add_grant_entry(a.scope.tenant, &other).await,
+        Err(Error::Forked)
+    ));
+    let taken = OrgRow {
+        tenant: a.scope.tenant,
+        ..s.tenant_org(b.scope.tenant).await.unwrap().unwrap()
+    };
+    assert!(matches!(s.insert_org(&taken).await, Err(Error::OrgExists)));
+    assert_eq!(snapshot(&db).await, reserved);
+
     // Forgetting names the tenant too.
     let claimed = s.claim_abandoned_objects(Duration::ZERO, 10).await.unwrap();
     assert!(claimed.contains(&(b.scope.tenant, b.pending)));
@@ -686,6 +811,10 @@ async fn the_definer_functions_give_only_what_they_are_for() {
                 "openworkplace_identity_accounts",
                 "TABLE(tenant uuid, account uuid, binding bytea)"
             ),
+            (
+                "openworkplace_orgs",
+                "TABLE(tenant uuid, org_did text, custody text, recovery text, binding bytea)"
+            ),
             ("openworkplace_outbound_work", "TABLE(tenant uuid)"),
             (
                 "openworkplace_route",
@@ -706,6 +835,7 @@ async fn the_definer_functions_give_only_what_they_are_for() {
         "SELECT * FROM openworkplace_identity_accounts('did:kith:x')",
         "SELECT * FROM openworkplace_outbound_work(10)",
         "SELECT * FROM openworkplace_dkim_keys('a.example')",
+        "SELECT * FROM openworkplace_orgs()",
     ];
     // A role that was given nothing cannot call them.
     role(&db.admin, "openworkplace_test_stranger", "").await;

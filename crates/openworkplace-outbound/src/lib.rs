@@ -41,7 +41,8 @@ use zeroize::Zeroizing;
 pub use mx::MailResolver;
 pub use seal::{OutboundKey, SealError};
 pub use submit::{
-    DeliveryStatus, Identity, Outbound, SubmissionStatus, SubmitError, SubmitRequest, Submitted,
+    Delegate, DeliveryStatus, Identity, Outbound, SubmissionStatus, SubmitError, SubmitRequest,
+    Submitted,
 };
 
 /// What leaves the machine.

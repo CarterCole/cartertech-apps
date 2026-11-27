@@ -3,6 +3,9 @@
 # is off so test mail works without public DNS, the web app speaks plain HTTP, and trial
 # mode gives everyone who signs up an account. Both ports are published on loopback only.
 # Outbound mail is in sandbox mode, which sends nothing to other servers.
+# Shared mailboxes use trial custody: the server makes each organisation's keys and keeps
+# them, one file per tenant, in the data volume beside the hub's (hub/org-keys). Whoever
+# can read that volume can grant rights, though not open stored mail.
 # Nothing is downloaded while it runs.
 #
 #   docker compose up --build -d        (needs ../../kith-openworkplace; see Dockerfile)

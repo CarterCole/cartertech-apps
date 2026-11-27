@@ -75,6 +75,7 @@ fn message(account: AccountId, keys: &[&ExchangeKey], mailboxes: &[MailboxId]) -
         sealed: ByteBuf::from(s.bytes.clone()),
     };
     NewMessage {
+        ring: None,
         account,
         received_at: 1_795_000_000_000,
         size: 3,

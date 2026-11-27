@@ -30,6 +30,10 @@ notes follow.
 - Sending, on the server side: JMAP upload and `EmailSubmission`, a Postgres queue with
   retries and bounces, DKIM (RSA and Ed25519), a sealed Sent copy, and three
   [mail modes](#sending-mail). The default, `sandbox`, sends nothing off the machine.
+- Shared mailboxes and delegated sending, on the server side (the web screens are not
+  built): rights as Kith grants, one key ring per shared mailbox so mail is sealed once
+  however many read it, member removal with a new key, send-as and send-on-behalf. See
+  [Shared mailboxes](#shared-mailboxes).
 - A Docker image (about 46 MB) with the web client.
 
 Design: [docs/design.md](docs/design.md). Requirements and decisions:
@@ -217,6 +221,31 @@ openworkplace dns records example.com     # with the database settings, includes
 A relay may sign for you; `direct` refuses to send for a domain without keys. Losing the
 outbound secret loses queued mail and the DKIM keys. Limits of this version are in
 [docs/design.md](docs/design.md#outbound-mail).
+
+## Shared mailboxes
+
+Needs the web app (the embedded hub, which keeps each organisation's grant log). The API a
+client uses is in [docs/web-api.md](docs/web-api.md#shared-mailboxes-and-send-as); the
+design in [docs/shared-mailboxes.md](docs/shared-mailboxes.md). There is no screen for it
+yet.
+
+**Who holds the organisation's keys.** For now the server does (trial custody): one file
+per tenant, readable by the server only, in `org-keys` under
+`OPENWORKPLACE_HUB_DATA_DIR`. Whoever can read it can grant rights, and could grant
+themselves keys to new mail of shared mailboxes; they cannot open stored mail. Back it up
+with the hub's data. At setup an administrator chooses, with a warning, how the keys will
+be kept once administrators can hold them (company administrators only, or also a
+CarterTech recovery share). That choice is only recorded.
+
+| Command | Does |
+|---|---|
+| `openworkplace org admin --account A` | List the account's identity as an administrator of its tenant. In trial mode the first person to set up an organisation becomes one without it. |
+| `openworkplace org show --tenant T` | The organisation, its custody and the recorded choice. |
+| `openworkplace org recovery --tenant T --choice admins_only\|cartertech_share [--accept-warning]` | Change the choice. Without the flag it prints the warning and changes nothing. |
+
+Mail to a shared mailbox is deferred (`451`) while its sharing log was not confirmed in
+the last 120 seconds, while it has no key, and after a reader or one of their devices is
+removed, until a manager's device makes a new key.
 
 ## TLS and limits
 

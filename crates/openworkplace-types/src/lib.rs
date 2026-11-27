@@ -26,6 +26,7 @@ pub mod mail;
 pub mod meta;
 pub mod open;
 pub mod seal;
+pub mod shared;
 
 pub use address::EmailAddress;
 pub use blob::BlobId;
@@ -34,5 +35,7 @@ pub use ids::{
     AccountId, AccountScope, EmailId, IdentityId, MailboxId, ObjectId, SubmissionId, TenantId,
     ThreadId,
 };
+/// Kith's grant log and replica, re-exported likewise.
+pub use kith_core::grants;
 /// Kith's vault, the sealing layer, re-exported so callers use the same version.
 pub use kith_core::vault;

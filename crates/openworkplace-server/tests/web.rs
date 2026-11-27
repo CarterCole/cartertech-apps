@@ -15,6 +15,8 @@
 #[path = "../../openworkplace-store/tests/support/mod.rs"]
 mod support;
 
+mod shared;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener};

@@ -37,7 +37,7 @@ on the same origin.
 A session lasts 12 hours from sign-in. Binding it to a device changes its value, not its
 end.
 
-### Every `POST` to `/api`, `/jmap` and `/auth`
+### Every `POST` and `PUT` to `/api`, `/jmap` and `/auth`
 
 | Header | Value |
 |---|---|
@@ -75,6 +75,7 @@ Every refusal outside a JMAP method response is `application/problem+json`:
 | 413 | `too_large` | An upload over `maxSizeUpload`. |
 | 429 | `too_many_uploads` | The server is reading as many uploads as it takes at once; retry. |
 | 500 | `server_error` | Failed here. |
+| | | Shared mailboxes and delegation have [their own codes](#errors-of-these-routes). |
 | 503 | `stale_key_log` | The key log could not be refreshed; retry. |
 
 API responses carry `Cache-Control: no-store`.
@@ -320,8 +321,9 @@ An RFC 8620 session object:
 - `capabilities`: `urn:ietf:params:jmap:core` (`maxSizeRequest` 1048576,
   `maxCallsInRequest` 16, `maxObjectsInGet` 100, `maxSizeUpload`) and
   `https://apps.cartercole.net/ns/jmap/sealed` (`{}`).
-- `accounts`: one, `{name: address, isPersonal: true, isReadOnly,
-  accountCapabilities: {core: {}, sealed: {deviceId}}}`.
+- `accounts`: the session's own, `{name: address, isPersonal: true, isReadOnly,
+  accountCapabilities: {core: {}, sealed: {deviceId}}}`, and any others it may use
+  ([Accounts](#accounts)).
 - Where the server sends mail, also the capability
   `…/ns/jmap/sealed/submission` ([Sending mail](#sending-mail)), `isReadOnly: false`,
   `maxSizeUpload` (default 37748736), `maxConcurrentUpload` 4, `maxObjectsInSet` 10.
@@ -356,7 +358,8 @@ Request errors (`400`, problem details, `type`
 with `limit`). Method errors (`["error", {"type": …, "description"?: …}, callId]`):
 `unknownMethod` (also when the method's capability is not in `using`),
 `invalidArguments` (also unknown arguments and properties), `invalidResultReference`,
-`accountNotFound`, `requestTooLarge` (also more than 4 MiB copied by result references),
+`accountNotFound`, `accountNotSupportedByMethod` (mail methods on an account the
+session may only send from), `requestTooLarge` (also more than 4 MiB copied by result references),
 `unsupportedFilter`, `unsupportedSort`, `serverFail`.
 
 | Method | Capability | Notes |
@@ -370,8 +373,11 @@ with `limit`). Method errors (`["error", {"type": …, "description"?: …}, cal
 
 **Mailbox**: `id`, `name`, `parentId`, `role` (`inbox`, `junk`, `trash`, `sent`,
 `drafts` or null), `sortOrder`, `totalEmails`, `unreadEmails`, `totalThreads`,
-`unreadThreads`, `myRights` (read only), `isSubscribed`, `deliveryAddress` (set on the
-mailbox of an address).
+`unreadThreads`, `myRights`, `shareWith`, `isSubscribed`, `deliveryAddress` (set on the
+mailbox of an address). In a person's own account `myRights` is read only and `shareWith`
+null. In a shared mailbox every mailbox has the rights the grant log gives on the
+account's one node, and who may share also gets `shareWith`: other grantees' rights, keyed
+by their DID. No method writes yet, whatever the rights say.
 
 **Email**: only what the server can read, and the sealed content. There is no `from`,
 `subject` or body property.
@@ -399,6 +405,10 @@ mailbox of an address).
 `wraps` holds only the wraps for receive keys of the session's device: normally three,
 one per object. **It is empty for mail that arrived before the device had a key**; show
 that the message cannot be read on this device.
+
+In a shared mailbox, `sealed` also has `"ring": {"lineage": 0, "epoch": 2}`, and `wraps`
+holds the one wrap per object, to that epoch's inbound key
+([Reading](#reading-shared-mail)).
 
 ### `GET /jmap/download/{accountId}/{blobId}/{name}`
 
@@ -606,6 +616,293 @@ verified), `verified` or null.
 **Bounces** are ordinary sealed mail in the Inbox (`multipart/report`, RFC 3464, from
 `mailer-daemon@` the sender's domain). `dsnBlobIds` are their `Email.blobId`s. A delivery
 still waiting after 4 and after 24 hours is also reported (`Action: delayed`).
+
+## Shared mailboxes and send-as
+
+The design is [shared-mailboxes.md](shared-mailboxes.md); this is what the server
+implements. `crates/openworkplace-server/tests/shared/mod.rs` does everything below with
+native code, and is the reference for a client.
+
+A shared mailbox is an account without an identity. **Rights** are Kith object grants in
+the tenant organisation's grant log (Kith spec 11). **Keys** are one Kith group ring per
+mailbox (`kith_core::vault::ring`, `share`). The client signs its own operations, shares
+and records with the **session's device key**; the server grants nothing by itself. All
+types build for wasm32: `kith_core::grants`, `openworkplace_types::shared`,
+`openworkplace_types::vault`.
+
+Every route needs a bound session with an active device; `POST` and `PUT` need the CSRF
+header. Something the caller has no grant on answers `404`, as if it did not exist.
+
+### Ids and nodes
+
+| Thing | Value |
+|---|---|
+| org | the tenant's `did:kith` |
+| `Account::"shared"` | holds every shared mailbox and its identity |
+| mailbox node | `{"type": "Mailbox", "id": <account id>}`; the ring's name (`group`) is the same id |
+| identity node | `{"type": "Identity", "id": "i" + first 26 of lower-case base32(SHA-256(address))}` (`shared::identity_node`). Not the JMAP identity id. Check it names the address before signing. |
+| person container | `{"type": "Account", "id": <account id>}`, owned by the person |
+| DIDs | grants and shares name identities, never sets |
+
+Roles: mailbox `viewer` (`Mailbox.mayReadItems`), `editor`, `manager`; identity
+`Identity.maySendAs`, `Identity.maySendOnBehalf`. Who has `mayShare` is a **steward**.
+
+### Signed objects
+
+| Object | JSON | Signed |
+|---|---|---|
+| Operation | `kith_core::grants::SignedOp`: `{v: 1, org, id, iat, by, op, node, …, sigs}` | `SignedOp::sign` (`kith grant op v1`), exactly one signature, by the session's device; `by` is the session's DID; no `via` |
+| Inbound record | `{v: 1, org, node, lineage, epoch, key, by: {did, device}, iat, sig}`; `key` is the did:key of the ring's `inbound_key(epoch)` | `InboundRecord::sign`: `openworkplace inbound key v1\norg: …\nnode: …\nlineage: …\nepoch: …\ndigest: <b64u SHA-256 of the canonical JSON without sig>` |
+| Key share | Kith spec 6.3.1 bytes | `seal_share` |
+| History grant | `kith_core::vault::share::HistoryGrant` | the session's device |
+| Device scope | `DeviceScope` | the identity's **manage policy** (the passkey, a WebAuthn assertion over `signing_message()`) |
+
+Make operation ids random (1 to 64 of `A-Za-z0-9_-`). **Send the same request again after
+a failure**: operations already sequenced are recognised, and shares already stored are
+skipped. A request with the same ids and other content is `409` `conflict`.
+
+A **share upload**:
+
+```json
+{"did": "did:kith:…", "device": "dev_…", "keyId": "<16 hex>", "purpose": "join",
+ "lineage": 0, "fromEpoch": 0, "since": null, "grantVersion": "<op id>",
+ "share": "<b64u>"}
+```
+
+`purpose` is `join` or `lineage` (the current lineage) or `history` (this or an earlier
+one; `since` in Unix seconds for a recent history, absent for all). `grantVersion` is the
+id of the `grant.put` that gives the recipient the mailbox; required when the recipient is
+another identity (`ShareOpts::with_grant`). `lineage` and `fromEpoch` repeat what the
+statement inside says. At most 1000 per request, 4096 bytes each.
+
+The server checks that the uploader may share (a steward, or the recipient's own
+identity), that the recipient has a grant, an active device whose scope allows the
+mailbox, and the registered receive key `keyId`, that the bytes are sealed to that key,
+that the share was never stored before, and that a `history` share reaches no further than
+the history grant of the uploading device, if it has one. **It cannot see inside**: the
+recipient must check the statement with `open_share`.
+
+### The organisation
+
+`GET /api/org`:
+
+```json
+{"org": null, "isAdmin": false, "mayCreate": true,
+ "custodyNotice": "Not in effect yet: this server holds the organisation keys itself …",
+ "choices": [{"value": "admins_only", "warning": "…"},
+             {"value": "cartertech_share", "warning": "…"}]}
+```
+
+With an org, `org` is `{did, custody: "server", keyRecovery, warning}`.
+
+`POST /api/org` `{"keyRecovery": "admins_only", "acceptWarning": true}`: show the warning
+of the choice **and the custody notice**, then send it. Answers as `GET`. In trial mode,
+the first person of a tenant with no administrator becomes one; otherwise an
+administrator is listed with `openworkplace org admin --account A`. Without
+`acceptWarning`: `400` `warning_not_accepted`.
+
+**Custody today.** The server makes the org and holds its keys (one file per tenant, mode
+0600, under the hub's data directory). It can therefore grant rights, and could grant
+itself keys to *new* mail; it cannot open stored mail. `keyRecovery` is recorded, bound to
+the org row and changeable with `openworkplace org recovery`, and **has no effect yet**:
+administrator-held keys, the offline recovery key and CarterTech's recovery share are not
+built.
+
+Being an administrator lets one create shared mailboxes and have the org sign their
+managers, from a device with no scope. It gives no access to any mailbox by itself, though
+an administrator may have the org sign them a manager, which the log shows.
+
+### Create a shared mailbox
+
+1. `POST /api/shared` `{"address": "support@example.com"}` (administrator). The domain
+   must be the trial domain, or in other modes that of the administrator's own address.
+   The org creates the two nodes and makes the caller `manager` of both.
+
+   ```json
+   {"accountId": "a…", "address": "…", "org": "did:kith:…",
+    "node": {"type": "Mailbox", "id": "a…"}, "identityNode": {"type": "Identity", "id": "i…"},
+    "grantVersion": "<id of the caller's manager grant>", "lineage": null}
+   ```
+
+   Mail to the address is deferred (`451`) until step 2.
+2. In the client: `GroupKeyring::new(accountId)`, `temporal_key()`; seal a `join` share to
+   each receive key of your own identity (`GET /api/directory?address=<yours>`); sign
+   `node.rekeyed {node, ring: accountId, lineage: 0, reason: "shared"}` and
+   `keys.attach {node, subject: you, version: grantVersion, lineage: 0}`; sign the inbound
+   record of `temporal_key()`.
+3. `POST /api/shared/{a}/ring` `{ops, shares, inbound}`. Answers the state.
+
+Keep the ring (or at least the keys you hold) in IndexedDB: the server never has them.
+
+### Change routes
+
+`{ops: [], shares: [], inbound: null}`; each answers the state. All or nothing.
+
+| Route | Operations taken | Also |
+|---|---|---|
+| `…/ring` | `node.rekeyed` (lineage 0), `grant.put`, `keys.attach` | `inbound` and at least one share required; only while there is no ring |
+| `…/members` | `grant.put`, `keys.attach` | `inbound` optional (a new epoch of the current lineage); refused while a new key is due |
+| `…/rekey` | `grant.revoke`, exactly one `node.rekeyed` (a later lineage), `grant.put`, `keys.attach` | `inbound` and at least one share of the new lineage; shares of those who may no longer read are deleted |
+| `POST /api/grants` `{ops}` | `grant.put` on an `Identity` (send rights only); `grant.revoke` on an `Identity` or `Mailbox` | no keys |
+
+A `grant.put` giving `mayShare` is refused: `POST /api/shared/{a}/managers` `{"did"}`
+(administrator of the mailbox's tenant) has the org sign a manager of the mailbox and its
+identity, and answers `{grantVersion}`; that manager still needs a share. Reading is not
+narrowed by a `grant.put`: revoke and grant again.
+
+**Add a member** (`…/members`). Look them up (`GET /api/directory`), verify their key log,
+and have the person confirm the DID: the address-to-DID mapping is the server's word. By
+the history chosen:
+
+| History | Ring | Shares to each of their receive keys |
+|---|---|---|
+| none | `advance()`, publish its inbound record | `join` of the new epoch |
+| since T | advance first if no epoch was published since T | `join` of the current key; `history` (`History::recent(T)`) of, per lineage, `at(first epoch published at or after T)` |
+| all | none | `join` of the current key; `history` (`History::ALL`) of each lineage's earliest held key (`lineage_start()`) |
+
+Operations: `grant.put` on the mailbox (role `viewer`) and `keys.attach` naming its id.
+
+**Remove a member** (`…/rekey`): `grant.revoke` on the mailbox (and on the identity),
+`node.rekeyed {lineage: l + 1, reason: "revoked"}`, a new ring
+(`GroupKeyring::new(a)`, then `rekey()` l + 1 times), `lineage` or `join` shares to every
+remaining reader's devices, the inbound record of (l + 1, 0). Access ends when the request
+answers. The removed person keeps what they downloaded and the old keys.
+
+**A new key is due** when the log says so (any revoked grant on the mailbox), a grant
+expired, a device holding a current key was revoked or its scope no longer allows the
+mailbox, or the publisher of a current inbound record lost either. Mail is deferred, and
+`members` and `shares` answer `409` `rekey_required`, until any steward calls `…/rekey`
+(no revocation needed, `reason: "device"`, `"revoked"` or `"cert"`). Leaving is
+`grant.revoke` of one's own grant through `POST /api/grants`.
+
+Also, a steward's client should publish a new epoch weekly (`…/members` with only
+`inbound`) and rekey every 30 days.
+
+### State
+
+`GET /api/shared/{a}/state`, for whoever may read the mailbox:
+
+```json
+{
+  "accountId": "a…", "address": "support@…", "org": "did:kith:…",
+  "node": {…}, "grants": [{"node": {…}, "subject": {"did": "…"}, "rights": ["…"],
+    "role": "viewer", "by": "…", "version": "…", "seq": 4, "keys": "attached"}],
+  "identityNodes": [{"node": {…}, "identityId": "i…", "grants": [ … ]}],
+  "lineage": 0,
+  "ring": {"lineage": 0, "epoch": 2, "revision": 3, "rekeyDue": false, "reason": null},
+  "inbound": [{"record": {…}, "publishedAt": 1795000000}],
+  "currentKeyHolders": [{"did": "…", "device": "…"}],
+  "keysStatus": "ok", "steward": true
+}
+```
+
+`ring` is null before the first. `keys` is `pending` until a `keys.attach`. Warn while
+fewer than two people or recovery kits are in `currentKeyHolders`.
+
+### People, shares and new devices
+
+| Route | Answer |
+|---|---|
+| `GET /api/directory?address=` | `{did, address, accountId, keyLog, receiveKeys, deviceScopes}` of a person. For an administrator or someone who may share something (`403` otherwise). |
+| `GET /api/shares` | `{shares: [{n, accountId, org, node, lineage, fromEpoch, purpose, since, grantVersion, keyId, share, uploader: {did, device}}]}`, those sealed to the session's device |
+| `GET /api/shares/pending` | `{pending: [{accountId, did, device, keyId, lineage, epoch, grantVersion, own} or {accountId, rekeyDue: true}], identities: {did: {keyLog, receiveKeys, deviceScopes, …}}}`: readers' devices with no share of the current lineage that this session may serve (its own identity's; for a steward, everyone's) |
+| `POST /api/shares` | `{accountId, shares, historyGrant?}` answers `{added}` |
+| `POST /api/shares/{n}/reject` | `{accountId}`: delete a share this device could not accept, so that it is pending again |
+
+A member's **new device** needs no grant operation. Another device of theirs seals it a
+`join` share (and `history` shares, with a `HistoryGrant`, if the person chooses), or a
+steward does.
+
+**Open a share** with `open_share`: the sharer's key state from `GET /v1/kel/{did}`; as
+`stewards`, those **you** compute from the verified grant log; both device scopes; your
+`ShareLedger`, kept in IndexedDB since a share is accepted once. Open them in lineage
+order. Check each inbound record against your key (`InboundRecord::matches`). Refuse and
+`reject` anything that fails.
+
+`GET /api/grant-log/{org}`: `{org, entries, heartbeat, keyLogs: {did: [events]}}`, the
+whole log, to anyone a grant in it names and to the tenant's administrators. Follow it
+with `kith_core::grants::Replica::apply_entry(&keyLogs, &NoDirectory, entry)` with
+`policy.require_beacon = false`, and keep your newest `(seq, digest)` so that a shorter
+log is refused. **Open question for the owner:** every grantee sees the whole log
+(the design's recommendation, implemented here).
+
+### Reading shared mail
+
+Take a key you hold for `sealed.ring.lineage` whose revision is at or before
+`sealed.ring.epoch`, derive `inbound_key(epoch)`, and open the parts as
+[a person's message](#opening-a-message-in-the-client), with the shared account's id.
+No such key: the mail is older than this device's access, or no share has arrived.
+
+### Accounts
+
+The JMAP session lists, besides one's own:
+
+- **each shared mailbox one may read**: `isPersonal: false`, `isReadOnly` unless rights or
+  an identity grant allow more, `accountCapabilities.sealed`:
+  `{deviceId, node, org, keysStatus}`;
+- **each account whose address one may send as**: with the submission capability, and no
+  sealed capability unless also readable.
+
+`keysStatus`: `ok` (this device has a share of the current lineage), `waiting` (none yet,
+or no ring), `lost` (no active device of anyone holds a share: old mail is unrecoverable;
+a steward may start a new lineage). A message in a lineage you hold no key for was sent
+before your access.
+
+A device with a **scope** (a list of containers) is not shown the person's own account at
+all, `primaryAccounts` is then empty, and its own mail is no longer sealed to it. It sees
+the shared mailboxes its list names (by mailbox id, or `shared` for all).
+
+`PUT /api/device-scopes` `{"record": DeviceScope}`: the next number `n` for that device,
+signed by the manage policy. Temporary devices (a scope signed by a device) are refused.
+
+### Delegation: send-as and send-on-behalf
+
+To delegate one's own address (the tenant must have an org, and one's account be in it):
+
+1. `POST /api/identities` `{}`. The org creates your person container and answers
+   `{identities: [{org, node, parent, address, identityId, created}]}`.
+2. For each not `created`, sign `node.create {node, parent}` (no owner) and
+   `POST /api/identities` `{"ops": [ … ]}`. The org's key cannot create or grant anything
+   under your container.
+3. `POST /api/grants` with `grant.put` on the identity node, subject the delegate,
+   `rights: ["Identity.maySendAs"]` or `["Identity.maySendOnBehalf"]`, optional
+   `cond: {exp, min_aal}`. Withdraw with `grant.revoke`.
+
+For a shared identity, a manager does step 3.
+
+The delegate finds the other account in the session. `Identity/get` on it lists the
+identities granted; upload to its upload URL and `EmailSubmission/set` there. **Send-as**:
+`From` is the identity's address (a `+tag` allowed) and no other `Sender`.
+**On behalf**: `From` the identity, `Sender` one of the delegate's own addresses. A
+message that does not match a right held is `forbiddenFrom`; `forbiddenToSend` while the
+sharing log cannot be confirmed. The Sent copy, bounces and sending limits belong to the
+identity's account. `EmailSubmission/get` and cancel on another's account cover only what
+you submitted. Permission is checked again before each attempt to deliver: withdrawn (or
+the device revoked), the message fails with `550 5.7.1`.
+
+Reading or filing another person's mail is not offered.
+
+### Errors of these routes
+
+| Status | Code | When |
+|---|---|---|
+| 400 | `invalid_request` | Shape, or an operation, share or record that does not fit the state. |
+| 400 | `warning_not_accepted` | `POST /api/org` without `acceptWarning`. |
+| 400 | `refused` | A device scope record was refused. |
+| 403 | `forbidden` | The grant log does not allow it, or a signature is not the session device's. |
+| 403 | `device_scope` | This device's scope excludes it. |
+| 403 | `domain_not_allowed` | A shared address on a domain the tenant may not use. |
+| 404 | `not_found` | No such thing, for this caller. |
+| 409 | `conflict` | The state changed, an id or epoch is used with other content: read the state and try again. |
+| 409 | `share_exists` | The share is stored already. |
+| 409 | `rekey_required` | A new lineage is due first. |
+| 409 | `no_org` | The tenant has no organisation. |
+| 409 | `address_taken` | The address belongs to someone else. |
+| 429 | `rate_limited` | More than 300 changes or 4 MiB of shares an hour for one identity. |
+| 503 | `stale_grants` | The sharing log was not confirmed within 120 s: retry. |
+
+Not offered: restricting cross-tenant sharing (grants to people of other tenants are
+allowed), administrator-held org keys, hubs other than the embedded one, `Email/set`.
 
 ## Static files and headers
 

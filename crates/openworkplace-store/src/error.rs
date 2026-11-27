@@ -33,6 +33,15 @@ pub enum Error {
     /// A selector of the domain already has a key.
     #[error("the domain already has a DKIM key in that slot")]
     KeyExists,
+    /// The tenant already has an org, or another tenant has this one.
+    #[error("the organisation is already set up")]
+    OrgExists,
+    /// Another grant log entry is held under this number.
+    #[error("the grant log forks from the one held")]
+    Forked,
+    /// This share or record is held already.
+    #[error("the key share or record is held already")]
+    ShareExists,
     /// A value does not have the shape it should.
     #[error("invalid {0}")]
     Invalid(&'static str),
@@ -61,6 +70,9 @@ impl Error {
             Error::UploadGone => "upload_gone",
             Error::RateLimited => "rate_limited",
             Error::KeyExists => "key_exists",
+            Error::OrgExists => "org_exists",
+            Error::Forked => "forked_grant_log",
+            Error::ShareExists => "share_exists",
             Error::Invalid(_) => "invalid",
             Error::Database(_) => "database",
             Error::Migrate(_) => "migration",

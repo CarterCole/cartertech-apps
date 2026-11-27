@@ -13,6 +13,7 @@ use kith_core::kel::DeviceKind;
 use kith_core::keys::{Sig, VerifyOptions, verify_sig};
 use openworkplace_store::{Store, WebSession};
 use openworkplace_types::vault::rkey::ReceiveKey;
+use openworkplace_types::vault::share::Access;
 use openworkplace_types::{AccountScope, TenantId, binding};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -128,6 +129,13 @@ pub async fn current(app: &App, headers: &HeaderMap) -> Result<Session, Problem>
 pub struct Bound {
     pub scope: AccountScope,
     pub device: String,
+    /// The identity signed in.
+    pub did: String,
+    /// The device's assurance level in the key log.
+    pub aal: u8,
+    /// The containers the device may reach. Anything but all excludes the person's
+    /// own mail, which is in none.
+    pub access: Access,
 }
 
 /// The device-bound session of the request: `401` without a session, `403` without a
@@ -137,20 +145,26 @@ pub async fn bound(app: &App, headers: &HeaderMap) -> Result<Bound, Problem> {
     let device = session.device.ok_or_else(|| {
         Problem::forbidden("device_not_bound", "bind the session to a device first")
     })?;
-    if app
-        .directory
-        .device(session.scope, &device)
-        .await?
-        .is_none()
-    {
-        return Err(Problem::forbidden(
+    let keys = app.directory.identity_keys(session.scope).await?;
+    let gone = || {
+        Problem::forbidden(
             "device_not_active",
             "the session's device is no longer a device of the identity",
-        ));
-    }
+        )
+    };
+    let aal = keys
+        .state
+        .device(&device)
+        .filter(|_| keys.state.did == session.did)
+        .ok_or_else(gone)?
+        .aal;
+    let access = app.directory.device_access(&keys.state, &device).await?;
     Ok(Bound {
         scope: session.scope,
         device,
+        did: session.did,
+        aal,
+        access,
     })
 }
 

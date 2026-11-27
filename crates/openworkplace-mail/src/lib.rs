@@ -27,6 +27,7 @@ pub mod auth;
 mod build;
 mod delivery;
 mod directory;
+pub mod grants;
 mod headers;
 #[cfg(feature = "mail-auth")]
 pub mod mailauth;
@@ -36,8 +37,8 @@ pub mod smtp;
 pub use auth::{AuthInput, AuthReport, Authenticator, DmarcPolicy, NoAuthentication};
 pub use delivery::{Filing, MailConfig, MailService, Receipt};
 pub use directory::{
-    BindingKey, Directory, DirectoryError, LogSource, MAX_LOG_BYTES, MAX_RECORDS, Recipients,
-    Update, is_kith_did,
+    BindingKey, Directory, DirectoryError, IdentityKeys, LogSource, MAX_LOG_BYTES, MAX_RECORDS,
+    Recipients, Update, is_kith_did,
 };
 pub use headers::{Field, Refused, split as split_header};
 pub use open::{OpenError, OpenedMessage, open_message, open_summary};

@@ -1,6 +1,9 @@
 # Shared mailboxes and send-as (M1c design)
 
-Design only. Checked against OpenWorkplace `39be9fc` (line numbers are that commit's; outbound mail was in
+Steps 1 to 6 and 8 of the build order are built on the server; where the code differs,
+[design.md](design.md#shared-mailboxes-and-send-as) says how, and
+[web-api.md](web-api.md#shared-mailboxes-and-send-as) is the API. Kith's G1, G2 and G4 are
+fixed. The design was checked against OpenWorkplace `39be9fc` (line numbers are that commit's; outbound mail was in
 progress, uncommitted) and Kith `openworkplace-phase1` `346092a`. Kith paths are under `crates/` there; `replica.rs`, `mod.rs`,
 `decide.rs` and `rights.rs` are in `kith-core/src/grants/`.
 
