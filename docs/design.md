@@ -540,19 +540,12 @@ position.
 
 ## Status
 
-M1a is done: `scripts/smoke.sh` passes, and the Docker image receives and reads mail.
+M1a, M1b and M1c are done. `scripts/smoke.sh` passes, and `scripts/web-smoke.mjs` passes
+against the server run from source and against the Compose stack's Docker image
+(`WEB_SMOKE_URL=http://localhost:8080 WEB_SMOKE_SMTP=2525 node scripts/web-smoke.mjs`):
+sign-up with a passkey, the browser joined as a device, mail read, composed, replied and
+sent (sandbox mode), and shared mailboxes with members, history, removal, rekey and
+send-as, with two accounts and three browsers.
 
-The server side of outbound mail (see "Outbound mail") is built and tested against a fake
-SMTP server on loopback; it has not delivered to a real one.
-
-Shared mailboxes and send-as (the rest of M1c) are built on the server, tested over HTTP
-and SMTP with native clients, and in the web client, which `scripts/web-smoke.mjs` covers
-with two accounts and three browsers. The Docker image has not been rebuilt with them.
-
-M1b is done: `scripts/web-smoke.mjs` passes against the server run from source. It last
-passed against the Compose stack's Docker image (`WEB_SMOKE_URL=http://localhost:8080
-WEB_SMOKE_SMTP=2525 node scripts/web-smoke.mjs`) before writing and sending were added; the
-image has not been rebuilt since.
-
-The web client composes, replies, forwards and sends, and shows delivery states and
-bounces; `scripts/web-smoke.mjs` covers it in sandbox mode.
+Outbound mail is tested against a fake SMTP server on loopback only; it has not delivered
+to a real one.
