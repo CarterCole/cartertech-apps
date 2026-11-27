@@ -12,6 +12,8 @@ description = "Untrusted mail HTML to a typed render tree that cannot make a req
 cssparser = "0.38"
 # MIT OR Apache-2.0.
 html5ever = "0.40"
+# Apache-2.0 OR MIT.
+mail-parser = { version = "1", features = ["full_encoding"] }
 thiserror.workspace = true
 # MIT OR Apache-2.0.
 url = "2.5"

@@ -1,0 +1,12 @@
+{
+  "name": "OpenWorkplace",
+  "short_name": "OpenWorkplace",
+  "description": "Mail that only your devices can read.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f6f7f9",
+  "theme_color": "#1d4ed8",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

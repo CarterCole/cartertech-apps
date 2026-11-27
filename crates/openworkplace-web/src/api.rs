@@ -1,0 +1,400 @@
+//! The server's answers (`docs/web-api.md`), as far as the client reads them.
+
+use data_encoding::BASE64URL_NOPAD;
+use openworkplace_types::meta::ObjectWrap;
+use openworkplace_types::{AccountId, BlobId, ObjectId};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+/// RFC 8620.
+pub const CORE: &str = "urn:ietf:params:jmap:core";
+/// Mail whose content only the account's devices can read.
+pub const SEALED: &str = "https://apps.cartercole.net/ns/jmap/sealed";
+/// The most messages one page of the list asks for.
+pub const PAGE: usize = 50;
+
+/// Why a request gave no usable answer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Failure {
+    /// The server, or the hub, refused.
+    #[error("{detail} ({status} {code})")]
+    Refused {
+        /// The HTTP status.
+        status: u16,
+        /// The stable code.
+        code: String,
+        /// For people.
+        detail: String,
+    },
+    /// No answer arrived.
+    #[error("the server could not be reached ({0})")]
+    Network(String),
+    /// The answer does not have the documented shape.
+    #[error("the server's answer was not understood ({0})")]
+    Answer(&'static str),
+}
+
+impl Failure {
+    /// The refusal in a response that is not a success: problem details from the app,
+    /// or an OAuth-style error from the hub.
+    pub fn refused(status: u16, body: &[u8]) -> Failure {
+        let value: Value = serde_json::from_slice(body).unwrap_or_default();
+        let text = |names: [&str; 2]| {
+            names
+                .iter()
+                .find_map(|n| value.get(n).and_then(Value::as_str))
+                .map(str::to_owned)
+        };
+        Failure::Refused {
+            status,
+            code: text(["code", "error"]).unwrap_or_else(|| "unknown".to_owned()),
+            detail: text(["detail", "error_description"])
+                .unwrap_or_else(|| "the request was refused".to_owned()),
+        }
+    }
+
+    /// The stable code of a refusal.
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            Failure::Refused { code, .. } => Some(code),
+            _ => None,
+        }
+    }
+
+    /// The HTTP status of a refusal.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Failure::Refused { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+}
+
+/// A value of the expected shape, out of a JSON value.
+pub fn shape<T: DeserializeOwned>(value: Value, what: &'static str) -> Result<T, Failure> {
+    serde_json::from_value(value).map_err(|_| Failure::Answer(what))
+}
+
+/// `GET /api/session`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    /// The account.
+    pub account_id: AccountId,
+    /// The signed-in identity.
+    pub did: String,
+    /// The first delivery address.
+    pub address: Option<String>,
+    /// The device the session is bound to.
+    pub device_id: Option<String>,
+    /// Whether the server is in trial mode.
+    pub trial: bool,
+}
+
+/// What of the JMAP session resource the client uses.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JmapSession {
+    /// Where method calls go.
+    pub api_url: String,
+    /// The blob download URI template.
+    pub download_url: String,
+}
+
+impl JmapSession {
+    /// Refuse a resource that would send requests, and the session cookie's authority,
+    /// anywhere but `origin`.
+    pub fn check(self, origin: &str) -> Result<Self, Failure> {
+        let own = format!("{origin}/");
+        if self.api_url.starts_with(&own) && self.download_url.starts_with(&own) {
+            Ok(self)
+        } else {
+            Err(Failure::Answer("a URL of another origin"))
+        }
+    }
+
+    /// Where the sealed raw object of a message is downloaded.
+    pub fn download(&self, account: AccountId, blob: &BlobId) -> String {
+        self.download_url
+            .replace("{accountId}", &account.to_string())
+            .replace("{blobId}", &blob.to_string())
+            .replace("{name}", "message.sealed")
+            .replace("{type}", "application%2Foctet-stream")
+    }
+}
+
+/// A mailbox, as `Mailbox/get` gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Mailbox {
+    /// Its id.
+    pub id: String,
+    /// Its name.
+    pub name: String,
+    /// The mailbox it is in.
+    pub parent_id: Option<String>,
+    /// The JMAP role.
+    pub role: Option<String>,
+    /// Where it sorts.
+    pub sort_order: u32,
+    /// Emails in it.
+    pub total_emails: u64,
+}
+
+/// Sender authentication results.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Auth {
+    /// SPF.
+    pub spf: String,
+    /// DKIM.
+    pub dkim: String,
+    /// DMARC.
+    pub dmarc: String,
+}
+
+/// The sealed raw object, downloaded apart.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawRef {
+    /// The id in its header.
+    pub object_id: ObjectId,
+}
+
+/// A sealed object that comes with the email.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Inline {
+    /// The id in its header.
+    pub object_id: ObjectId,
+    /// The bytes, base64url.
+    pub data: String,
+}
+
+/// A content key wrapped to one of this device's receive keys.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WireWrap {
+    /// The object.
+    pub object_id: ObjectId,
+    /// The wrap, base64url.
+    pub wrap: String,
+}
+
+/// The `sealed` property.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Sealed {
+    /// The raw message.
+    pub raw: RawRef,
+    /// The list row.
+    pub summary: Inline,
+    /// The parsed message.
+    pub document: Inline,
+    /// This device's wraps.
+    pub wraps: Vec<WireWrap>,
+}
+
+/// An email, as `Email/get` gives it: only what the server can read, and the sealed
+/// content.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Email {
+    /// Its id.
+    pub id: String,
+    /// The content address of the sealed raw object.
+    pub blob_id: BlobId,
+    /// RFC 3339.
+    pub received_at: String,
+    /// The envelope recipient.
+    pub delivered_to: String,
+    /// Sender authentication.
+    pub auth: Auth,
+    /// The sealed content.
+    pub sealed: Sealed,
+}
+
+/// Decode a base64url field.
+pub fn bytes(text: &str) -> Result<Vec<u8>, Failure> {
+    BASE64URL_NOPAD
+        .decode(text.as_bytes())
+        .map_err(|_| Failure::Answer("base64url"))
+}
+
+impl Email {
+    /// The wraps, decoded.
+    pub fn wraps(&self) -> Result<Vec<ObjectWrap>, Failure> {
+        self.sealed
+            .wraps
+            .iter()
+            .map(|w| {
+                Ok(ObjectWrap {
+                    object_id: w.object_id,
+                    wrap: bytes(&w.wrap)?.into(),
+                })
+            })
+            .collect()
+    }
+}
+
+/// The mailboxes in the order they are listed, each with whether it is inside another:
+/// by sort order and name, and the children of one right after it.
+pub fn ordered(mut all: Vec<Mailbox>) -> Vec<(Mailbox, bool)> {
+    all.sort_by(|a, b| (a.sort_order, &a.name).cmp(&(b.sort_order, &b.name)));
+    let known: Vec<String> = all.iter().map(|m| m.id.clone()).collect();
+    let (inner, top): (Vec<_>, Vec<_>) = all
+        .into_iter()
+        .partition(|m| m.parent_id.as_ref().is_some_and(|p| known.contains(p)));
+    let mut out = Vec::new();
+    for parent in top {
+        let id = parent.id.clone();
+        out.push((parent, false));
+        // One level: deeper ones are listed after every top mailbox.
+        out.extend(
+            inner
+                .iter()
+                .filter(|m| m.parent_id.as_ref() == Some(&id))
+                .map(|m| (m.clone(), true)),
+        );
+    }
+    for m in inner {
+        if out.iter().all(|(listed, _)| listed.id != m.id) {
+            out.push((m, true));
+        }
+    }
+    out
+}
+
+/// A JMAP request of `calls`.
+pub fn jmap_request(calls: Value) -> Value {
+    json!({"using": [CORE, SEALED], "methodCalls": calls})
+}
+
+/// `Mailbox/get` of every mailbox, as call `m`.
+pub fn mailbox_call(account: AccountId) -> Value {
+    json!(["Mailbox/get", {"accountId": account, "ids": null}, "m"])
+}
+
+/// A page of a mailbox, newest first, from `position`: calls `q` and `g`.
+pub fn list_calls(account: AccountId, mailbox: &str, position: usize) -> [Value; 2] {
+    [
+        json!(["Email/query", {
+            "accountId": account,
+            "filter": {"inMailbox": mailbox},
+            "sort": [{"property": "receivedAt", "isAscending": false}],
+            "position": position, "limit": PAGE, "calculateTotal": true,
+        }, "q"]),
+        json!(["Email/get", {
+            "accountId": account,
+            "#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"},
+        }, "g"]),
+    ]
+}
+
+/// The arguments of the response to call `id`, which must be of `method`.
+pub fn response(answer: &Value, id: &str, method: &str) -> Result<Value, Failure> {
+    let found = answer
+        .get("methodResponses")
+        .and_then(Value::as_array)
+        .and_then(|all| {
+            all.iter()
+                .find(|r| r.get(2).and_then(Value::as_str) == Some(id))
+        })
+        .ok_or(Failure::Answer("a method response is missing"))?;
+    let arguments = found.get(1).cloned().unwrap_or_default();
+    if found.get(0).and_then(Value::as_str) == Some(method) {
+        return Ok(arguments);
+    }
+    let kind = arguments.get("type").and_then(Value::as_str);
+    Err(Failure::Refused {
+        status: 200,
+        code: kind.unwrap_or("unknown").to_owned(),
+        detail: format!("{method} failed"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusals_of_the_app_and_of_the_hub_keep_their_codes() {
+        let app = Failure::refused(
+            403,
+            br#"{"type":"about:blank","code":"csrf","detail":"no"}"#,
+        );
+        assert_eq!((app.status(), app.code()), (Some(403), Some("csrf")));
+        let hub = Failure::refused(409, br#"{"error":"conflict","error_description":"taken"}"#);
+        assert_eq!(hub.code(), Some("conflict"));
+        assert!(hub.to_string().contains("taken"));
+        assert_eq!(Failure::refused(502, b"<html>").code(), Some("unknown"));
+    }
+
+    #[test]
+    fn urls_of_another_origin_are_refused() {
+        let session = |api: &str, download: &str| JmapSession {
+            api_url: api.into(),
+            download_url: download.into(),
+        };
+        let own = "http://localhost:8080";
+        let good = session(
+            "http://localhost:8080/jmap/api",
+            "http://localhost:8080/jmap/download/{accountId}/{blobId}/{name}?type={type}",
+        )
+        .check(own)
+        .unwrap();
+        let blob = BlobId::of(b"x").unwrap();
+        let url = good.download(AccountId([0; 16]), &blob);
+        assert!(
+            url.contains(&blob.to_string()) && !url.contains('{'),
+            "{url}"
+        );
+        for bad in [
+            "https://evil.example/jmap/api",
+            "http://localhost:8080.evil.example/x",
+        ] {
+            assert!(session(bad, bad).check(own).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn mailboxes_are_listed_under_their_parents() {
+        let mailbox = |id: &str, parent: Option<&str>, order| Mailbox {
+            id: id.into(),
+            name: id.into(),
+            parent_id: parent.map(str::to_owned),
+            role: None,
+            sort_order: order,
+            total_emails: 0,
+        };
+        let listed = ordered(vec![
+            mailbox("child", Some("addresses"), 1),
+            mailbox("deep", Some("child"), 1),
+            mailbox("trash", None, 5),
+            mailbox("addresses", None, 10),
+            mailbox("inbox", None, 1),
+        ]);
+        let listed: Vec<_> = listed.iter().map(|(m, i)| (m.id.as_str(), *i)).collect();
+        assert_eq!(
+            listed,
+            [
+                ("inbox", false),
+                ("trash", false),
+                ("addresses", false),
+                ("child", true),
+                ("deep", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_method_error_is_a_refusal() {
+        let answer = json!({"methodResponses": [
+            ["error", {"type": "serverFail"}, "q"],
+            ["Email/get", {"list": []}, "g"],
+        ]});
+        assert!(response(&answer, "g", "Email/get").is_ok());
+        let e = response(&answer, "q", "Email/query").unwrap_err();
+        assert_eq!(e.code(), Some("serverFail"));
+        assert!(response(&answer, "x", "Email/get").is_err());
+    }
+}

@@ -9,6 +9,9 @@ pub enum Error {
     /// Encoded bytes could not be read or written.
     #[error("encoding: {0}")]
     Encoding(&'static str),
+    /// Stored bytes are not the ones their record names.
+    #[error("the stored object does not match its record")]
+    Corrupt,
     /// There is no wrap of the object's key for this device.
     #[error("no wrap of this object for this device key")]
     NoWrap,
@@ -29,6 +32,7 @@ impl Error {
         match self {
             Error::Invalid(_) => "invalid",
             Error::Encoding(_) => "encoding",
+            Error::Corrupt => "corrupt",
             Error::NoWrap => "no_wrap",
             Error::Sealed(_) => "sealed",
             Error::Vault(_) => "vault",

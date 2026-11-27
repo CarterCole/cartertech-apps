@@ -1,6 +1,6 @@
 //! The sealed records, built from the raw message with `mail-parser`.
 
-use mail_parser::{Encoding, Message, MessageParser, MessagePart};
+use mail_parser::{Encoding, Message, MessageParser, MessagePart, PartKind, preview_html};
 use openworkplace_types::BlobId;
 use openworkplace_types::mail::{
     Address, Arrival, Attachment, Document, MAX_PART_DEPTH, Part, Summary, VERSION, flags,
@@ -176,6 +176,62 @@ fn address(m: mail_parser::Mailbox<'_>) -> Address {
     )
 }
 
+/// At most this many octets of the body are asked for; `Summary::encode` cuts to its
+/// own limit.
+const PREVIEW: usize = 256;
+
+/// Elements whose text does not run into what follows.
+const BLOCKS: [&str; 15] = [
+    "address",
+    "blockquote",
+    "caption",
+    "div",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "li",
+    "p",
+    "td",
+    "th",
+    "tr",
+];
+
+/// `html` with a space before each end tag of a block, which `mail-parser`'s conversion
+/// to text needs to keep a heading apart from the paragraph after it. (Not the
+/// sanitizer's parser: html5ever logs what it reads, and this runs on the server.)
+fn spaced(html: &str) -> String {
+    let mut parts = html.split("</");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let name = part
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .unwrap_or_default();
+        if BLOCKS.iter().any(|b| name.eq_ignore_ascii_case(b)) {
+            out.push(' ');
+        }
+        out.push_str("</");
+        out.push_str(part);
+    }
+    out
+}
+
+/// The start of the text body.
+fn preview(message: &Message<'_>) -> Option<String> {
+    let html = message
+        .text_body()
+        .next()
+        .filter(|part| matches!(part.kind(), PartKind::Html))
+        .and_then(|part| part.text());
+    match html {
+        Some(html) => Some(preview_html(&spaced(&html), PREVIEW)),
+        None => message.body_preview(PREVIEW).map(|p| p.into_owned()),
+    }
+}
+
 pub(crate) fn summary(message: &Message<'_>, blob: BlobId, report: &AuthReport) -> Summary {
     let mut s = Summary::new(blob);
     if let Some(from) = message.from() {
@@ -202,7 +258,7 @@ pub(crate) fn summary(message: &Message<'_>, blob: BlobId, report: &AuthReport) 
             if d.tz_before_gmt { -offset } else { offset },
         )
     });
-    s.preview = message.body_preview(256).map(|p| p.into_owned());
+    s.preview = preview(message);
     s.attachments = message
         .attachments()
         .take(6)
@@ -234,4 +290,24 @@ pub(crate) fn summary(message: &Message<'_>, blob: BlobId, report: &AuthReport) 
         .get("List-ID")
         .map(|h| String::from_utf8_lossy(h.raw_value()).trim().to_owned());
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_preview_of_an_html_message_keeps_its_blocks_apart() {
+        let raw = b"Content-Type: text/html\r\n\r\n<h1>Quarterly report</h1><p>The \
+            numbers</p><div>are in.</div>\r\n";
+        let message = parse(raw).unwrap();
+        let text = preview(&message).unwrap();
+        let words: Vec<_> = text.split_whitespace().collect();
+        assert_eq!(words.join(" "), "Quarterly report The numbers are in.");
+        // Inline markup does not split a word.
+        let inline = parse(b"Content-Type: text/html\r\n\r\n<p><b>Hel</b>lo</p>\r\n").unwrap();
+        assert_eq!(preview(&inline).unwrap().trim(), "Hello");
+        let plain = parse(b"Subject: s\r\n\r\nplain text\r\n").unwrap();
+        assert!(preview(&plain).unwrap().starts_with("plain text"));
+    }
 }

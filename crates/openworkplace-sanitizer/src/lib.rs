@@ -29,6 +29,7 @@
 mod css;
 mod error;
 mod filter;
+pub mod message;
 mod parse;
 mod plain;
 mod refs;
@@ -38,7 +39,7 @@ mod tree;
 
 pub use error::Error;
 pub use refs::{LinkRef, PartRef, RefKind, RemoteRef};
-pub use serialize::to_html;
+pub use serialize::{to_html, to_html_inert};
 pub use tracker::{Signal, Tracker, TrackerKind};
 pub use tree::{
     Attr, Combinator, Component, Compound, DataImage, DeclValue, Declaration, Document, Element,

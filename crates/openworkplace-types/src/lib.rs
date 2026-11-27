@@ -17,12 +17,14 @@
 )]
 
 pub mod address;
+pub mod binding;
 pub mod blob;
 pub mod codec;
 pub mod error;
 pub mod ids;
 pub mod mail;
 pub mod meta;
+pub mod open;
 pub mod seal;
 
 pub use address::EmailAddress;

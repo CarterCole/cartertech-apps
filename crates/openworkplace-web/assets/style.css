@@ -1,0 +1,123 @@
+/* A skin is these custom properties. */
+:root {
+  color-scheme: light dark;
+  --ow-bg: #f6f7f9;
+  --ow-surface: #ffffff;
+  --ow-text: #17202e;
+  --ow-muted: #55617a;
+  --ow-line: #d9dee8;
+  --ow-accent: #1d4ed8;
+  --ow-on-accent: #ffffff;
+  --ow-selected: #e3ebff;
+  --ow-danger: #a4161a;
+  --ow-danger-bg: #fde8e8;
+  --ow-notice-bg: #fff4d6;
+  --ow-radius: 8px;
+  --ow-font: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --ow-mono: ui-monospace, "SF Mono", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ow-bg: #10141c;
+    --ow-surface: #181e29;
+    --ow-text: #e6eaf2;
+    --ow-muted: #a3aec4;
+    --ow-line: #2c3547;
+    --ow-accent: #8fb0ff;
+    --ow-on-accent: #0b1020;
+    --ow-selected: #25324f;
+    --ow-danger: #ffb4b4;
+    --ow-danger-bg: #43191c;
+    --ow-notice-bg: #3b3015;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; }
+body { background: var(--ow-bg); color: var(--ow-text); font: 15px/1.5 var(--ow-font); }
+.hidden { display: none !important; }
+:focus-visible { outline: 3px solid var(--ow-accent); outline-offset: 2px; }
+h1, h2 { line-height: 1.25; }
+button, .button {
+  font: inherit; color: var(--ow-text); background: var(--ow-surface);
+  border: 1px solid var(--ow-line); border-radius: var(--ow-radius);
+  padding: 7px 14px; cursor: pointer; text-decoration: none;
+}
+button:hover, .button:hover { border-color: var(--ow-accent); }
+.primary { background: var(--ow-accent); color: var(--ow-on-accent); border-color: var(--ow-accent); font-weight: 600; }
+.button { display: block; text-align: center; }
+.quiet { background: transparent; }
+.card {
+  max-width: 460px; margin: 8vh auto; padding: 28px; background: var(--ow-surface);
+  border: 1px solid var(--ow-line); border-radius: 14px;
+}
+.card > button, .card > .button { width: 100%; margin-top: 10px; }
+.card h1 { margin-top: 0; font-size: 1.4rem; }
+.logo { display: block; margin-bottom: 12px; }
+.small { color: var(--ow-muted); font-size: .9rem; }
+.notice { background: var(--ow-notice-bg); border-radius: var(--ow-radius); padding: 10px 12px; overflow-wrap: anywhere; }
+.steps li { margin-bottom: 6px; }
+.code { display: block; font: 600 1.5rem var(--ow-mono); letter-spacing: .05em; margin: 4px 0; }
+.alert, .fatal {
+  position: sticky; top: 0; z-index: 2; display: flex; gap: 12px; align-items: center; justify-content: space-between;
+  background: var(--ow-danger-bg); color: var(--ow-danger); padding: 10px 16px;
+}
+.status:empty { display: none; }
+.status {
+  position: fixed; right: 16px; bottom: 16px; max-width: 90vw; padding: 8px 14px;
+  background: var(--ow-text); color: var(--ow-bg); border-radius: var(--ow-radius);
+}
+.app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+.top {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 16px;
+  background: var(--ow-surface); border-bottom: 1px solid var(--ow-line);
+}
+.top h1 { font-size: 1.1rem; margin: 0; }
+.address { color: var(--ow-muted); font-family: var(--ow-mono); font-size: .85rem; user-select: all; overflow-wrap: anywhere; }
+.spacer { flex: 1; }
+.panes { flex: 1; display: grid; grid-template-columns: 200px minmax(240px, 360px) 1fr; min-height: 0; }
+.panes > * { overflow: auto; min-width: 0; }
+ul { list-style: none; margin: 0; padding: 0; }
+.mailboxes { padding: 10px; border-right: 1px solid var(--ow-line); }
+.mailboxes button { display: flex; width: 100%; gap: 8px; justify-content: space-between; background: transparent; border-color: transparent; }
+.mailboxes .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.count { color: var(--ow-muted); }
+.mailboxes .inner { padding-left: 14px; }
+button[aria-current="true"] { background: var(--ow-selected); }
+.list { border-right: 1px solid var(--ow-line); background: var(--ow-surface); }
+.row {
+  display: grid; grid-template-columns: 1fr auto; gap: 0 8px; width: 100%; text-align: left;
+  border: 0; border-bottom: 1px solid var(--ow-line); border-radius: 0; padding: 10px 14px;
+}
+.row:focus-visible { outline-offset: -3px; }
+.row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .from { font-weight: 600; }
+.row .when { color: var(--ow-muted); font-size: .8rem; }
+.row .subject, .row .preview { grid-column: 1 / -1; }
+.row .preview { color: var(--ow-muted); font-size: .85rem; }
+.older { margin: 10px; }
+.empty { color: var(--ow-muted); padding: 0 16px; }
+.empty:empty { display: none; }
+.reader { display: flex; flex-direction: column; gap: 12px; padding: 16px 20px; }
+.reader > * { flex: none; }
+.reader h2 { margin: 0 0 8px; font-size: 1.3rem; overflow-wrap: anywhere; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 0; font-size: .9rem; }
+dt { color: var(--ow-muted); }
+dd { margin: 0; overflow-wrap: anywhere; }
+.remote { background: var(--ow-surface); border: 1px solid var(--ow-line); border-radius: var(--ow-radius); padding: 10px 12px; font-size: .9rem; }
+.remote p { margin: 0; font-weight: 600; }
+.remote ul, .links ul { margin-top: 6px; max-height: 11em; overflow: auto; }
+.remote li, .links li { padding: 3px 0; border-top: 1px solid var(--ow-line); }
+.label { display: inline-block; border: 1px solid var(--ow-line); border-radius: 99px; padding: 0 8px; margin-right: 6px; font-size: .78rem; }
+.label.pixel { background: var(--ow-danger-bg); color: var(--ow-danger); border-color: transparent; font-weight: 600; }
+.url { font: .82rem var(--ow-mono); overflow-wrap: anywhere; }
+.why { display: block; color: var(--ow-muted); font-size: .8rem; }
+a { color: var(--ow-accent); }
+/* Mail is written for a white page, in both themes. */
+.reader iframe { flex: 1 0 360px; width: 100%; background: #fff; border: 1px solid var(--ow-line); border-radius: var(--ow-radius); }
+@media (max-width: 800px) {
+  .app { height: auto; }
+  .panes { display: block; }
+  .mailboxes ul { display: flex; flex-wrap: wrap; gap: 4px; }
+  .mailboxes button { width: auto; }
+  .list { max-height: 45vh; border-bottom: 1px solid var(--ow-line); }
+}

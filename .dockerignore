@@ -1,4 +1,5 @@
 target/
+dist/
 .git/
 docs/research/
 .openworkplace-data/

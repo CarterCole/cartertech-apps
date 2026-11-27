@@ -39,6 +39,20 @@ pub enum Signal {
     PathToken,
 }
 
+impl Signal {
+    /// A short stable name for people and logs.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Signal::Vendor => "known-tracker",
+            Signal::TinySize => "tiny-size",
+            Signal::Hidden => "hidden",
+            Signal::Recipient => "carries-recipient",
+            Signal::PathToken => "path-token",
+        }
+    }
+}
+
 enum Host {
     Any,
     /// This name or any name under it.

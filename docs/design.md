@@ -28,7 +28,7 @@ mailboxes through Kith grants, outbound mail).
 | `openworkplace-store` | Postgres rows, blob store (directory or S3), change log | no |
 | `openworkplace-mail` | SMTP receive and STARTTLS, parse, authenticate, verify recipient keys, seal, store | no |
 | `openworkplace-server` | the `openworkplace` binary: HTTP API, SMTP listener, admin CLI | no |
-| `openworkplace-web` (M1b) | Leptos client | yes |
+| `openworkplace-web` | The web client (Leptos): sign in, add the browser as a device, read mail | yes |
 
 ## Decisions that shape the code
 
@@ -245,7 +245,44 @@ it too.
 
 Known limits of this slice: device keys are stored in IndexedDB as bytes rather than
 non-extractable WebCrypto keys; a new browser sees only mail that arrives after it joins;
-no compose, no offline replica, one hub.
+no compose, no offline replica, one hub. More under "Web client".
+
+## Web client
+
+`crates/openworkplace-web`, built by `scripts/build-web.sh` into static files that the
+server serves from `OPENWORKPLACE_WEB_DIR`.
+
+| Part | How |
+|---|---|
+| Shared with the server | Opening and checking the sealed parts (`openworkplace_types::open`), the binding message (`openworkplace_types::binding`), and reading a raw message into sanitized body parts (`openworkplace_sanitizer::message`) are one code, used by the command line and the browser. |
+| Logic | What the server says, what the browser's keys sign and how a message is shown are in modules without browser calls, tested natively. The interface and a small `js/glue.js` (fetch, IndexedDB, a cross-tab lock) exist only on wasm32. |
+| Signing | A join is signed only after the event is checked to add exactly this browser to the signed-in identity; the binding message is built here. A join counts once the key log, verified in the browser, lists the key. |
+| Receive keys | A record is valid 30 days; the next one, with a new key, is registered on a visit within 7 days of the end. A private key is stored before its record is sent. Old keys stay. |
+| Showing mail | The sanitizer's output, with links made inert, goes into `iframe sandbox="" srcdoc` with its own `default-src 'none'` policy, under the page's. Remote references are listed with tracking pixel and tracker labels; links are listed with their full addresses and open only when chosen. |
+| Skins | Colours, radius and fonts are CSS custom properties; light and dark follow the system. |
+| Proof | `scripts/web-smoke.mjs`: headless Chrome with a virtual passkey signs up, joins, receives the sample and an SMTP message, reads them, and sends no request to another host (DevTools Network domain). |
+
+The server is trusted to serve this program: a compromised server can serve another one
+that reads the keys. Nothing yet lets a person check the files they were given.
+
+Known limits:
+
+- **Keys.** Any script on the origin could read them from IndexedDB; the browser may evict
+  that storage (the app does not ask for persistent storage), and then the browser joins
+  as a new device and cannot read earlier mail. Signing out keeps the keys, so on a shared
+  computer they stay until site data is cleared. The lost device stays in the key log
+  until revoked; nothing in the app revokes or lists devices.
+- **Receive keys** are renewed only when the app is opened (or reloaded). After 30 days
+  away, mail is deferred until the next visit if no other device has a key.
+- **Reading.** No inline (`cid:`) images, attachments, remote-image loading, search,
+  marking as read, threads or paging beyond "Show older messages"; the list refreshes only
+  on request. A message's links cannot be clicked inside the frame.
+- **Verification.** The browser checks that sealed parts belong together, not who made
+  them; the authentication results shown are the server's. The key log it checks comes
+  from the same server.
+- No offline use (the manifest only makes the app installable), no translation, tested in
+  Chrome only. The module is about 2.5 MB (0.96 MB gzipped); the server does not compress.
+- The Docker image with the web client has not been built yet.
 
 ## Web app and JMAP
 
@@ -280,9 +317,8 @@ push, `/changes` or `/set`.
   them); one hub, no witnesses, and logs are fetched only when mail or a command needs
   them. The binding key cannot be rotated.
 - **Grants, hub charters and DPoP** are not enforced by the server yet.
-- **No outbound mail, spam filtering or web client** (the web client's server side is
-  built). The Docker image has no
-  health check yet (the image has no shell, and the server needs a `healthcheck` command).
+- **No outbound mail or spam filtering.** The Docker image has no health check yet (the
+  image has no shell, and the server needs a `healthcheck` command).
 - **SMTP abuse.** Enough addresses can still fill the connections or message slots: four
   clients sending just above the minimum rate hold all 16 slots for up to 10 minutes, and
   ten clients can hold all 100 connections for up to an hour. Not built: limits per /24 or
@@ -298,3 +334,7 @@ push, `/changes` or `/set`.
 ## Status
 
 M1a is done: `scripts/smoke.sh` passes, and the Docker image receives and reads mail.
+
+M1b is built: `scripts/web-smoke.mjs` passes against the server run from source. Its
+condition also names the Docker image, which has not been rebuilt with the web client, so
+that part is open.

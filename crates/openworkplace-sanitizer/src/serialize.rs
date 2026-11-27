@@ -15,6 +15,24 @@ use crate::tree::{
 /// Writes the document as an HTML fragment: its style rules, then the root element.
 #[must_use]
 pub fn to_html(doc: &Document) -> String {
+    write_html(doc, Links::Fragment)
+}
+
+/// [`to_html`] with links that cannot be followed: each is a `data-ow-link` marker. For a
+/// frame, where even a `#fragment` address resolves against the embedding page and would
+/// navigate there.
+#[must_use]
+pub fn to_html_inert(doc: &Document) -> String {
+    write_html(doc, Links::Inert)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Links {
+    Fragment,
+    Inert,
+}
+
+fn write_html(doc: &Document, links: Links) -> String {
     enum Step {
         Open(NodeId),
         Close(Tag),
@@ -44,7 +62,12 @@ pub fn to_html(doc: &Document) -> String {
                         root_attributes(&mut out, &el.attrs);
                     } else {
                         for attr in &el.attrs {
-                            attribute(&mut out, attr);
+                            match attr {
+                                Attr::Link(n) if links == Links::Inert => {
+                                    quoted(&mut out, "data-ow-link", &n.to_string());
+                                }
+                                _ => attribute(&mut out, attr),
+                            }
                         }
                     }
                     out.push('>');

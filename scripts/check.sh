@@ -10,9 +10,18 @@ cargo test --workspace
 cargo clippy --workspace --all-targets --features openworkplace-server/embedded-hub -- -D warnings
 cargo test -p openworkplace-server --features embedded-hub
 cargo check --target wasm32-unknown-unknown -p openworkplace-types -p openworkplace-sanitizer
+# The web client's user interface exists only on wasm32.
+cargo clippy --target wasm32-unknown-unknown -p openworkplace-web -- -D warnings
 # The end-to-end test needs Docker for its throwaway Postgres.
 if docker info >/dev/null 2>&1; then
   scripts/smoke.sh
+  # The web client in a real browser, when there is one.
+  chrome=${CHROME:-"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"}
+  if [ -x "$chrome" ] && command -v node >/dev/null; then
+    scripts/web-smoke.mjs
+  else
+    echo "skipped scripts/web-smoke.mjs: Google Chrome or Node is not available" >&2
+  fi
 else
-  echo "skipped scripts/smoke.sh: Docker is not available" >&2
+  echo "skipped scripts/smoke.sh and scripts/web-smoke.mjs: Docker is not available" >&2
 fi

@@ -4,10 +4,10 @@
 use openworkplace_store::{BlobStore, Store};
 use openworkplace_types::mail::{Document, Summary};
 use openworkplace_types::meta::{MessageRecord, ObjectWrap};
-use openworkplace_types::seal::{self, PartKind};
+use openworkplace_types::open::{self, Opened, Parts};
 use openworkplace_types::vault::hpke::X25519Secret;
 use openworkplace_types::vault::wrap::KeyId;
-use openworkplace_types::{AccountScope, BlobId, EmailId};
+use openworkplace_types::{AccountScope, EmailId};
 use zeroize::Zeroizing;
 
 /// Why a message did not open.
@@ -24,7 +24,16 @@ pub enum OpenError {
     Store(#[from] openworkplace_store::Error),
     /// Opening or decoding failed; `NoWrap` means this device was given no key.
     #[error(transparent)]
-    Sealed(#[from] openworkplace_types::Error),
+    Sealed(openworkplace_types::Error),
+}
+
+impl From<openworkplace_types::Error> for OpenError {
+    fn from(e: openworkplace_types::Error) -> Self {
+        match e {
+            openworkplace_types::Error::Corrupt => OpenError::Corrupt,
+            e => OpenError::Sealed(e),
+        }
+    }
 }
 
 /// A decrypted message.
@@ -56,19 +65,13 @@ pub fn open_summary(
     wraps: &[ObjectWrap],
     device: &dyn X25519Secret,
 ) -> Result<Summary, OpenError> {
-    let bytes = seal::open(
+    Ok(open::summary(
         device,
         record.account,
-        PartKind::Summary,
-        record.summary.object_id,
-        &record.summary.sealed,
+        &record.raw.blob_id,
+        (record.summary.object_id, &record.summary.sealed),
         wraps,
-    )?;
-    let summary = Summary::decode(&bytes)?;
-    if summary.blob != record.raw.blob_id.cid() {
-        return Err(OpenError::Corrupt);
-    }
-    Ok(summary)
+    )?)
 }
 
 /// Fetch a message and decrypt all of it.
@@ -79,7 +82,6 @@ pub async fn open_message<D: X25519Secret + Sync + ?Sized>(
     id: EmailId,
     device: &D,
 ) -> Result<OpenedMessage, OpenError> {
-    let account = scope.account;
     let record = store.message(scope, id).await?.ok_or(OpenError::NotFound)?;
     let objects = [
         record.raw.object_id,
@@ -93,24 +95,19 @@ pub async fn open_message<D: X25519Secret + Sync + ?Sized>(
         return Err(openworkplace_types::Error::NoWrap.into());
     }
     let sealed = blobs.get(scope.tenant, record.raw.object_id).await?;
-    if BlobId::of(&sealed)? != record.raw.blob_id {
-        return Err(OpenError::Corrupt);
-    }
-    let open = |part, object, sealed: &[u8]| {
-        // `?Sized` devices cannot become `&dyn` directly.
-        seal::open(&Borrowed(device), account, part, object, sealed, &wraps)
+    let parts = Parts {
+        account: scope.account,
+        blob: record.raw.blob_id,
+        raw: (record.raw.object_id, &sealed),
+        document: (record.document.object_id, &record.document.sealed),
+        summary: (record.summary.object_id, &record.summary.sealed),
     };
-    let raw = open(PartKind::Raw, record.raw.object_id, &sealed)?;
-    let document = open(
-        PartKind::Document,
-        record.document.object_id,
-        &record.document.sealed,
-    )?;
-    let document = Document::decode(&document, &record.raw.blob_id)?;
-    if document.size != raw.len() as u64 {
-        return Err(OpenError::Corrupt);
-    }
-    let summary = open_summary(&record, &wraps, &Borrowed(device))?;
+    // `?Sized` devices cannot become `&dyn` directly.
+    let Opened {
+        raw,
+        document,
+        summary,
+    } = open::message(&Borrowed(device), &parts, &wraps)?;
     Ok(OpenedMessage {
         record,
         raw,

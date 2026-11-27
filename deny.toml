@@ -1,11 +1,19 @@
 [advisories]
 version = 2
+ignore = [
+  # `paste` is unmaintained (not a vulnerability). A build-time macro that Leptos 0.8,
+  # the web client's framework, depends on.
+  { id = "RUSTSEC-2024-0436", reason = "required by Leptos 0.8" },
+]
 
 [licenses]
 version = 2
 # Apache-2.0 compatible only. AGPL, GPL, SSPL and BUSL are not allowed.
 allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC",
          "Unicode-3.0", "Zlib", "CC0-1.0", "MPL-2.0", "OpenSSL", "CDLA-Permissive-2.0"]
+# Boost 1.0 (permissive; not BUSL) for this crate only: Leptos 0.8 depends on it through
+# server_fn, even when only rendering in the browser.
+exceptions = [{ allow = ["BSL-1.0"], crate = "xxhash-rust" }]
 
 [bans]
 multiple-versions = "warn"

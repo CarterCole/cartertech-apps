@@ -13,7 +13,7 @@ use kith_core::kel::DeviceKind;
 use kith_core::keys::{Sig, VerifyOptions, verify_sig};
 use openworkplace_store::{Store, WebSession};
 use openworkplace_types::vault::rkey::ReceiveKey;
-use openworkplace_types::{AccountId, AccountScope, TenantId};
+use openworkplace_types::{AccountScope, TenantId, binding};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -201,21 +201,6 @@ pub async fn nonce(State(app): State<App>, headers: HeaderMap) -> Result<Json<Va
     })))
 }
 
-/// What a device signs to bind a session to itself. The client builds it too, and
-/// signs nothing the server merely hands it.
-pub fn binding_message(
-    origin: &str,
-    account: AccountId,
-    did: &str,
-    device: &str,
-    nonce: &str,
-) -> String {
-    format!(
-        "openworkplace device binding v1\norigin: {origin}\naccount: {account}\ndid: {did}\n\
-         device: {device}\nnonce: {nonce}"
-    )
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Binding {
@@ -270,7 +255,7 @@ pub async fn bind_device(
                 "the identity's key log has no such device that can hold a session",
             )
         })?;
-    let message = binding_message(
+    let message = binding::message(
         app.public.origin(),
         s.scope.account,
         &s.did,

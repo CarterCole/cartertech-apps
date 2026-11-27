@@ -6,12 +6,10 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 
-use mail_parser::{DateTime, MessageParser, PartKind};
+use mail_parser::DateTime;
 use openworkplace_mail::{OpenError, open_message, open_summary};
-use openworkplace_sanitizer::{
-    Document, Options, RefKind, RemoteRef, Signal, TrackerKind, sanitize_html, sanitize_text,
-    to_html,
-};
+use openworkplace_sanitizer::message::{self, Person};
+use openworkplace_sanitizer::{Options, RemoteRef, TrackerKind, to_html};
 use openworkplace_store::{DirBlobStore, MessageQuery, Store};
 use openworkplace_types::mail::Summary;
 use openworkplace_types::meta::MessageRecord;
@@ -116,41 +114,31 @@ struct View {
     notes: Vec<String>,
 }
 
-fn addresses(list: Option<mail_parser::AddressList<'_>>) -> String {
-    list.map(|l| {
-        l.mailboxes()
-            .map(|m| {
-                person(
-                    m.name().unwrap_or_default(),
-                    m.address().unwrap_or_default(),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    })
-    .unwrap_or_default()
+fn addresses(list: &[Person]) -> String {
+    list.iter()
+        .map(|p| person(&p.name, &p.address))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Parse the raw message and pass every body part through the sanitizer.
 fn view(raw: &[u8], recipient: &str) -> Result<View, Error> {
-    let message = MessageParser::new()
-        .parse(raw)
-        .ok_or(Error::Open(OpenError::Corrupt))?;
     let options = Options {
         recipient: Some(recipient.to_owned()),
         ..Options::default()
     };
+    let message = message::read(raw, &options).ok_or(Error::Open(OpenError::Corrupt))?;
     let mut v = View {
-        from: addresses(message.from()),
-        to: addresses(message.to()),
-        subject: message.subject().unwrap_or_default().to_owned(),
+        from: addresses(&message.from),
+        to: addresses(&message.to),
+        subject: message.subject,
         text: String::new(),
         html: String::new(),
         refs: Vec::new(),
         omitted: 0,
-        notes: Vec::new(),
+        notes: message.notes,
     };
-    let add = |v: &mut View, document: &Document| {
+    for document in &message.bodies {
         let text = document.text();
         if !v.text.is_empty() && !v.text.ends_with('\n') {
             v.text.push('\n');
@@ -160,74 +148,14 @@ fn view(raw: &[u8], recipient: &str) -> Result<View, Error> {
         v.html.push('\n');
         v.refs.extend_from_slice(document.remote_refs());
         v.omitted = v.omitted.saturating_add(document.report().refs_omitted);
-    };
-    // The HTML body: its HTML parts, and the text parts that stand in for HTML.
-    for part in message.html_body() {
-        let (kind, content) = (part.kind(), part.text());
-        let sanitized = match (kind, content) {
-            (PartKind::Html, Some(html)) => sanitize_html(&html, &options),
-            (PartKind::Text, Some(text)) => sanitize_text(&text, &options),
-            _ => {
-                v.notes
-                    .push("a part that is not text is not shown".to_owned());
-                continue;
-            }
-        };
-        match sanitized {
-            Ok(document) => add(&mut v, &document),
-            Err(e) => v.notes.push(format!(
-                "a body part is not shown ({}); its remote references are not listed",
-                e.code()
-            )),
-        }
-    }
-    // Fall back to the text version when no part of the HTML version could be shown.
-    if v.text.trim().is_empty() && !v.notes.is_empty() {
-        for part in message.text_body() {
-            if matches!(part.kind(), PartKind::Text)
-                && let Some(text) = part.text()
-                && let Ok(document) = sanitize_text(&text, &options)
-            {
-                add(&mut v, &document);
-            }
-        }
     }
     Ok(v)
 }
 
-fn kind_name(kind: RefKind) -> &'static str {
-    match kind {
-        RefKind::Image => "image",
-        RefKind::Background => "background",
-        RefKind::Stylesheet => "stylesheet",
-        RefKind::Font => "font",
-        RefKind::Media => "media",
-        RefKind::Frame => "frame",
-        RefKind::Object => "object",
-        RefKind::Script => "script",
-        RefKind::LinkHint => "link-hint",
-        RefKind::Refresh => "refresh",
-        RefKind::FormAction => "form-action",
-        RefKind::Ping => "ping",
-        RefKind::Svg => "svg",
-        RefKind::Other => "other",
-    }
-}
-
-fn signal_name(signal: Signal) -> &'static str {
-    match signal {
-        Signal::Vendor => "known-tracker",
-        Signal::TinySize => "tiny-size",
-        Signal::Hidden => "hidden",
-        Signal::Recipient => "carries-recipient",
-        Signal::PathToken => "path-token",
-    }
-}
-
 fn blocked(r: &RemoteRef) -> String {
-    let mut line = format!("  [{}] {}", kind_name(r.kind), terminal::line(&r.url));
+    let mut line = format!("  [{}] {}", r.kind.as_str(), terminal::line(&r.url));
     if r.tracking_pixel {
-        let signals: Vec<_> = r.signals.iter().map(|s| signal_name(*s)).collect();
+        let signals: Vec<_> = r.signals.iter().map(|s| s.as_str()).collect();
         // Writing to a String cannot fail.
         let _ = write!(line, "  TRACKING PIXEL (signals: {})", signals.join(", "));
     }

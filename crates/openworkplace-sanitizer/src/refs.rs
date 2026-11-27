@@ -41,6 +41,29 @@ pub enum RefKind {
     Other,
 }
 
+impl RefKind {
+    /// A short stable name for people and logs.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RefKind::Image => "image",
+            RefKind::Background => "background",
+            RefKind::Stylesheet => "stylesheet",
+            RefKind::Font => "font",
+            RefKind::Media => "media",
+            RefKind::Frame => "frame",
+            RefKind::Object => "object",
+            RefKind::Script => "script",
+            RefKind::LinkHint => "link-hint",
+            RefKind::Refresh => "refresh",
+            RefKind::FormAction => "form-action",
+            RefKind::Ping => "ping",
+            RefKind::Svg => "svg",
+            RefKind::Other => "other",
+        }
+    }
+}
+
 /// A remote reference that was removed from the message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteRef {

@@ -6,7 +6,8 @@
 #
 #   docker compose up --build -d        (needs ../../kith-openworkplace; see Dockerfile)
 #   docker compose exec openworkplace openworkplace --help
-#   http://localhost:8080          (that name, not 127.0.0.1: passkeys are bound to it)
+#   http://localhost:8080          the web app, whose files are in the image
+#                                  (that name, not 127.0.0.1: passkeys are bound to it)
 #
 # Two database roles: `openworkplace` owns the schema and only migrates;
 # `openworkplace_app`, which row-level security binds, is what the server runs as. The

@@ -20,10 +20,10 @@ notes follow.
 - Multi-tenant: Postgres row-level security limits every transaction to one tenant, and
   the server refuses to run as a database role that could get around it.
 - A setup check for a domain's mail DNS records, with a fix for each failure.
-- The server side of the web app: the Kith hub embedded on the app's origin (passkey
-  sign-up), sign-in, browser device enrolment and a JMAP mail API that returns sealed
-  mail with the signed-in device's keys only. See [docs/web-api.md](docs/web-api.md). The
-  web client itself is not built yet.
+- A web app: the Kith hub embedded on the app's origin (passkey sign-up), sign-in,
+  adding the browser as a device, and reading mail that is decrypted and sanitized in the
+  browser (Rust compiled to WebAssembly), with remote content listed and never loaded. It
+  reads only: no compose. The API is in [docs/web-api.md](docs/web-api.md).
 - A Docker image.
 
 Design: [docs/design.md](docs/design.md). Requirements and decisions:
@@ -46,11 +46,8 @@ Compose starts Postgres, creates the restricted database role the server runs as
 the schema as its owner (the `migrate` service), then starts the server, which is given no
 owner credential. A volume from an earlier version is upgraded in place by the same steps.
 
-The web app listens on `http://localhost:8080` (use that name: passkeys are bound to
-it), in **trial mode**: whoever signs up at `/signup` and then signs in at `/auth/login`
-gets an account and an address on `openworkplace.test`. Until the web client is in the
-image, `/` serves nothing; the sign-up, sign-in and API routes work.
-`OPENWORKPLACE_APP_PORT` publishes another port.
+The web app listens on `http://localhost:8080`; `OPENWORKPLACE_APP_PORT` publishes
+another port. See [Try it in a browser](#try-it-in-a-browser).
 
 SMTP listens on `127.0.0.1:2525` and offers STARTTLS with a self-signed certificate made
 at each start (`OPENWORKPLACE_TLS_SELF_SIGNED=true`, for trials: a client can encrypt but
@@ -81,6 +78,40 @@ Send a message to the address, then read it:
 ow mail list --account ACCOUNT --device /var/lib/openworkplace/trial/device.key
 ow mail show MESSAGE --account ACCOUNT --device /var/lib/openworkplace/trial/device.key
 ```
+
+## Try it in a browser
+
+With Compose running, or [without Docker](#without-docker-for-the-server):
+
+1. Open `http://localhost:8080`. Use that name, not `127.0.0.1`: passkeys are bound to it.
+2. Choose **Sign in or create an account**, then **Create one**. Save the recovery key the
+   page offers, make a passkey, continue, and sign in with it. In **trial mode** this makes
+   an account with an address on `openworkplace.test`.
+3. **Open the approval page** (a new tab). Add the device to your identity, check that the
+   code matches, and approve with your passkey. The first tab then shows your mail.
+4. Choose **Send me a sample message** and open it. Its remote image and tracking pixel are
+   listed as blocked; nothing is loaded. To send mail of your own, use SMTP on
+   `127.0.0.1:2525` to the address shown at the top, then choose **Refresh**.
+
+The browser keeps its keys in its own storage. Clearing site data, or a private window,
+makes the next visit a new device, which cannot read earlier mail.
+
+### Without Docker for the server
+
+Needs Rust with the `wasm32-unknown-unknown` target, the `wasm-bindgen` command of the
+version in `Cargo.lock` (`scripts/build-web.sh` says which) and a database prepared as in
+[Database](#database).
+
+```bash
+scripts/build-web.sh dist/web
+cargo build --release -p openworkplace-server --features embedded-hub
+```
+
+Run `openworkplace migrate`, then `openworkplace serve` with the settings under
+[Web app](#web-app), `OPENWORKPLACE_WEB_DIR=dist/web`, `OPENWORKPLACE_TRIAL=true`,
+`OPENWORKPLACE_BINDING_KEY_FILE`, and for SMTP on this machine only
+`OPENWORKPLACE_SMTP_AUTH=none`. `scripts/web-smoke.mjs` does all of this, with a throwaway
+database and a headless Chrome.
 
 ## Real identities
 
@@ -160,5 +191,8 @@ scripts/check.sh
 
 That formats, lints, tests, builds the browser crates for wasm32 and runs
 `scripts/smoke.sh`, which needs Docker for a throwaway Postgres, `python3` and `openssl`.
+With Google Chrome and Node 22 or later it also runs `scripts/web-smoke.mjs`: the web
+client in a headless Chrome with a virtual passkey. The database tests run when
+`OPENWORKPLACE_TEST_DATABASE_URL` is set (`scripts/test-db.sh`).
 
 Apache-2.0. See [LICENSE](LICENSE).
