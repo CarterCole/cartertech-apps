@@ -449,13 +449,19 @@ impl Directory {
         );
         let mut gone = BTreeSet::new();
         for id in &due {
-            let revocation = log.iter().position(|e| {
-                matches!(&e.body, EventBody::RevokeDevice { device_id, .. } if device_id == *id)
-            });
-            // The identity as it was just before, which knows the device.
-            let before = revocation
-                .and_then(|at| log.get(..at))
-                .and_then(|log| verify(log, &state.did).ok())
+            // The identity as it last was with the device: just before the event that
+            // revoked it, which names it or is a rotation that revoked them all.
+            let before = log
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, e)| match &e.body {
+                    EventBody::RevokeDevice { device_id, .. } => device_id == *id,
+                    EventBody::Rotate { revoke_devices, .. } => *revoke_devices,
+                    _ => false,
+                })
+                .filter_map(|(at, _)| verify(log.get(..at)?, &state.did).ok())
+                .find(|before| before.device(id).is_some())
                 .ok_or(DirectoryError::Untrusted("key log"))?;
             gone.extend(before.device(id).and_then(xkey));
             gone.extend(

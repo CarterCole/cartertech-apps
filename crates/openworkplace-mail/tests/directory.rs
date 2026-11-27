@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use common::{Db, Holder, Person, now, public};
-use kith_core::kel::Event;
+use kith_core::kel::{Event, EventBody, new_inception, next_event};
+use kith_core::keys::{KeyType, LocalSigner};
+use kith_core::policy::SignerPolicy;
 use openworkplace_mail::{BindingKey, Directory, DirectoryError, LogSource, Marks};
 use openworkplace_store::{CrossTenant, Store};
 use openworkplace_types::AccountScope;
@@ -517,6 +519,45 @@ async fn damaged_key_state_gives_no_keys() {
     let d = restarted(&db, &dir);
     assert_eq!(keys(&d, b.account).await.unwrap_err(), "key_state");
     std::fs::remove_dir_all(dir).unwrap();
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_rotation_that_revokes_every_device_is_acted_on() {
+    let Some(db) = Db::new().await else { return };
+    let d = directory(&db);
+    let a = account(&db).await;
+    // An identity whose rotation key is kept.
+    let manage = LocalSigner::generate(KeyType::Ed25519);
+    let rotation = LocalSigner::generate(KeyType::Ed25519);
+    let next = SignerPolicy::single(&rotation.id);
+    let mut inception = new_inception(SignerPolicy::single(&manage.id), &next, vec![]);
+    inception.sign(&manage).unwrap();
+    let mut person = Person {
+        manage,
+        log: vec![inception],
+    };
+    let phone = person.device("phone", None);
+    let key = ExchangeKey::generate();
+    let record = phone.record(&person.did(), None, &key, now() - 10, now() + DAY);
+    d.bind(a, &person.did(), Some(person.log.clone()))
+        .await
+        .unwrap();
+    d.register(a, &[record]).await.unwrap();
+    let mut rotate = next_event(
+        &person.state(),
+        EventBody::Rotate {
+            rotation: next,
+            manage: SignerPolicy::single(&person.manage.id),
+            next: SignerPolicy::single(LocalSigner::generate(KeyType::Ed25519).id).digest(),
+            revoke_devices: true,
+        },
+    );
+    rotate.sign(&rotation).unwrap();
+    person.log.push(rotate);
+    assert!(person.state().revoked.contains("phone"));
+    d.update_log(a, Some(person.log.clone())).await.unwrap();
+    assert_eq!(keys(&d, a).await.unwrap_err(), "no_recipient_key");
     db.drop().await;
 }
 

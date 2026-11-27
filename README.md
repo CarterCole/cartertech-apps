@@ -35,6 +35,10 @@ notes follow.
   members with a role and a choice of history, removal with a new key, keys for a new
   device, send-as and send-on-behalf. All signing and sealing happens in the browser. See
   [Shared mailboxes](#shared-mailboxes).
+- Hardening: the browser stores its keys only sealed; rate, connection and time limits on
+  the web app and SMTP; sign-up by invitation outside trial mode; only the hub routes the
+  app uses; a database put back cannot revive a revoked device, whose wraps are deleted; a
+  container health check.
 - A Docker image (about 46 MB) with the web client.
 
 Design: [docs/design.md](docs/design.md). Requirements and decisions:
