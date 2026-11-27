@@ -225,6 +225,27 @@ by path: `../../kith-openworkplace` (the local worktree). Replace this with a gi
 dependency on the tag before anyone else builds the project; CI and the Docker build need
 it too.
 
+## Second slice (M1b): sign in and read mail in the browser
+
+> Open the web app, create a passkey account, add this browser as a device, receive mail
+> and read it in the browser, with remote content blocked. Done when a headless-Chrome test
+> with a virtual passkey does exactly that against the running server and Docker image.
+
+| Part | Decision |
+|---|---|
+| Hub | The trial and Docker image embed `kith-hub` (feature `embedded-hub`) on the app's own origin, with browser sign-up on. An external hub (`accounts.cartercole.net`) needs Kith K6 (browser device joins across origins) and comes later. |
+| Sign-in | The server is the OIDC client of the hub (code flow with PKCE, a backend for frontend). The browser holds only a `HttpOnly`, `SameSite=Strict` session cookie; state-changing requests also need a same-origin check. |
+| This browser as a device | The client makes a signing key and an X25519 receive key, joins them to the identity through the hub's join flow (§7.13: the person approves with their passkey), and uploads a signed receive-key record, which the server verifies against the key log as for any device. |
+| Session bound to a device | The session counts for mail only after the browser signs a server nonce with its device key and the device is active in the key log. The API returns key wraps for that device only. |
+| Accounts | In trial mode the first sign-in creates the account, binds it to the identity and gives it an address on the trial domain. Otherwise an administrator creates it. |
+| API | JMAP: session, `Mailbox/get`, `Email/query` (by mailbox, newest first), `Email/get` with a `sealed` property (object ids and this device's wraps), and blob download, under `https://apps.cartercole.net/ns/jmap/sealed`. |
+| Client | `openworkplace-web`, Leptos rendered in the browser. It decrypts with Kith's vault in WASM, sanitizes with `openworkplace-sanitizer`, and shows the result in a sandboxed `iframe` without scripts under a strict Content-Security-Policy. Remote content is listed, never loaded. |
+| Build | `cargo` and the `wasm-bindgen` CLI (the version in `Cargo.lock`), no bundler; the server serves the built files. |
+
+Known limits of this slice: device keys are stored in IndexedDB as bytes rather than
+non-extractable WebCrypto keys; a new browser sees only mail that arrives after it joins;
+no compose, no offline replica, one hub.
+
 ## Known gaps in the first slice
 
 - **Recipient keys** (see "Recipient keys"): revoking a device stops new wraps but does not
