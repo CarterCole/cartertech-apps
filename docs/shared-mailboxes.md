@@ -344,15 +344,16 @@ of mail, a wider loss than one personal key; the server's directory can mislead 
 the server serves the web client, so it can serve one that leaks keys; trial org custody lets the server administer
 sharing.
 
-Questions for the owner:
+Owner's answers (requirements.md):
 
-1. While a rekey is due, should shared mail be **deferred** (`451`, recommended; senders give up after days) or
-   delivered to the old key that a removed reader holds?
-2. Hosted: do **only the tenant's admins** hold the org keys (recommended; losing them and the recovery key strands
-   the tenant), or does CarterTech keep a recovery share?
-3. Should tenant admins hold standing rights over **every** shared mailbox (this design), or only over mailboxes
-   they are added to (no container grant; the org key then signs each new manager)?
-4. Does delegation include **reading and filing a person's own mail**? That needs a ring and nodes for personal
-   mailboxes, and only mail sealed afterwards, or re-wrapped by the person, would be readable.
+1. A due rekey **defers** shared mail.
+2. Org keys: **the admin chooses at tenant setup**, with a warning, whether only the company's
+   admins hold them or CarterTech also keeps a recovery share.
+3. Admins hold rights **only over mailboxes they are added to** (no container grant; the org
+   key signs each new manager).
+4. Delegation is **send-as only** for now.
+
+Still open:
+
 5. Until Kith has per-member log views, may every person with a grant in a tenant see its **whole sharing log**
    (recommended, so browsers can verify who may hand them keys), or must they trust the server's list?
