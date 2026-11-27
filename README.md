@@ -162,6 +162,12 @@ CREATE DATABASE openworkplace OWNER ow_owner;
 | `OPENWORKPLACE_DATABASE_OWNER_URL_FILE` | URL of the owner (`migrate` only), direct to the database, not through a transaction pooler. |
 | `OPENWORKPLACE_DATABASE_RUNTIME_ROLE` | The role `migrate` grants to. Unset: whoever the runtime URL connects as. |
 
+`OPENWORKPLACE_KEY_STATE_DIR` (default `key-state` in the blob directory) remembers outside
+the database how far each key log, receive-key chain and shared key has been seen, so that
+a database put back does not revive a revoked device. Do not restore it together with the
+database ([docs/design.md](docs/design.md#key-state)). Revoking a device also deletes the
+copies of message keys that were sealed to it.
+
 Run `openworkplace migrate` before the first `serve` and after every upgrade. `serve` and
 the other commands stop with `unsafe_database` if the schema is behind or the role could
 cross tenants, and `/readyz` answers `503` with `"isolation": false` if that changes while

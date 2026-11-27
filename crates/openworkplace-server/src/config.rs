@@ -39,6 +39,7 @@ const TRIAL_DOMAIN: &str = "OPENWORKPLACE_TRIAL_DOMAIN";
 const APP_LIMITS: &str = "OPENWORKPLACE_APP_LIMITS";
 const BEHIND_PROXY: &str = "OPENWORKPLACE_APP_BEHIND_PROXY";
 const SIGNUP: &str = "OPENWORKPLACE_SIGNUP";
+const KEY_STATE_DIR: &str = "OPENWORKPLACE_KEY_STATE_DIR";
 
 /// A source of settings: the process environment, or a map in tests.
 pub struct Env(HashMap<String, String>);
@@ -311,6 +312,15 @@ impl Env {
             })
     }
 
+    /// Where what must not go back with the database is remembered: the directory
+    /// named, or `key-state` among the blobs; none if neither is set.
+    pub fn key_state_dir(&self) -> Option<PathBuf> {
+        match self.get(KEY_STATE_DIR) {
+            Some(dir) => Some(PathBuf::from(dir)),
+            None => self.blob_dir().ok().map(|blobs| blobs.join("key-state")),
+        }
+    }
+
     /// The directory of the blob store.
     pub fn blob_dir(&self) -> Result<PathBuf, Error> {
         self.get("OPENWORKPLACE_BLOB_DIR")
@@ -406,6 +416,8 @@ pub struct ServeConfig {
     pub database_url: Zeroizing<String>,
     /// The blob directory.
     pub blob_dir: PathBuf,
+    /// What is remembered outside the database.
+    pub key_state_dir: PathBuf,
     /// The binding secret.
     pub binding_key: BindingKey,
     /// The Kith hub.
@@ -505,6 +517,10 @@ impl ServeConfig {
         Ok(ServeConfig {
             database_url: env.database_url()?,
             blob_dir: env.blob_dir()?,
+            key_state_dir: match env.key_state_dir() {
+                Some(dir) => dir,
+                None => env.blob_dir()?,
+            },
             binding_key: env.binding_key()?,
             hub: env.hub()?,
             hostname: env.hostname()?,

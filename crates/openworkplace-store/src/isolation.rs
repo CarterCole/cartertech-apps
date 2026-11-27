@@ -26,7 +26,7 @@ const TABLES: [(&str, &str); 25] = [
     ("object", "SELECT, INSERT, UPDATE (state, size), DELETE"),
     ("message", "SELECT, INSERT"),
     ("message_mailbox", "SELECT, INSERT"),
-    ("object_wrap", "SELECT, INSERT"),
+    ("object_wrap", "SELECT, INSERT, DELETE"),
     ("change_log", "SELECT, INSERT"),
     (
         "web_session",

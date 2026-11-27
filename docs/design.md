@@ -75,14 +75,38 @@ decides, at RCPT and again at ingest, which keys its mail is sealed to, using
 - **The database is not trusted.** It holds copies, verified on every use. The bindings of
   account to identity and of address to account carry an HMAC made with the key in
   `OPENWORKPLACE_BINDING_KEY_FILE`, which is not in the database, so writing rows cannot
-  add a recipient or move an address to another account. A running process also remembers
-  the longest log and newest records it accepted and does not go back.
+  add a recipient or move an address to another account.
+- **Nothing goes back.** The longest log, the newest record of each device and the newest
+  scope accepted are remembered outside the database ([below](#key-state)), so a database
+  put back to an earlier state, or rewritten, does not revive a revoked device, an earlier
+  key or a wider scope, also after a restart. An older log is replaced by the one
+  remembered; a shorter or different record chain defers the account's mail.
+- **Revoked devices lose their wraps.** When the server takes up a log that revokes a
+  device (a delivery, a request of the account, `identity update`), it deletes the wraps of
+  that device's keys, except a key an active device also holds. Mail that only revoked
+  devices could open is then gone for good. A database put back brings the rows back; the
+  next process to look deletes them again.
 
 What someone who can **write to the database** can still do: delete or break rows (mail is
-deferred or lost), and, across a server restart, restore an earlier state of one identity:
-an older key log (which brings back a device revoked since, or drops a recovery kit added
-since) or a shorter record chain (an earlier key of the same device, while unexpired). A
-hub closes the key-log half of this; nothing yet keeps the record numbers across restarts.
+deferred or lost), or add back wraps of a revoked device while a process runs (what that
+device could already read).
+
+### Key state
+
+`OPENWORKPLACE_KEY_STATE_DIR` (default `key-state` in the blob directory; Compose's data
+volume, which is not the database's) holds one small file per account, shared mailbox and
+scoped device, written before the keys it concerns are used. The server and admin commands
+share it, as the same operating-system user.
+
+- **Back it up apart from the database, and never put an old copy back with an old
+  database**: that is the rollback it exists to notice. Losing it forgets what was seen;
+  the server then trusts the database as it finds it.
+- After a deliberate restore of an older database, accounts whose records are behind defer
+  mail (`451`, `untrusted_keys`). Stop the server and delete their
+  `identity-ACCOUNT.json` files only after checking that no revocation is lost.
+- A file that cannot be read or written defers what depends on it (`key_state`).
+- It does not help against someone who can write this directory. Two servers on separate
+  directories each remember only what they saw.
 
 What a **compromised server** (its process, host or binding key) can do: it receives every
 inbound message in plaintext before sealing it, so it can read or copy new mail, seal it
@@ -591,10 +615,11 @@ position.
 - **Admin-held org keys** (step 9): the choice is a recorded setting with no effect.
 - **Cross-tenant restriction** (step 9): grants to people of other tenants are always
   allowed. External hubs and chartered tenants (G7) are not followed.
-- The database alone is trusted for which devices hold a ring's keys: someone who writes
-  to it can hide a *device* revocation from rekey detection by deleting its share rows (a
-  revoked *grant* is in the signed log and cannot be hidden), or drop a device scope
-  across a restart.
+- Which devices were given a ring's key, the newest lineage and the newest key sealed to
+  are remembered in the [key state](#key-state), so deleting share rows does not hide a
+  device revocation and a ring does not go back (a revoked *grant* is in the signed log in
+  any case). A key shared by a server without that state, or before this was added and
+  already deleted, is not known.
 - A device with no history grant on record counts as holding all history.
 - The hub rereads a whole log for each heartbeat, replicas are rebuilt at start, and
   every ring is checked each round: fine for a trial, not for large logs.
@@ -606,11 +631,10 @@ position.
 
 ## Known gaps in the first slice
 
-- **Recipient keys** (see "Recipient keys"): revoking a device stops new wraps but does not
-  yet delete its old ones; record numbers are not remembered across a restart; an
-  administrator imports records (devices cannot upload them, and the Kith CLI cannot make
-  them); one hub, no witnesses, and logs are fetched only when mail or a command needs
-  them. The binding key cannot be rotated.
+- **Recipient keys** (see "Recipient keys"): an administrator imports records (devices
+  cannot upload them, and the Kith CLI cannot make them); one hub, no witnesses, and logs
+  are fetched only when mail or a command needs them, so a revoked device's wraps are
+  deleted only then. The binding key cannot be rotated.
 - **Hub charters and DPoP** are not enforced by the server yet; grants are
   ([Shared mailboxes](#shared-mailboxes-and-send-as)).
 - **No spam filtering.** The Docker image has no health check yet (the

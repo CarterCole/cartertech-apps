@@ -51,6 +51,9 @@ Settings come from the environment:
                                     the role migrate grants to (the one the runtime URL
                                     connects as)
   OPENWORKPLACE_BLOB_DIR            directory of sealed raw messages (serve, mail)
+  OPENWORKPLACE_KEY_STATE_DIR       how far key logs, records and shared keys were seen,
+                                    so a database put back is noticed (key-state in the
+                                    blob directory; never restore it with the database)
   OPENWORKPLACE_BINDING_KEY_FILE    secret binding accounts to identities and addresses to
                                     accounts (serve, address, identity, device add)
   OPENWORKPLACE_KITH_HUB_URL        Kith hub to fetch key logs from (none: file imports only)

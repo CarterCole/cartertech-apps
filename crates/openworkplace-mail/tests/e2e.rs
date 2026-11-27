@@ -711,6 +711,65 @@ async fn wrapped_to(s: &Stack, account: AccountScope) -> Vec<KeyId> {
 const PLAIN: &str = "From: a@sender.example\r\nSubject: s\r\n\r\nhi\r\n";
 
 #[tokio::test]
+async fn a_revoked_device_loses_the_wraps_it_had() {
+    let Some(s) = Stack::new().await else { return };
+    let (phone, laptop) = (ExchangeKey::generate(), ExchangeKey::generate());
+    let (account, mut person) = s.owned(&["bob@example.com"], &[&phone, &laptop]).await;
+    let (other, _) = s
+        .owned(&["ann@example.com"], &[&ExchangeKey::generate()])
+        .await;
+    let mut client = s.serve(Arc::new(NoAuthentication)).await;
+    assert_eq!(client.command("EHLO client.example").await, 250);
+    let to = ["bob@example.com", "ann@example.com"];
+    for recipient in to {
+        let (code, text) = client.mail("a@sender.example", &[recipient], PLAIN).await;
+        assert_eq!(code, 250, "{text}");
+    }
+    let key_of = |key: &ExchangeKey| KeyId::of(&key.public());
+    let count = |wraps: &[KeyId], key| wraps.iter().filter(|w| **w == key).count();
+    let before = wrapped_to(&s, account.scope()).await;
+    assert_eq!(count(&before, key_of(&phone)), 3);
+    assert_eq!(count(&before, key_of(&laptop)), 3);
+    let others = wrapped_to(&s, other.scope()).await;
+    // What a backup taken now would bring back.
+    s.db.sql("CREATE TABLE saved_wrap AS SELECT * FROM object_wrap")
+        .await;
+
+    person.revoke("device-0");
+    s.directory
+        .update_log(account.scope(), Some(person.log.clone()))
+        .await
+        .unwrap();
+    let after = wrapped_to(&s, account.scope()).await;
+    assert_eq!(count(&after, key_of(&phone)), 0);
+    assert_eq!(count(&after, key_of(&laptop)), 3);
+    assert_eq!(wrapped_to(&s, other.scope()).await, others);
+    // The mail is still the laptop's to read.
+    let listed = s
+        .store
+        .messages(account.scope(), MessageQuery::default())
+        .await
+        .unwrap();
+    open_message(&s.store, &s.blobs, account.scope(), listed[0].id, &laptop)
+        .await
+        .unwrap();
+    // A database put back as it was loses them again when a server next looks.
+    s.db.sql("INSERT INTO object_wrap SELECT * FROM saved_wrap ON CONFLICT DO NOTHING")
+        .await;
+    assert_eq!(
+        count(&wrapped_to(&s, account.scope()).await, key_of(&phone)),
+        3
+    );
+    let restarted = Directory::new(Arc::new(s.store.clone()), binding());
+    restarted.recipients(account.scope()).await.unwrap();
+    assert_eq!(
+        count(&wrapped_to(&s, account.scope()).await, key_of(&phone)),
+        0
+    );
+    s.drop().await;
+}
+
+#[tokio::test]
 async fn a_revoked_device_gets_nothing_new_and_then_mail_is_deferred() {
     let Some(s) = Stack::new().await else { return };
     let (phone, laptop) = (ExchangeKey::generate(), ExchangeKey::generate());

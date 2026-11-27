@@ -862,6 +862,15 @@ async fn a_shared_mailbox_takes_mail_gains_and_loses_members() {
     );
     revoke.sign(&bob.device.signer).unwrap();
     log.push(revoke);
+    // Whoever writes to the database deletes what shows the device was given the key.
+    let hidden = server
+        .sql(&format!(
+            "DELETE FROM ring_share WHERE device = '{}' AND did = '{}'",
+            bob.device.id,
+            bob.did()
+        ))
+        .await;
+    assert!(hidden > 0);
     let put = laptop.put(&url, serde_json::to_value(&log).unwrap()).await;
     assert_eq!(put.status, 200, "{}", put.text());
     assert_eq!(

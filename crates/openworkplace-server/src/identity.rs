@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kith_core::kel::Event;
-use openworkplace_mail::{Directory, MAX_LOG_BYTES};
+use openworkplace_mail::{Directory, DirectoryError, MAX_LOG_BYTES, Marks};
 use openworkplace_store::Store;
 use openworkplace_types::vault::rkey::ReceiveKey;
 use openworkplace_types::{AccountId, AccountScope};
@@ -21,7 +21,17 @@ use crate::terminal;
 
 /// The directory over `store`, with the hub if one is configured.
 pub fn directory(env: &Env, store: Arc<dyn Store>) -> Result<Directory, Error> {
-    with_hub(Directory::new(store, env.binding_key()?), env.hub()?)
+    let directory = Directory::new(store, env.binding_key()?);
+    let directory = match env.key_state_dir() {
+        Some(dir) => directory.with_marks(marks(&dir)?),
+        None => directory,
+    };
+    with_hub(directory, env.hub()?)
+}
+
+/// The key state kept in `dir`.
+pub fn marks(dir: &Path) -> Result<Marks, Error> {
+    Marks::open(dir).map_err(|e| DirectoryError::Marks(e).into())
 }
 
 pub fn with_hub(directory: Directory, hub: Option<HubConfig>) -> Result<Directory, Error> {

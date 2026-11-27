@@ -221,7 +221,8 @@ pub async fn run(env: &Env) -> Result<(), Error> {
              log is imported (identity update)"
         );
     }
-    let directory = Directory::new(Arc::new(store.clone()), config.binding_key);
+    let directory = Directory::new(Arc::new(store.clone()), config.binding_key)
+        .with_marks(identity::marks(&config.key_state_dir)?);
     #[cfg(feature = "embedded-hub")]
     let hub = match &config.web.hub_data {
         Some(data) => Some(

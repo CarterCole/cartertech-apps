@@ -1298,6 +1298,23 @@ impl Store for PgStore {
         Ok(())
     }
 
+    async fn delete_wraps(&self, scope: AccountScope, ids: &[KeyId]) -> Result<u64> {
+        let (mut tx, keys) = self.open(scope).await?;
+        let ids: Vec<Vec<u8>> = ids.iter().map(|id| id.0.to_vec()).collect();
+        let deleted = sqlx::query(
+            "DELETE FROM object_wrap WHERE tenant_no = $1 AND account_no = $2 \
+             AND key_id = ANY ($3)",
+        )
+        .bind(keys.tenant)
+        .bind(keys.account)
+        .bind(ids)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
     async fn wraps(
         &self,
         scope: AccountScope,
