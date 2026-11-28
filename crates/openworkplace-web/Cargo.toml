@@ -21,10 +21,6 @@ thiserror.workspace = true
 data-encoding = "2"
 # MIT OR Apache-2.0. A domain in other letters to its A-labels, for recipient addresses.
 idna = "1"
-# Apache-2.0 OR MIT. Draws PDF pages as images in the browser, for previews: pure Rust,
-# so nothing of a document runs as script. The standard fonts are built in; the large
-# character maps of fonts a PDF leaves out (CJK) are not.
-hayro = { version = "0.9", default-features = false, features = ["embed-fonts"] }
 
 [dev-dependencies]
 serde_bytes = "0.11"

@@ -1,7 +1,8 @@
 //! OpenWorkplace's web client (`docs/design.md`, "Web client"): sign in, add this
 //! browser as a device, read sealed mail, and write and send it. It calls the API of
 //! `docs/web-api.md`, decrypts with Kith's vault in the browser and shows a message only
-//! as the sanitizer wrote it, in a frame that runs nothing and loads nothing.
+//! as the sanitizer wrote it, in a frame that runs nothing and loads nothing. The one
+//! JavaScript island is the PDF preview (`pdf/frame.js`, PDF.js, in a sandboxed frame).
 //!
 //! What decides something is in modules that need no browser, so it is tested natively:
 //! [`api`] (what the server says), [`device`] (this browser's keys and what they sign),

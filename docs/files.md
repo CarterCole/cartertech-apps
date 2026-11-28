@@ -144,15 +144,41 @@ session lists each shared folder as an account.
 
 Browse with breadcrumbs, new folder, upload by button and drag and drop, download, rename,
 move, trash, version history with restore, sharing, "Shared with me". Previews of images
-PDFs and text are drawn in `iframe sandbox=""` under `default-src 'none'; img-src data:`:
+and text are drawn in `iframe sandbox=""` under `default-src 'none'; img-src data:`:
 nothing in a file can run or load. What a file is comes from its bytes; SVG and HTML are
-only ever shown as text. PDF pages (the first 10) are rasterised in WASM by the `hayro`
-crate rather than by PDF.js, which would have meant vendoring a JavaScript package; the
-owner can overrule. It costs module size (9.2 MB, 3.0 MB gzipped, from 2.8 and 1.04), and
-the renderer runs in the app's own module, so a PDF that makes it panic stops the page
-until it is reloaded. Moving it to a worker with its own module would fix both.
+only ever shown as text. PDFs go to the [PDF preview](#pdf-preview).
 
 A download is gathered as browser blobs and saved only after the last chunk verified.
+
+### PDF preview
+
+PDF.js (`pdfjs-dist` 6.5.438, [vendored as published](../crates/openworkplace-web/vendor/pdfjs/README.md))
+in a sandboxed frame (owner decision, [requirements.md](requirements.md)). The frame is
+`crates/openworkplace-web/pdf/`, the app's side of it `js/pdf-host.js`; no npm or bundler
+is part of the build.
+
+| Part | How |
+|---|---|
+| Isolation | `iframe sandbox="allow-scripts" allow=""`, never with `allow-same-origin`: an opaque origin, with no way to the app's page, storage, cookies or session |
+| Its policy | Sent as the header of `/pdfjs/frame.html`: `sandbox allow-scripts; default-src 'none'; script-src` and `connect-src` the app's `/pdfjs/` only; `worker-src blob:`; `style-src` its one stylesheet; `frame-ancestors 'self'`. No `eval`, WebAssembly, images, forms or other requests. The `sandbox` directive keeps the origin opaque however the page is reached. |
+| Headers | The server's only changes: `frame.html` may be framed by the app (`X-Frame-Options: SAMEORIGIN`), and the other files under `/pdfjs/` carry `Access-Control-Allow-Origin: *`, without credentials, because an opaque origin fetches them by CORS. They are the same public files for anyone. Everything else is served as before. |
+| In and out | The file is decrypted and verified by the app, which sends its bytes by `postMessage`. The app hears only `ready`, `pages` (a whole number) and `error` (one of five codes, shown in the app's own words), each from that frame, of origin `null`, with exactly those fields. |
+| What of a PDF acts | Nothing. PDF.js's scripting sandbox and QuickJS are not vendored, XFA is off, no annotation layer is made (annotations are painted, so no link or button exists), and attachments are not offered. |
+| A bad file | Parsing runs in one worker and drawing in another (`OffscreenCanvas`), so the frame stays free to stop them: after 20 s for the document with its first page, or for a later page, and on any failure. The app removes the frame and says why; it also gives up itself after 30 s without a first page. Images over 32 million pixels are left out; a drawn page is at most 16 million pixels. |
+| Viewing | One page at a time, read and drawn when asked for. Previous, next and a page number; zoom out, in and fit to width; Page Up, Page Down, `+`, `-`, `0`; a text layer for selection and screen readers; light and dark. A password-protected PDF is not opened. |
+
+What it rests on, and does not do:
+
+- A flaw that let a PDF run script in the frame would find one document's bytes there. The
+  policy refuses requests elsewhere and the app's `frame-src 'self'` refuses navigating
+  away, but browsers do not enforce a CSP on connection hints or WebRTC
+  ([research/tracking.md](research/tracking.md)), so such script could still leak. Keeping
+  PDF.js current is the defence.
+- The frame has a process of its own where the browser isolates sandboxed frames (desktop
+  Chrome). Elsewhere a hang of the frame's own thread, or its memory use, can slow or end
+  the tab; the two workers keep the usual causes off that thread.
+- A browser without `OffscreenCanvas` draws in the frame's thread, in slices.
+- There is no memory limit but the browser's; the time limits bound how long a file works.
 
 ## 8. Build order
 
@@ -166,8 +192,12 @@ A download is gathered as browser blobs and saved only after the last chunk veri
 | 6 | headless-Chrome flows, documents |
 
 All six are built. Tests: `openworkplace-types::files`, the server's
-`tests/shared/files.rs`, the web client's `files` and `preview`, and the Files part of
-`scripts/web-smoke.mjs`. Not run against the Docker image.
+`tests/shared/files.rs`, the web client's `files` and `preview`, the server's `web` (the
+PDF frame's headers and types), and the Files part of `scripts/web-smoke.mjs`: a PDF is
+drawn (pixels and text), a PDF with scripts and links does nothing, a corrupt and an
+endless one only show an error, the frame is refused everything but its files, and no
+request leaves the app's origin. The PDF preview has not been run against the Docker image,
+and only in Chrome.
 
 ## 9. Left out
 
@@ -179,8 +209,8 @@ All six are built. Tests: `openworkplace-types::files`, the server's
 - Search, thumbnails, offline replica, push (`FileNode/changes`), `/query`, WebDAV, quotas
   per tenant or configurable limits, version pruning and retention.
 - Resuming a broken upload (it starts again; the parts are swept).
-- PDF.js and text selection in PDFs; the character maps of fonts a PDF leaves out (CJK);
-  previews above 32 MiB; office documents.
+- In PDFs: search, printing, thumbnails, continuous scrolling, rotation, passwords,
+  filling forms and following links. Previews above 32 MiB; office documents.
 - Folder upload, selecting several items, thumbnails, sorting; a progress bar or cancel.
 - The Files screen does not refresh itself. Keys for a member's new device are sent when
   the owner opens the folder's Sharing and presses the button.

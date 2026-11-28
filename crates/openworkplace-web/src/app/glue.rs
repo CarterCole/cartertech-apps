@@ -1,4 +1,4 @@
-//! The bindings of `js/glue.js`.
+//! The bindings of `js/glue.js` and `js/pdf-host.js`.
 
 use js_sys::{Array, Function, Uint8Array};
 use wasm_bindgen::prelude::*;
@@ -93,6 +93,13 @@ extern "C" {
     /// Offer a download to be saved.
     #[wasm_bindgen(js_name = saveFile)]
     pub fn save_file(pieces: &Array, name: &str);
+}
+
+#[wasm_bindgen(module = "/js/pdf-host.js")]
+extern "C" {
+    /// Show a PDF, in its sandboxed frame, in the element of that id once it is there.
+    #[wasm_bindgen(js_name = showPdf)]
+    pub fn show_pdf(id: &str, bytes: &[u8]);
 }
 
 /// The octets of a file from `start` to `end`.

@@ -2,3 +2,7 @@ Kin
 Copyright 2026 Carter Cole
 
 Licensed under the Apache License, Version 2.0. See LICENSE.
+
+The web client includes PDF.js (pdfjs-dist 6.5.438), Copyright Mozilla Foundation and the
+PDF.js contributors, Apache License 2.0, with character maps, standard fonts and image
+decoders under their own licences. See crates/openworkplace-web/vendor/pdfjs/.

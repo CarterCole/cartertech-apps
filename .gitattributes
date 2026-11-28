@@ -1,0 +1,2 @@
+# Vendored files keep their octets, which are checked against checksums.
+crates/openworkplace-web/vendor/** -text linguist-vendored

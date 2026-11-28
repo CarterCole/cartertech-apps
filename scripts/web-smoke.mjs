@@ -13,9 +13,12 @@
 // mail nor send as the address.
 //
 // Then files: folders and uploads by button and drag and drop (one in several parts),
-// previews of a PDF, an image and text in a frame that loads nothing, download, versions
-// and restore, rename, move, trash; and a folder shared with the first account, which
-// writes in it and is removed.
+// previews of an image and text in a frame that loads nothing, and of PDFs in the sandboxed
+// PDF.js frame (pixels and text, pages and zoom by button and key, light and dark; a PDF
+// with scripts and links does nothing, a corrupt one and one that never finishes show an
+// error and leave the app usable; the frame can reach nothing but its own files),
+// download, versions and restore, rename, move, trash; and a folder shared with the first
+// account, which writes in it and is removed.
 //
 //   scripts/web-smoke.mjs      needs Node 22 or later (no packages), Google Chrome, cargo,
 //                              the wasm-bindgen command (scripts/build-web.sh) and Docker
@@ -270,6 +273,8 @@ class Page {
   async eval(expression) {
     const { result, exceptionDetails } = await this.send("Runtime.evaluate", {
       expression,
+      // A frame's, when this stands for a frame.
+      contextId: this.contextId,
       returnByValue: true,
       awaitPromise: true,
       userGesture: true,
@@ -383,7 +388,8 @@ async function browser(tmp, name = "chrome-profile") {
   assert.ok(address, "Chrome did not say where its DevTools are");
   const cdp = await Cdp.connect(address);
 
-  const seen = { requests: [], problems: [], pages: [], failures: [] };
+  // `worlds`: each frame's own script context, by frame.
+  const seen = { requests: [], problems: [], pages: [], failures: [], dialogs: [], worlds: new Map() };
   // Every target, frames included, is watched before it runs its first line.
   const autoAttach = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true };
   async function attached({ sessionId, targetInfo, waitingForDebugger }) {
@@ -391,7 +397,9 @@ async function browser(tmp, name = "chrome-profile") {
     // Queued in this order and not awaited one by one: some are answered only once the
     // target runs.
     const first = [
-      send("Network.enable"),
+      // A worker that cannot be watched would be a hole in the check of requests, which
+      // asserts that the PDF workers' own fetches were seen.
+      targetInfo.type.endsWith("worker") ? send("Network.enable").catch(() => {}) : send("Network.enable"),
       send("Runtime.enable"),
       send("Log.enable").catch(() => {}),
       send("Target.setAutoAttach", autoAttach),
@@ -438,6 +446,10 @@ async function browser(tmp, name = "chrome-profile") {
     } else if (method === "Network.requestWillBeSent") {
       const { url, method, postData } = params.request;
       seen.requests.push({ url, method, body: postData, sessionId });
+    } else if (method === "Runtime.executionContextCreated" && params.context.auxData?.isDefault) {
+      seen.worlds.set(params.context.auxData.frameId, params.context.id);
+    } else if (method === "Page.javascriptDialogOpening") {
+      seen.dialogs.push(params.message);
     } else if (method === "Network.webSocketCreated") {
       seen.requests.push({ url: params.url, method: "WEBSOCKET", sessionId });
     } else if (method === "Runtime.exceptionThrown") {
@@ -1326,6 +1338,304 @@ async function downloaded(browser, selector, directory, name) {
   throw new Error(`${name} was not downloaded: ${readdirSync(directory)}`);
 }
 
+/** A PDF of these objects, numbered from 1, the first its catalog. ASCII only. */
+function pdfOf(objects) {
+  let out = "%PDF-1.7\n";
+  const offsets = objects.map((object, i) => {
+    const at = out.length;
+    out += `${i + 1} 0 obj\n${object}\nendobj\n`;
+    return at;
+  });
+  const xref = out.length;
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  out += offsets.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("");
+  return `${out}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+}
+
+const stream = (content, dictionary = "") =>
+  `<< ${dictionary} /Length ${content.length} >>\nstream\n${content}\nendstream`;
+const pageOf = (content, more = "") =>
+  `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 140] /Contents ${content} 0 R ${more} >>`;
+
+/**
+ * Three pages of 200 by 140 points, each with a rectangle of its own colour from (20, 20)
+ * to (180, 80) and a line of text in a font the file leaves out. The second also has a
+ * fax-coded black image at (150, 100) and Japanese text through a predefined CMap.
+ */
+function drawing() {
+  const text = (words) => `BT /F1 14 Tf 20 110 Td (${words}) Tj ET`;
+  const fill = (colour) => `${colour} rg 20 20 160 60 re f`;
+  return pdfOf([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R 5 0 R 7 0 R] /Count 3 /Resources << /Font << /F1 9 0 R /F2 10 0 R >> /XObject << /Fax 13 0 R >> >> >>",
+    pageOf(4),
+    stream(`${fill("0 0 1")} ${text("Alpha page")}`),
+    pageOf(6),
+    stream(`${fill("1 0 0")} ${text("Beta page")} BT /F2 14 Tf 20 90 Td <65E5672C> Tj ET q 30 0 0 30 150 100 cm /Fax Do Q`),
+    pageOf(8),
+    stream(`${fill("0 1 0")} ${text("Gamma page")}`),
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    "<< /Type /Font /Subtype /Type0 /BaseFont /HeiseiMin-W3 /Encoding /UniJIS-UCS2-H /DescendantFonts [11 0 R] >>",
+    "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /HeiseiMin-W3 /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 2 >> /FontDescriptor 12 0 R >>",
+    "<< /Type /FontDescriptor /FontName /HeiseiMin-W3 /Flags 4 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 >>",
+    // Eight white rows of Group 4 fax code, read with black as 1.
+    stream("FFFFFFFFFFFFFFFF>", "/Type /XObject /Subtype /Image /Width 8 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter [/ASCIIHexDecode /CCITTFaxDecode] /DecodeParms [null << /K -1 /Columns 8 /Rows 8 /BlackIs1 true >>]"),
+  ]);
+}
+
+const TRAP = "https://pdf.tracker.example";
+
+/**
+ * A page that tries what a PDF can: scripts on opening the document and the page, a link
+ * over the whole page, links out of the file, a button with a script, an XFA form and an
+ * image kept at a URL. It draws a green rectangle.
+ */
+function hostilePdf() {
+  const script = `app.alert('pdf'); app.launchURL('${TRAP}/js', true); this.submitForm('${TRAP}/form');`;
+  const link = (action, rect = "0 0 200 140") => `<< /Type /Annot /Subtype /Link /Rect [${rect}] /A ${action} >>`;
+  return pdfOf([
+    "<< /Type /Catalog /Pages 2 0 R /OpenAction 5 0 R /AA << /WC 5 0 R >> /Names << /JavaScript << /Names [(a) 5 0 R] >> >> /AcroForm << /Fields [9 0 R] /XFA 10 0 R >> /NeedsRendering true >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    pageOf(4, "/Annots [6 0 R 7 0 R 8 0 R 9 0 R] /AA << /O 5 0 R /C 5 0 R >> /Resources << /XObject << /Far 11 0 R >> >>"),
+    stream("0 1 0 rg 20 20 160 100 re f q 10 0 0 10 0 0 cm /Far Do Q"),
+    `<< /S /JavaScript /JS (${script.replaceAll("(", "\\(").replaceAll(")", "\\)")}) >>`,
+    link(`<< /S /URI /URI (${TRAP}/link) >>`),
+    link(`<< /S /GoToR /F (${TRAP}/other.pdf) /D [0 /Fit] /NewWindow true >>`),
+    link(`<< /S /Launch /F (${TRAP}/launch) >>`),
+    `<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (go) /Rect [0 0 200 140] /A 5 0 R /AA << /E 5 0 R /D 5 0 R /U 5 0 R >> >>`,
+    stream(`<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><template xmlns="http://www.xfa.org/schema/xfa-template/3.0/"/></xdp:xdp>`),
+    stream("", `/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /F (${TRAP}/image) /FFilter /FlateDecode`),
+  ]);
+}
+
+/** A small file whose page draws a form that draws ten more, ten deep: it never ends. */
+function endlessPdf() {
+  const depth = 10;
+  const form = (i) =>
+    stream(i === depth - 1 ? "0 0 1 1 re f" : "/Next Do ".repeat(10),
+      `/Type /XObject /Subtype /Form /BBox [0 0 200 140] ${i === depth - 1 ? "" : `/Resources << /XObject << /Next ${6 + i} 0 R >> >>`}`);
+  return pdfOf([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    pageOf(4, "/Resources << /XObject << /Next 5 0 R >> >>"),
+    stream("/Next Do"),
+    ...Array.from({ length: depth }, (_, i) => form(i)),
+  ]);
+}
+
+/** The PDF frame of a page, to look into: a script world of the test's own inside it. */
+async function pdfFrame({ page }) {
+  const { frameTree } = await page.send("Page.getFrameTree");
+  const frames = (frameTree.childFrames ?? []).map((c) => c.frame)
+    .filter((f) => f.url.endsWith("/pdfjs/frame.html"));
+  assert.equal(frames.length, 1, "one PDF frame");
+  const { executionContextId } = await page.send("Page.createIsolatedWorld", { frameId: frames[0].id });
+  const frame = new Page(page.cdp, page.sessionId, page.targetId);
+  frame.contextId = executionContextId;
+  frame.id = frames[0].id;
+  return frame;
+}
+
+/** Preview a PDF: the frame, once it says how many pages there are and shows the first. */
+async function previewPdf(browser, name, pages) {
+  const { page } = browser;
+  await details(page, name);
+  await page.click("#file-preview");
+  await filed(page, `document.querySelector("#pdf-preview [data-pages]")?.dataset.pages === "${pages}"`,
+    `${name} to be drawn`);
+  const outer = await page.eval(`(() => { const f = document.querySelector("#file-preview-frame");
+    return { sandbox: f.getAttribute("sandbox"), allow: f.getAttribute("allow"), src: f.getAttribute("src"),
+      reachable: !!f.contentDocument, srcdoc: f.hasAttribute("srcdoc") }; })()`);
+  assert.deepEqual(outer,
+    { sandbox: "allow-scripts", allow: "", src: "/pdfjs/frame.html", reachable: false, srcdoc: false },
+    "the PDF frame runs scripts in an origin of its own, and nothing else");
+  const frame = await pdfFrame(browser);
+  await frame.wait(`document.querySelector("#sheet")?.dataset.page === "1"`, "the first page");
+  assert.equal(await frame.eval("self.origin"), "null", "an opaque origin");
+  return frame;
+}
+
+/** The colour drawn at a point of the shown page, given in the page's points (200 by 140). */
+const colourAt = (frame, x, y) =>
+  frame.eval(`(() => { const c = document.querySelector("#sheet canvas");
+    const copy = new OffscreenCanvas(c.width, c.height).getContext("2d");
+    copy.drawImage(c, 0, 0);
+    return [...copy.getImageData(Math.floor(c.width * ${x} / 200), Math.floor(c.height * (140 - ${y}) / 140), 1, 1).data]; })()`);
+
+const shownPage = (frame, n, text) =>
+  frame.wait(`document.querySelector("#sheet").dataset.page === "${n}" &&
+    document.querySelector(".textLayer")?.textContent.includes(${JSON.stringify(text)})`, `page ${n}`);
+
+/** A key that types nothing, as a person presses it. */
+async function pressNamed(page, key, code, shift = false) {
+  const event = { key, code: key, windowsVirtualKeyCode: code, modifiers: shift ? 8 : 0 };
+  await page.send("Input.dispatchKeyEvent", { ...event, type: "rawKeyDown" });
+  await page.send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
+}
+
+async function clickAt(page, x, y) {
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await page.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+  }
+}
+
+const middleOfFrame = (page) =>
+  page.eval(`(() => { const f = document.querySelector("#file-preview-frame");
+    f.scrollIntoView({ block: "center" }); const r = f.getBoundingClientRect();
+    return { left: r.left, top: r.top, x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
+
+/** Pages, zoom, keyboard, light and dark, and what the frame itself may do. */
+async function checkPdfViewer(browser, shot) {
+  const { page, seen } = browser;
+  const frame = await previewPdf(browser, "drawing.pdf", 3);
+  assert.equal(await page.text("#pdf-preview [role=status]"), "3 pages.");
+  await shownPage(frame, 1, "Alpha page");
+  assert.deepEqual(await colourAt(frame, 100, 50), [0, 0, 255, 255], "the first page's rectangle is drawn");
+  assert.deepEqual(await colourAt(frame, 195, 5), [255, 255, 255, 255], "on white");
+
+  // By button, then by key, then by number.
+  await frame.click("#next");
+  await shownPage(frame, 2, "Beta page");
+  await frame.wait(`document.querySelector(".textLayer").textContent.includes("日本")`,
+    "the text read through a CMap");
+  assert.deepEqual(await colourAt(frame, 100, 50), [255, 0, 0, 255]);
+  assert.deepEqual(await colourAt(frame, 165, 115), [0, 0, 0, 255], "the fax-coded image is drawn");
+  const at = await middleOfFrame(page);
+  await clickAt(page, at.x, at.y);
+  await pressNamed(page, "PageDown", 34);
+  await shownPage(frame, 3, "Gamma page");
+  assert.equal(await frame.eval(`document.querySelector("#next").getAttribute("aria-disabled")`), "true");
+  await pressNamed(page, "PageUp", 33);
+  await shownPage(frame, 2, "Beta page");
+  await frame.eval(`(() => { const e = document.querySelector("#page"); e.value = "1";
+    e.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+  await shownPage(frame, 1, "Alpha page");
+
+  // Tab goes through the controls.
+  await frame.eval(`document.querySelector("#scroll").focus()`);
+  await pressNamed(page, "Tab", 9, true);
+  assert.equal(await frame.eval("document.activeElement.id"), "fit", "the controls are reached by Tab");
+
+  const width = () => frame.eval(`Number(document.querySelector("#sheet").dataset.width)`);
+  const fitted = await width();
+  await frame.click("#smaller");
+  await frame.wait(`Number(document.querySelector("#sheet").dataset.width) < ${fitted}`, "a smaller page");
+  assert.equal(await frame.eval(`document.querySelector("#fit").getAttribute("aria-pressed")`), "false");
+  const smaller = await width();
+  await pressNamed(page, "+", 187);
+  await frame.wait(`Number(document.querySelector("#sheet").dataset.width) > ${smaller}`, "a larger page");
+  await frame.click("#fit");
+  await frame.wait(`Number(document.querySelector("#sheet").dataset.width) === ${fitted}`, "the page fitted again");
+
+  for (const scheme of ["dark", "light"]) {
+    await page.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: scheme }] });
+    await frame.wait(`matchMedia("(prefers-color-scheme: ${scheme})").matches`, `the frame to be ${scheme}`);
+    const back = await frame.eval("getComputedStyle(document.body).backgroundColor");
+    assert.equal(back, scheme === "dark" ? "rgb(15, 19, 26)" : "rgb(236, 238, 242)");
+    await sleep(300);
+    await page.screenshot(shot(`files-pdf-${scheme}`));
+  }
+  await page.send("Emulation.setEmulatedMedia", { features: [] });
+
+  // Only the frame's three messages, from the frame, are heard.
+  await frame.eval(`for (const said of [{ t: "error", code: "nothing" }, { t: "error", code: "failed", extra: 1 },
+    { t: "error", code: "toString" }, { t: "pages", pages: "<b>" }, { t: "pages", pages: 9 }, "error", null,
+    { t: "open" }]) parent.postMessage(said, "*")`);
+  await page.eval(`postMessage({ t: "error", code: "failed" }, "*")`);
+  await sleep(500);
+  assert.equal(await page.text("#pdf-preview"), "3 pages.");
+  assert.ok(await page.eval(`!!document.querySelector("#file-preview-frame")`));
+
+  // Pressed faster than pages are drawn, the last choice wins.
+  await frame.eval(`for (const id of ["next", "next", "previous", "next", "previous", "previous"]) {
+    document.getElementById(id).click(); }`);
+  await shownPage(frame, 1, "Alpha page");
+  assert.deepEqual(await colourAt(frame, 100, 50), [0, 0, 255, 255]);
+
+  // The files read again, the frame keeps its place.
+  await frame.click("#next");
+  await shownPage(frame, 2, "Beta page");
+  await page.click("#files-refresh");
+  await filed(page, "true", "the files to be read again");
+  assert.equal(await frame.eval(`document.querySelector("#sheet").dataset.page`), "2");
+
+  // The frame's own scripts, under the frame's policy, can do none of this.
+  const before = seen.problems.length;
+  const { result, exceptionDetails } = await page.send("Runtime.evaluate", {
+    contextId: seen.worlds.get(frame.id),
+    allowUnsafeEvalBlockedByCSP: false,
+    awaitPromise: true,
+    returnByValue: true,
+    expression: `(async () => {
+      const refused = async (f) => { try { await f(); return false; } catch { return true; } };
+      return {
+        eval: await refused(() => eval("1")),
+        function: await refused(() => new Function("return 1")()),
+        wasm: await refused(() => WebAssembly.instantiate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))),
+        api: await refused(() => fetch("/jmap/api")),
+        session: await refused(() => fetch("/api/session")),
+        app: await refused(() => import("/openworkplace_web.js")),
+        parent: await refused(() => parent.document.body),
+        storage: await refused(() => localStorage.length),
+        database: await refused(() => new Promise((done, failed) => {
+          const r = indexedDB.open("openworkplace"); r.onsuccess = done; r.onerror = failed; })),
+        cookies: await refused(() => document.cookie),
+        top: await refused(() => { top.location.href = "/livez"; }),
+        popup: window.open("/livez") === null,
+      };
+    })()`,
+  });
+  assert.equal(exceptionDetails, undefined, exceptionDetails?.exception?.description);
+  for (const [what, refused] of Object.entries(result.value)) assert.ok(refused, `the frame is refused: ${what}`);
+  await sleep(500);
+  // The refusals are reported as policy violations; they were asked for.
+  seen.problems.splice(before);
+}
+
+/** A PDF that tries to act, one that is broken and one that never ends. */
+async function checkHostilePdfs(browser, notes, holds) {
+  const { page, seen } = browser;
+  const pages = seen.pages.length;
+  const here = await page.eval("location.href");
+  const frame = await previewPdf(browser, "scripted.pdf", 1);
+  assert.deepEqual(await colourAt(frame, 100, 70), [0, 255, 0, 255], "its page is drawn");
+  const at = await middleOfFrame(page);
+  await clickAt(page, at.x, at.y);
+  await clickAt(page, at.x, at.y + 20);
+  await sleep(1500);
+  assert.equal(await frame.eval(`document.querySelectorAll("a, area, form, .annotationLayer, #xfaLayer").length`), 0,
+    "nothing to press");
+  assert.equal(await frame.eval("location.pathname"), "/pdfjs/frame.html");
+  assert.equal(await page.eval("location.href"), here);
+  assert.equal(seen.pages.length, pages, "no window was opened");
+  assert.deepEqual(seen.dialogs, [], "no script of the PDF ran");
+  assert.deepEqual(seen.requests.filter((r) => r.url.includes("tracker.example")), []);
+
+  const failed = async (name, words) => {
+    await details(page, name);
+    await page.click("#file-preview");
+    const started = Date.now();
+    let slowest = 0;
+    // The app answers all the while.
+    while (!(await page.eval(`!!document.querySelector("#pdf-problem")`))) {
+      const asked = Date.now();
+      await page.eval(`new Promise((done) => setTimeout(done, 0))`);
+      slowest = Math.max(slowest, Date.now() - asked);
+      assert.ok(Date.now() - started < TIMEOUT, `no error for ${name}`);
+      await sleep(200);
+    }
+    assert.ok((await page.text("#pdf-problem")).includes(words), await page.text("#pdf-problem"));
+    assert.ok(!(await page.eval(`!!document.querySelector("#file-preview-frame")`)), "the frame is gone");
+    assert.ok(slowest < 3000, `the app was held up for ${slowest} ms by ${name}`);
+    return Date.now() - started;
+  };
+  await failed("corrupt.pdf", "cannot be read");
+  await preview(page, notes, holds);
+  const took = await failed("endless.pdf", "took too long");
+  step(`the endless PDF was stopped after ${Math.round(took / 1000)} s`);
+  await previewPdf(browser, "drawing.pdf", 3);
+}
+
 async function preview(page, name, holds) {
   await details(page, name);
   await page.click("#file-preview");
@@ -1336,26 +1646,6 @@ async function preview(page, name, holds) {
   assert.ok(frame.doc.includes("default-src 'none'; img-src data:"), "the preview loads nothing");
   assert.ok(frame.doc.includes(holds), `the preview of ${name} holds ${holds.slice(0, 40)}`);
   return frame.doc;
-}
-
-/** A one-page PDF with a rectangle. */
-function pdf() {
-  const content = "0 0.4 1 rg 20 20 160 100 re f";
-  const objects = [
-    "<< /Type /Catalog /Pages 2 0 R >>",
-    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 140] /Contents 4 0 R >>",
-    `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
-  ];
-  let out = "%PDF-1.7\n";
-  const offsets = objects.map((object, i) => {
-    const at = out.length;
-    out += `${i + 1} 0 obj\n${object}\nendobj\n`;
-    return at;
-  });
-  const xref = out.length;
-  out += `xref\n0 5\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("")}`;
-  return `${out}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
 }
 
 const PNG = Buffer.from(
@@ -1394,7 +1684,7 @@ async function files({ owner, member, tmp, app, address, shot }) {
   await pickFiles(page, "#upload", [
     write(notes, first),
     write("dot.png", PNG),
-    write("drawing.pdf", pdf()),
+    write("drawing.pdf", drawing()),
     write("large.bin", large),
   ]);
   await filed(page, `["dot.png", "drawing.pdf", "large.bin", ${JSON.stringify(notes)}].every((n) =>
@@ -1402,9 +1692,10 @@ async function files({ owner, member, tmp, app, address, shot }) {
   const parts = owner.seen.requests.filter((r) => r.method === "PUT" && r.url.includes("/jmap/files/"));
   assert.equal(parts.length, 6, "the large file went in three parts");
 
-  step("previews are drawn in a frame that loads nothing; a hostile file stays text");
-  await preview(page, "drawing.pdf", 'src="data:image/png;base64,');
-  await page.screenshot(shot("files-preview"));
+  step("a PDF is drawn by PDF.js in its own frame: pages, zoom, keys, light and dark");
+  await checkPdfViewer(owner, shot);
+
+  step("image and text previews are drawn in a frame that loads nothing; a hostile file stays text");
   await preview(page, "dot.png", 'src="data:image/png;base64,iVBOR');
   await preview(page, notes, secret);
   await pickFiles(page, "#upload", [
@@ -1413,6 +1704,23 @@ async function files({ owner, member, tmp, app, address, shot }) {
   await filed(page, `!!${fileRow("hostile.html")}`, "the hostile file");
   const hostile = await preview(page, "hostile.html", "&lt;img src=");
   assert.ok(!hostile.includes("<img src=") && !hostile.includes("<script>"));
+
+  step("a PDF's scripts and links do nothing; a broken and an endless PDF only show an error");
+  await pickFiles(page, "#upload", [
+    write("scripted.pdf", hostilePdf()),
+    write("corrupt.pdf", `%PDF-1.7\n${"nothing of a PDF ".repeat(20)}`),
+    write("endless.pdf", endlessPdf()),
+  ]);
+  await filed(page, `["scripted.pdf", "corrupt.pdf", "endless.pdf"].every((n) =>
+    [...document.querySelectorAll("#files .file-row")].some((r) => r.dataset.name === n))`, "three PDFs");
+  await checkHostilePdfs(owner, notes, secret);
+  // What the frame and its two workers fetched was seen, and was the app's.
+  const fetched = new Set(owner.seen.requests.map((r) => r.url.replace(app.origin, "")));
+  for (const path of ["frame.html", "frame.css", "frame.js", "pdf.min.mjs", "pdf.worker.min.mjs",
+    "pdf.renderer.min.mjs", "cmaps/UniJIS-UCS2-H.bcmap", "standard_fonts/LiberationSans-Regular.ttf",
+    "wasm/jbig2_nowasm_fallback.js"]) {
+    assert.ok(fetched.has(`/pdfjs/${path}`), `the monitor saw /pdfjs/${path}`);
+  }
 
   step("the large file downloads as it was uploaded");
   await details(page, "large.bin");
@@ -1498,7 +1806,7 @@ async function files({ owner, member, tmp, app, address, shot }) {
   await other.eval(`${theirs}.click()`);
   await filed(other, `!!${fileRow(notes)}`, "B's files");
   await preview(other, notes, secret);
-  await preview(other, "drawing.pdf", 'src="data:image/png;base64,');
+  await shownPage(await previewPdf(member, "drawing.pdf", 3), 1, "Alpha page");
   await details(other, "large.bin");
   assert.ok(large.equals(await downloaded(member, "#file-download", saved, "large.bin")));
   const from = `from-a-${secret}.txt`;

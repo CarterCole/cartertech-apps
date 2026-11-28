@@ -292,10 +292,11 @@ server serves from `OPENWORKPLACE_WEB_DIR`.
 | Part | How |
 |---|---|
 | Shared with the server | Opening and checking the sealed parts (`openworkplace_types::open`), the binding message (`openworkplace_types::binding`), and reading a raw message into sanitized body parts (`openworkplace_sanitizer::message`) are one code, used by the command line and the browser. |
-| Logic | What the server says, what the browser's keys sign and how a message is shown are in modules without browser calls, tested natively. The interface and a small `js/glue.js` (fetch, IndexedDB, a cross-tab lock) exist only on wasm32. |
+| Logic | What the server says, what the browser's keys sign and how a message is shown are in modules without browser calls, tested natively. The interface, a small `js/glue.js` (fetch, IndexedDB, a cross-tab lock) and `js/pdf-host.js` (the PDF frame) exist only on wasm32. |
 | Signing | A join is signed only after the event is checked to add exactly this browser to the signed-in identity; the binding message is built here. A join counts once the key log, verified in the browser, lists the key. |
 | Receive keys | A record is valid 30 days; the next one, with a new key, is registered on a visit within 7 days of the end. A private key is stored before its record is sent. Old keys stay. |
 | Showing mail | The sanitizer's output, with links made inert, goes into `iframe sandbox="" srcdoc` with its own `default-src 'none'` policy, under the page's. Remote references are listed with tracking pixel and tracker labels; links are listed with their full addresses and open only when chosen. |
+| PDF preview | PDF.js, vendored, in `iframe sandbox="allow-scripts"` with its own policy ([files.md](files.md#pdf-preview)): the one JavaScript island so far. |
 | Skins | Colours, radius and fonts are CSS custom properties; light and dark follow the system. |
 | Proof | `scripts/web-smoke.mjs`: headless Chrome with a virtual passkey signs up, joins, receives the sample and an SMTP message and reads them; with a second account in a second browser profile it composes, replies, reply-alls and forwards, sees delivery states and a bounce, finds what was sent only sealed in the database, blobs and log, and a draft in no browser storage. The two then share a mailbox (below). No browser sends a request to another host (DevTools Network domain). |
 
@@ -399,8 +400,8 @@ Known limits:
   them; the authentication results shown are the server's. The key log it checks comes
   from the same server.
 - No offline use (the manifest only makes the app installable), no translation, tested in
-  Chrome only. The module is about 9.2 MB (3.0 MB gzipped; 2.8 and 1.04 before the PDF
-  renderer for file previews); the server does not compress.
+  Chrome only. The module is about 4.1 MB (1.45 MB gzipped), and the first PDF preview
+  fetches about 2 MB of PDF.js more; the server does not compress.
 
 ## Web app and JMAP
 
@@ -409,7 +410,7 @@ The server side of M1b. The HTTP API is in [web-api.md](web-api.md).
 | Part | How |
 |---|---|
 | Listener | `OPENWORKPLACE_APP_LISTEN` serves health, files and, with the hub, the app. Beyond loopback it needs an https `OPENWORKPLACE_PUBLIC_URL` or `OPENWORKPLACE_APP_ALLOW_INSECURE_PUBLIC=true`. It speaks plain HTTP/1.1; TLS is a proxy's. [Limits](#web-listener-limits). |
-| Headers | A strict CSP and the usual headers on the app's own responses. Hub responses pass unchanged, with the hub's per-page policy. |
+| Headers | A strict CSP and the usual headers on the app's own responses. The PDF frame's files under `/pdfjs/` differ as [files.md](files.md#pdf-preview) says. Hub responses pass unchanged, with the hub's per-page policy. |
 | Hub | `kith-hub` behind the feature `embedded-hub`, in the same process, called without a socket for the token, JWKS and key logs. Its data (SQLite, signing keys, logs) is a directory made with mode 0700. Only the routes in [What the hub exposes](#what-the-hub-exposes) are served. |
 | Sign-in | Code flow with PKCE; the sign-in's `state`, `nonce` and verifier are derived from a secret in a short-lived cookie. ID tokens are EdDSA, checked against the JWKS. |
 | Sessions | Rows in `web_session` under row-level security, 12 hours, found by `TENANT.SECRET`; only the secret's hash is stored. Binding to a device replaces the secret. |
@@ -664,7 +665,7 @@ Documents and folders (R5) with version history (R17). The design is
 |---|---|
 | A shared folder is a container account with its own ring and a `Mailbox` node in the owner's person container | reuses the shared-mailbox grants, keys, shares and rekey as they are; Kith's hub knows no other family |
 | Files stay in the owner's account; sharing wraps content keys again | sealing contexts never change |
-| PDF previews are rasterised by `hayro` (Rust, in WASM), not PDF.js | no JavaScript dependency to vendor, nothing in a document runs; the cost is module size, no text selection, and a renderer that runs in the app's own module |
+| PDF previews are PDF.js in a sandboxed frame of opaque origin ([files.md](files.md#pdf-preview)), replacing the `hayro` crate | the owner approved the island; the module shrinks from 9.2 MB to 4.1 MB, a hostile file is parsed outside the app, text can be selected, and CJK character maps come along; the cost is vendored JavaScript to keep current |
 
 ## Known gaps in the first slice
 
@@ -696,7 +697,8 @@ source and against the Compose stack's Docker image
 sign-up with a passkey, the browser joined as a device, mail read, composed, replied and
 sent (sandbox mode), shared mailboxes with members, history, removal, rekey and send-as,
 and files with upload, versions, previews and folder sharing, with two accounts and three
-browsers.
+browsers. The Docker image has not been rebuilt since PDF previews moved to PDF.js; that
+change passes `scripts/web-smoke.mjs` against the server run from source.
 
 Outbound mail is tested against a fake SMTP server on loopback only; it has not delivered
 to a real one.

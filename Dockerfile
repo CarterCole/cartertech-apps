@@ -18,6 +18,8 @@ COPY --from=kith crates /src/kith-openworkplace/crates
 COPY . .
 RUN cargo build --release --locked -p openworkplace-server --features embedded-hub \
   && cp target/release/openworkplace /openworkplace
+# Also puts the PDF preview's frame and the vendored PDF.js (checked against its
+# checksums; nothing is downloaded) under /web/pdfjs.
 RUN sh scripts/build-web.sh /web
 RUN mkdir -p /var-lib/openworkplace/blobs
 

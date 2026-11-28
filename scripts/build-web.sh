@@ -1,6 +1,7 @@
 #!/bin/sh
-# Build the web client: the wasm32 release build, wasm-bindgen's JavaScript for it, and
-# the static files, into one directory that the server serves as OPENWORKPLACE_WEB_DIR.
+# Build the web client: the wasm32 release build, wasm-bindgen's JavaScript for it, the
+# static files and the PDF preview's frame with the vendored PDF.js, into one directory
+# that the server serves as OPENWORKPLACE_WEB_DIR.
 #
 #   scripts/build-web.sh [DIR]    DIR defaults to web-dist in cargo's target directory
 #
@@ -26,6 +27,9 @@ case "${1:-}" in
   *) out="$here/$1" ;;
 esac
 
+# The vendored PDF.js is as scripts/vendor-pdfjs.sh wrote it.
+sh scripts/vendor-pdfjs.sh --check
+
 # Small before fast: the module is downloaded. Only this build is affected.
 CARGO_PROFILE_RELEASE_OPT_LEVEL=s \
 CARGO_PROFILE_RELEASE_LTO=true \
@@ -35,10 +39,17 @@ CARGO_PROFILE_RELEASE_STRIP=true \
 
 mkdir -p "$out"
 # What an earlier build left; nothing else in the directory is touched.
-rm -rf "$out/snippets" "$out/openworkplace_web.js" "$out/openworkplace_web_bg.wasm"
+rm -rf "$out/snippets" "$out/pdfjs" "$out/openworkplace_web.js" "$out/openworkplace_web_bg.wasm"
 wasm-bindgen --target web --no-typescript --out-dir "$out" \
   "$target/wasm32-unknown-unknown/release/openworkplace_web.wasm"
 cp crates/openworkplace-web/assets/* "$out/"
+# Everything the PDF frame may fetch, and nothing else, under /pdfjs/: the server opens
+# that path to the frame's opaque origin.
+mkdir -p "$out/pdfjs"
+cp -R crates/openworkplace-web/vendor/pdfjs/. "$out/pdfjs/"
+rm "$out/pdfjs/README.md" "$out/pdfjs/SHA256SUMS"
+cp crates/openworkplace-web/pdf/frame.html crates/openworkplace-web/pdf/frame.css \
+  crates/openworkplace-web/pdf/frame.js "$out/pdfjs/"
 
 size=$(wc -c <"$out/openworkplace_web_bg.wasm" | tr -d ' ')
 packed=$(gzip -9 -c "$out/openworkplace_web_bg.wasm" | wc -c | tr -d ' ')

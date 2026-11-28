@@ -41,9 +41,9 @@ and notes follow.
   container health check.
 - Files in the web app: folders and documents, upload by button or drag and drop (large
   files sealed and sent in parts), download, rename, move, trash, version history with
-  restore, previews of images, PDFs and text that load nothing, and folders shared with
-  other people through Kith grants, with a new key when someone is removed. See
-  [Files](#files).
+  restore, previews of images and text that load nothing and of PDFs with PDF.js in a
+  sandboxed frame, and folders shared with other people through Kith grants, with a new
+  key when someone is removed. See [Files](#files).
 - A Docker image (about 58 MB) with the web client and a health check.
 
 Design: [docs/design.md](docs/design.md). Requirements and decisions:
@@ -307,6 +307,11 @@ sees the shape of the tree, padded sizes and times, and who wrote what. The desi
    earlier versions included. **Remove** takes their access away and replaces the folder's
    key in one step.
 
+A PDF preview shows one page at a time, with page and zoom controls (Page Up, Page Down,
+`+`, `-`, `0`). It runs [PDF.js](crates/openworkplace-web/vendor/pdfjs/README.md) in a
+frame that can reach only its own files: nothing in a PDF runs, and its links cannot be
+followed ([how](docs/files.md#pdf-preview)).
+
 A browser sees the files of your own account that were uploaded after it was added (and
 everything in folders whose keys it was sent). Limits: 2 GiB a file, 10 GiB an account.
 What is not built is listed in [docs/files.md](docs/files.md#9-left-out).
@@ -337,7 +342,8 @@ That formats, lints, tests, builds the browser crates for wasm32 and runs
 `scripts/smoke.sh`, which needs Docker for a throwaway Postgres, `python3` and `openssl`.
 With Google Chrome and Node 22 or later it also runs `scripts/web-smoke.mjs`: the web client
 in headless Chrome with virtual passkeys, two accounts sending to each other, sharing a
-mailbox (with a second browser for one of them) and sharing a folder of files. The database tests run when
+mailbox (with a second browser for one of them), previewing PDFs and sharing a folder of
+files. The database tests run when
 `OPENWORKPLACE_TEST_DATABASE_URL` is set (`scripts/test-db.sh`).
 
 Apache-2.0. See [LICENSE](LICENSE).

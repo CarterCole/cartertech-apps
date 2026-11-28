@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>PDF preview</title>
+  <!-- `crossorigin`: this document's origin is opaque, so its files are fetched by CORS. -->
+  <link rel="stylesheet" href="frame.css" crossorigin>
+  <script type="module" src="frame.js" crossorigin></script>
+</head>
+<body>
+  <div id="bar" role="group" aria-label="PDF controls" hidden>
+    <button id="previous" type="button" aria-label="Previous page" aria-keyshortcuts="PageUp">‹</button>
+    <label>Page <input id="page" type="number" min="1" step="1" inputmode="numeric"></label>
+    <span id="count"></span>
+    <button id="next" type="button" aria-label="Next page" aria-keyshortcuts="PageDown">›</button>
+    <span class="gap"></span>
+    <button id="smaller" type="button" aria-label="Zoom out" aria-keyshortcuts="-">−</button>
+    <span id="zoom"></span>
+    <button id="larger" type="button" aria-label="Zoom in" aria-keyshortcuts="+">+</button>
+    <button id="fit" type="button" aria-pressed="true" aria-keyshortcuts="0">Fit width</button>
+  </div>
+  <main id="scroll" tabindex="0" aria-label="PDF page">
+    <div id="sheet"></div>
+  </main>
+  <p id="says" role="status"></p>
+</body>
+</html>

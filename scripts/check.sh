@@ -3,6 +3,12 @@
 # (scripts/test-db.sh start, then export OPENWORKPLACE_TEST_DATABASE_URL=$(scripts/test-db.sh url)).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# The vendored PDF.js is as scripts/vendor-pdfjs.sh wrote it.
+scripts/vendor-pdfjs.sh --check
+if command -v node >/dev/null; then
+  node --check crates/openworkplace-web/pdf/frame.js
+  node --check crates/openworkplace-web/js/pdf-host.js
+fi
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

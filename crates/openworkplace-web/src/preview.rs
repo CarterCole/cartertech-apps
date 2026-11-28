@@ -1,23 +1,14 @@
-//! A preview of a file, as a page for `iframe sandbox="" srcdoc`: an image or the pages
-//! of a PDF as `data:` images, or text. The page's own policy allows nothing but those
-//! images and its inline style, so nothing in a file can run or load anything. What a
-//! file is, is told from its bytes; what its writer said it is, counts for nothing but
-//! to show text.
-
-use std::sync::Arc;
+//! A preview of a file. An image or text becomes a page for `iframe sandbox="" srcdoc`,
+//! whose own policy allows nothing but a `data:` image and its inline style, so nothing
+//! in such a file can run or load anything. A PDF's octets go to the PDF.js frame
+//! instead (`pdf/frame.js`), which runs only the app's vendored scripts, in an opaque
+//! origin. What a file is, is told from its bytes; what its writer said it is, counts
+//! for nothing but to show text.
 
 use data_encoding::BASE64;
-use hayro::hayro_interpret::InterpreterSettings;
-use hayro::hayro_syntax::Pdf;
-use hayro::vello_cpu::color::palette::css::WHITE;
-use hayro::{PixmapSettings, RenderCache, RenderSettings};
 
 /// The largest file previewed.
 pub const MAX_PREVIEW: u64 = 32 << 20;
-/// The most pages of a PDF drawn.
-pub const MAX_PAGES: usize = 10;
-/// The widest and tallest a page is drawn, in pixels.
-const PAGE: (f32, f32) = (900.0, 1600.0);
 /// The most text shown, in octets.
 const MAX_TEXT: usize = 200_000;
 
@@ -97,55 +88,23 @@ fn img(media: &str, data: &[u8], what: &str) -> String {
     )
 }
 
-/// The first pages of a PDF, drawn.
-fn pdf(data: Vec<u8>) -> Result<String, &'static str> {
-    let pdf = Pdf::new(Arc::new(data)).map_err(|_| "This PDF cannot be read here.")?;
-    let pages = pdf.pages();
-    let cache = RenderCache::new();
-    let settings = InterpreterSettings::default();
-    let mut body = String::new();
-    for (n, one) in pages.iter().take(MAX_PAGES).enumerate() {
-        let (width, height) = one.render_dimensions();
-        if !(width >= 1.0 && height >= 1.0) {
-            continue;
-        }
-        let scale = (PAGE.0 / width).min(PAGE.1 / height).min(2.0);
-        let drawn = hayro::render(
-            one,
-            &cache,
-            &settings,
-            &RenderSettings::default(),
-            &PixmapSettings {
-                x_scale: scale,
-                y_scale: scale,
-                bg_color: WHITE,
-            },
-        );
-        let png = drawn
-            .into_png()
-            .map_err(|_| "A page of this PDF cannot be drawn.")?;
-        body.push_str(&img("image/png", &png, &format!("Page {}", n + 1)));
-    }
-    if body.is_empty() {
-        return Err("This PDF has no page that can be drawn.");
-    }
-    if pages.len() > MAX_PAGES {
-        body.push_str(&format!(
-            "<p>The first {MAX_PAGES} of {} pages. Download the file to see the rest.</p>",
-            pages.len()
-        ));
-    }
-    Ok(page(&body))
+/// What is shown of a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Preview {
+    /// The document of a frame that runs and loads nothing.
+    Page(String),
+    /// A PDF, for the PDF frame.
+    Pdf(Vec<u8>),
 }
 
-/// The frame's document for a file, or why there is none.
-pub fn document(data: Vec<u8>, media_type: &str) -> Result<String, &'static str> {
+/// What to show of a file, or why there is nothing.
+pub fn document(data: Vec<u8>, media_type: &str) -> Result<Preview, &'static str> {
     if data.len() as u64 > MAX_PREVIEW {
         return Err("This file is too large to preview. Download it instead.");
     }
     match kind(&data, media_type) {
-        Some(Kind::Image(media)) => Ok(page(&img(media, &data, "The image"))),
-        Some(Kind::Pdf) => pdf(data),
+        Some(Kind::Image(media)) => Ok(Preview::Page(page(&img(media, &data, "The image")))),
+        Some(Kind::Pdf) => Ok(Preview::Pdf(data)),
         Some(Kind::Text) => {
             let text = String::from_utf8_lossy(&data);
             let mut end = text.len().min(MAX_TEXT);
@@ -154,7 +113,10 @@ pub fn document(data: Vec<u8>, media_type: &str) -> Result<String, &'static str>
             }
             let more = if end < text.len() { "\n…" } else { "" };
             let shown = text.get(..end).unwrap_or_default();
-            Ok(page(&format!("<pre>{}{more}</pre>", escaped(shown))))
+            Ok(Preview::Page(page(&format!(
+                "<pre>{}{more}</pre>",
+                escaped(shown)
+            ))))
         }
         None => Err("There is no preview of this kind of file. Download it instead."),
     }
@@ -164,40 +126,26 @@ pub fn document(data: Vec<u8>, media_type: &str) -> Result<String, &'static str>
 mod tests {
     use super::*;
 
-    /// A one-page PDF with a filled rectangle, with an offset table that is right.
-    fn small_pdf() -> Vec<u8> {
-        let content = "1 0 0 rg 10 10 80 80 re f";
-        let objects = [
-            "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>".to_owned(),
-            format!(
-                "<< /Length {} >>\nstream\n{content}\nendstream",
-                content.len()
-            ),
-        ];
-        let mut out = b"%PDF-1.7\n".to_vec();
-        let mut offsets = Vec::new();
-        for (i, object) in objects.iter().enumerate() {
-            offsets.push(out.len());
-            out.extend(format!("{} 0 obj\n{object}\nendobj\n", i + 1).bytes());
+    /// The frame's document of a file that is not a PDF.
+    fn shown(data: Vec<u8>, media_type: &str) -> String {
+        match document(data, media_type).unwrap() {
+            Preview::Page(page) => page,
+            Preview::Pdf(_) => panic!("not a page"),
         }
-        let xref = out.len();
-        out.extend(b"xref\n0 5\n0000000000 65535 f \n");
-        for offset in offsets {
-            out.extend(format!("{offset:010} 00000 n \n").bytes());
-        }
-        out.extend(
-            format!("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").bytes(),
-        );
-        out
     }
 
     #[test]
-    fn a_pdf_page_becomes_an_image() {
-        let shown = document(small_pdf(), "application/octet-stream").unwrap();
-        assert!(shown.contains("alt=\"Page 1\" src=\"data:image/png;base64,iVBOR"));
-        assert!(document(b"%PDF-1.7 nothing else".to_vec(), "").is_err());
+    fn a_pdf_goes_to_its_frame_as_it_is() {
+        // Whatever it holds, and whatever its writer called it, it never becomes markup.
+        let data = b"%PDF-1.7 <script>alert(1)</script>".to_vec();
+        for media in ["text/html", "application/pdf", ""] {
+            assert_eq!(
+                document(data.clone(), media),
+                Ok(Preview::Pdf(data.clone()))
+            );
+        }
+        let large = vec![b'%'; MAX_PREVIEW as usize + 1];
+        assert!(document(large, "application/pdf").is_err());
     }
 
     #[test]
@@ -220,14 +168,14 @@ mod tests {
     fn nothing_in_a_file_becomes_markup_or_a_request() {
         let hostile = b"<script src=\"https://evil.example/x.js\"></script><img src=x>";
         for media in ["text/html", "image/svg+xml", "text/plain"] {
-            let shown = document(hostile.to_vec(), media).unwrap();
+            let shown = shown(hostile.to_vec(), media);
             assert!(!shown.contains("<script") && !shown.contains("<img src=x"));
             assert!(shown.contains("&lt;script"));
             assert!(shown.contains("default-src 'none'"));
         }
         // A file that only begins like an image stays data of an image.
         let fake = b"GIF89a\"><script>alert(1)</script>".to_vec();
-        let shown = document(fake, "image/gif").unwrap();
+        let shown = shown(fake, "image/gif");
         assert!(!shown.contains("<script"));
     }
 }

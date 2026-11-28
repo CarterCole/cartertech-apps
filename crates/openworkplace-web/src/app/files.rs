@@ -18,7 +18,7 @@ use super::shared::{self, NewMember, Trouble};
 use super::{glue, http};
 use crate::api::{self, Failure};
 use crate::files::{self, Entry, FileAccount, Held, Node, SealTo, Sealed, Tree, Uploaded, Version};
-use crate::preview::{self, MAX_PREVIEW};
+use crate::preview::{self, MAX_PREVIEW, Preview};
 use crate::team::{self, MailboxState, OrgStatus};
 
 type Done<T> = Result<T, Trouble>;
@@ -27,8 +27,8 @@ type Done<T> = Result<T, Trouble>;
 #[derive(Clone)]
 enum Detail {
     Actions,
-    /// A file's preview: the frame's document.
-    Preview(Arc<String>),
+    /// A file's preview.
+    Preview(Arc<Preview>),
     Versions(Arc<Vec<VersionRow>>),
     Share(Arc<ShareModel>),
 }
@@ -554,9 +554,9 @@ fn show_preview(state: State, entry: Entry) {
         }
         let mut data = Vec::new();
         content(state, &entry.node.sealed, |piece| data.extend(piece)).await?;
-        let page = preview::document(data, &info.media_type).map_err(here)?;
+        let shown = preview::document(data, &info.media_type).map_err(here)?;
         if state.files.selected.get_untracked() == Some(entry.node.id) {
-            state.files.detail.set(Detail::Preview(Arc::new(page)));
+            state.files.detail.set(Detail::Preview(Arc::new(shown)));
         }
         Ok("The preview is shown.".to_owned())
     });
@@ -1644,17 +1644,8 @@ fn detail(state: State) -> impl IntoView {
         });
         let shown = match files.detail.get() {
             Detail::Actions => actions(state, &tree, entry),
-            Detail::Preview(page) => view! {
-                {actions(state, &tree, entry)}
-                <iframe
-                    id="file-preview-frame"
-                    title="Preview"
-                    sandbox=""
-                    referrerpolicy="no-referrer"
-                    srcdoc=page.to_string()
-                ></iframe>
-            }
-            .into_any(),
+            // The preview itself is below, apart: see `preview_pane`.
+            Detail::Preview(_) => actions(state, &tree, entry),
             Detail::Versions(rows) => view! {
                 {actions(state, &tree, entry)}
                 {versions_view(state, id, &rows)}
@@ -1668,6 +1659,41 @@ fn detail(state: State) -> impl IntoView {
             <fieldset class="plain sharing" disabled=move || files.busy.get()>{shown}</fieldset>
         }
         .into_any()
+    }
+}
+
+/// The preview of the chosen file. It is made again only for another preview, so a PDF
+/// keeps its page while the files are read again.
+fn preview_pane(state: State) -> impl IntoView {
+    let files = state.files;
+    let shown = Memo::new_owning(move |old: Option<Option<Arc<Preview>>>| {
+        let new = match files.detail.get() {
+            Detail::Preview(shown) => Some(shown),
+            _ => None,
+        };
+        let changed = match (old.flatten(), &new) {
+            (Some(old), Some(new)) => !Arc::ptr_eq(&old, new),
+            (old, new) => old.is_some() || new.is_some(),
+        };
+        (new, changed)
+    });
+    move || {
+        shown.get().map(|shown| match &*shown {
+            Preview::Page(page) => view! {
+                <iframe
+                    id="file-preview-frame"
+                    title="Preview"
+                    sandbox=""
+                    referrerpolicy="no-referrer"
+                    srcdoc=page.clone()
+                ></iframe>
+            }
+            .into_any(),
+            Preview::Pdf(data) => {
+                glue::show_pdf("pdf-preview", data);
+                view! { <div id="pdf-preview" class="pdf-preview"></div> }.into_any()
+            }
+        })
     }
 }
 
@@ -1688,7 +1714,7 @@ pub fn view(state: State) -> impl IntoView {
                 </p>
                 {list(state)}
             </div>
-            <main class="reader file-detail">{detail(state)}</main>
+            <main class="reader file-detail">{detail(state)}{preview_pane(state)}</main>
         </div>
     }
 }

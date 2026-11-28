@@ -194,6 +194,13 @@ fieldset.plain { border: 0; margin: 0; padding: 0; min-width: 0; }
 button.confirm, .actions button.confirm { background: var(--ow-danger-bg); color: var(--ow-danger); }
 .file-detail h3 { margin: 0; overflow-wrap: anywhere; }
 .file-detail iframe { flex: 1 0 420px; }
+.reader > .pdf-preview { display: flex; flex-direction: column; flex: 1 0 460px; gap: 6px; }
+.pdf-preview p { margin: 0; }
+.pdf-preview iframe { background: var(--ow-surface); }
+/* Inside a frame, `prefers-color-scheme` follows the frame element's `color-scheme`. */
+@media (prefers-color-scheme: dark) {
+  .pdf-preview iframe { color-scheme: dark; }
+}
 .share-member, .share-waiting, .version { list-style: none; }
 @media (max-width: 800px) {
   .files { display: block; }

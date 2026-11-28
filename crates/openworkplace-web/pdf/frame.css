@@ -1,0 +1,81 @@
+/* The PDF preview's frame. A page stays as the document draws it; only what is around it
+   follows the light or dark preference. */
+:root {
+  color-scheme: light dark;
+  --back: #eceef2;
+  --bar: #ffffff;
+  --text: #17202e;
+  --line: #c9d0dd;
+  --accent: #1d4ed8;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --back: #0f131a;
+    --bar: #1a202b;
+    --text: #e6e9f0;
+    --line: #384254;
+    --accent: #8ab4ff;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: flex; flex-direction: column;
+  background: var(--back); color: var(--text); font: 14px/1.4 system-ui, sans-serif;
+}
+#bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px;
+  background: var(--bar); border-bottom: 1px solid var(--line);
+}
+#bar[hidden] { display: none; }
+.gap { flex: 1; }
+button, input {
+  font: inherit; color: inherit; background: transparent;
+  border: 1px solid var(--line); border-radius: 6px; padding: 3px 10px;
+}
+input { width: 5.5em; padding: 3px 6px; }
+button { cursor: pointer; min-width: 32px; }
+button[aria-disabled="true"] { opacity: .45; cursor: default; }
+button[aria-pressed="true"] { border-color: var(--accent); }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: -1px; }
+#zoom { min-width: 3.5em; text-align: center; }
+#scroll { flex: 1; overflow: auto; padding: 12px; scrollbar-gutter: stable; }
+#sheet { position: relative; margin: 0 auto; width: max-content; background: #fff; }
+#sheet canvas { display: block; }
+/* Read out, not shown. */
+#says {
+  position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap;
+}
+
+/* The text over the drawn page, for selecting and for screen readers. These rules are
+   those of PDF.js's `web/pdf_viewer.css` (Apache-2.0, Mozilla Foundation) that its
+   text layer needs. */
+#sheet { --scale-round-x: 1px; --scale-round-y: 1px; }
+.textLayer {
+  color-scheme: only light;
+  position: absolute; inset: 0; overflow: clip; text-align: initial; line-height: 1;
+  letter-spacing: normal; word-spacing: normal; text-size-adjust: none;
+  forced-color-adjust: none; transform-origin: 0 0; z-index: 0;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+.textLayer :is(span, br) {
+  color: transparent; position: absolute; white-space: pre; cursor: text;
+  transform-origin: 0% 0%; user-select: text;
+}
+.textLayer > :not(.markedContent),
+.textLayer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+.textLayer .markedContent { display: contents; }
+.textLayer ::selection { background: rgb(0 0 255 / 25%); color: transparent; }
+[data-main-rotation="90"] { transform: rotate(90deg) translateY(-100%); }
+[data-main-rotation="180"] { transform: rotate(180deg) translate(-100%, -100%); }
+[data-main-rotation="270"] { transform: rotate(270deg) translateX(-100%); }
