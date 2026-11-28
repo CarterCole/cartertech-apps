@@ -33,6 +33,9 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+# The web listener, which times out a request's head and counts connections.
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 # `oneshot`, to call the embedded hub and the static files without a socket.
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tower-http = { version = "0.6", default-features = false, features = ["fs"] }
@@ -46,6 +49,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zeroize = "1"
 
 [dev-dependencies]
+# A clock the tests of the limits move.
+tokio = { workspace = true, features = ["test-util"] }
 serde_bytes = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres"] }
 

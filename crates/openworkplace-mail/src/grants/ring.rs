@@ -1,6 +1,8 @@
 //! A shared mailbox's key ring as the server sees it: whether a new lineage is due
 //! (section 6.5), and the one inbound key mail is sealed to (section 7).
 
+use std::collections::BTreeSet;
+
 use kith_core::grants::{Asker, NodeRef, Replica, Target};
 use openworkplace_store::RingRow;
 use openworkplace_types::AccountScope;
@@ -9,9 +11,10 @@ use openworkplace_types::shared::{InboundRecord, mailbox_node};
 use openworkplace_types::vault::rkey::Recipient;
 use openworkplace_types::vault::share::Access;
 use openworkplace_types::vault::wrap::KeyId;
+use serde::{Deserialize, Serialize};
 use tokio::time::{Duration, Instant};
 
-use super::{GrantError, Grants, lock};
+use super::{GrantError, Grants};
 use crate::directory::{DirectoryError, Recipients};
 
 /// The right that reading a shared mailbox takes.
@@ -21,6 +24,34 @@ pub(super) const SHARE: &str = "Mailbox.mayShare";
 
 /// The longest a decision's heartbeat may age (spec 11.10).
 const BOUND: i64 = 120;
+
+/// What is remembered of a ring outside the database (`crate::Marks`), which could
+/// otherwise lose the sign that a revoked device holds its key.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct RingMark {
+    /// The newest lineage seen.
+    lineage: u32,
+    /// The devices, with their identities, that were given or made a key of it.
+    holders: BTreeSet<(String, String)>,
+    /// The newest lineage and epoch sealed to: never gone back on.
+    sealed: Option<(u32, u64)>,
+}
+
+impl RingMark {
+    fn hold(&mut self, lineage: u32, holders: impl IntoIterator<Item = (String, String)>) {
+        if lineage > self.lineage {
+            self.lineage = lineage;
+            self.holders.clear();
+        }
+        if lineage == self.lineage {
+            self.holders.extend(holders);
+        }
+    }
+}
+
+fn ring_mark(scope: AccountScope) -> String {
+    format!("ring-{}", scope.account)
+}
 
 /// Whether `did` holds `right` on `node` now, at the highest assurance: whether the
 /// grant exists, not whether a session meets its conditions.
@@ -81,16 +112,15 @@ impl Grants {
             return Ok(Some("lineage"));
         }
         // Everyone who was given a key of this lineage must still be able to read.
-        let mut seen = std::collections::BTreeSet::new();
-        for row in self.shared.ring_shares(scope).await? {
-            let s = row.share;
-            if s.lineage == ring.lineage
-                && seen.insert((s.did.clone(), s.device.clone()))
-                && let Some(why) = self.lost(replica, &node, &s.did, &s.device).await?
-            {
-                return Ok(Some(why));
-            }
-        }
+        let mut holders: BTreeSet<(String, String)> = self
+            .shared
+            .ring_shares(scope)
+            .await?
+            .into_iter()
+            .map(|row| row.share)
+            .filter(|s| s.lineage == ring.lineage)
+            .map(|s| (s.did, s.device))
+            .collect();
         // And whoever published a key of it, who knows it too.
         for row in self.shared.inbound_records(scope).await? {
             if row.lineage != ring.lineage {
@@ -99,14 +129,33 @@ impl Grants {
             let Ok(record) = serde_json::from_str::<InboundRecord>(&row.record) else {
                 return Ok(Some("record"));
             };
-            let by = (record.by.did, record.by.device);
-            if seen.insert(by.clone())
-                && let Some(why) = self.lost(replica, &node, &by.0, &by.1).await?
-            {
+            holders.insert((record.by.did, record.by.device));
+        }
+        // Rows can be deleted from the database; who was seen to hold the key stays.
+        let mark = self.note_holders(scope, ring.lineage, holders)?;
+        if mark.lineage > ring.lineage {
+            return Ok(Some("lineage"));
+        }
+        for (did, device) in &mark.holders {
+            if let Some(why) = self.lost(replica, &node, did, device).await? {
                 return Ok(Some(why));
             }
         }
         Ok(None)
+    }
+
+    pub(super) fn note_holders(
+        &self,
+        scope: AccountScope,
+        lineage: u32,
+        holders: BTreeSet<(String, String)>,
+    ) -> Result<RingMark, DirectoryError> {
+        Ok(self
+            .directory
+            .marks()
+            .raise(&ring_mark(scope), |mark: &mut RingMark| {
+                mark.hold(lineage, holders)
+            })?)
     }
 
     /// Check one ring, and record that a new lineage is due if it is. Returns whether.
@@ -174,13 +223,16 @@ impl Grants {
         let age = followed.replica.freshness(now).age.unwrap_or(BOUND);
         self.verify_inbound(&followed.replica, scope, &record, ring.lineage, ring.epoch)
             .await?;
-        {
-            let mut sealed = lock(&self.sealed);
-            let at = (ring.lineage, ring.epoch);
-            if sealed.get(&scope.account).is_some_and(|held| at < *held) {
-                return Err(super::invalid("the ring went back"));
-            }
-            sealed.insert(scope.account, at);
+        let at = (ring.lineage, ring.epoch);
+        let mark = self
+            .directory
+            .marks()
+            .raise(&ring_mark(scope), |mark: &mut RingMark| {
+                mark.sealed = mark.sealed.max(Some(at));
+            })
+            .map_err(DirectoryError::from)?;
+        if mark.sealed > Some(at) {
+            return Err(super::invalid("the ring went back"));
         }
         let key = record
             .public_key()

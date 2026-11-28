@@ -5,6 +5,7 @@
 
 mod accounts;
 mod auth;
+mod front;
 mod hub;
 mod jmap;
 pub mod orgs;
@@ -29,10 +30,12 @@ use openworkplace_store::{DirBlobStore, PgStore};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-pub use hub::{EmbeddedHub, is_hub_path};
+pub use front::Front;
+pub use hub::{EmbeddedHub, hub_route};
 
-use crate::config::{PublicUrl, WebConfig};
+use crate::config::{PublicUrl, Signup, WebConfig};
 use crate::error::Error;
+use crate::web::limits::{Class, Limiter, Who};
 
 /// The largest body of a request, JMAP's included.
 const MAX_BODY: usize = 1 << 20;
@@ -63,6 +66,10 @@ pub struct Inner {
     org_dir: PathBuf,
     /// Limits on changes to sharing.
     limits: shared::Limits,
+    /// How often each client and account may do a thing.
+    limiter: Limiter,
+    /// Who may sign up.
+    signup: Signup,
     /// The ingest path of the trial's sample message.
     samples: MailService,
     /// Outbound mail; none, no submission is offered.
@@ -92,6 +99,7 @@ impl App {
         sharing: SharedParts,
         hostname: &str,
         outbound: Option<Arc<Outbound>>,
+        limiter: Limiter,
     ) -> Result<Self, Error> {
         let SharedParts { grants, org_dir } = sharing;
         // The sample is made here, so there is no sender to authenticate over DNS.
@@ -113,6 +121,8 @@ impl App {
             grants,
             org_dir,
             limits: shared::Limits::default(),
+            limiter,
+            signup: config.signup,
             samples,
             outbound,
             uploads: tokio::sync::Semaphore::new(submission::MAX_CONCURRENT_UPLOADS),
@@ -120,15 +130,23 @@ impl App {
         })))
     }
 
-    /// The embedded hub's routes.
-    pub fn hub_router(&self) -> Router {
-        self.hub.router()
+    /// The embedded hub, behind what this server asks of its visitors.
+    pub fn front(&self) -> Front {
+        Front::new(self.clone())
+    }
+
+    /// Count one `class` against the account.
+    fn count(&self, class: Class, account: openworkplace_types::AccountId) -> Result<(), Problem> {
+        self.limiter
+            .take(class, Who::Account(account))
+            .map_err(Problem::too_many)
     }
 
     /// The app's routes. Their responses are not to be stored.
     pub fn routes(self) -> Router {
         let unknown = || async { Problem::not_found("no such route") };
         Router::new()
+            .route("/invite/{code}", get(front::invite))
             .route("/auth/login", get(auth::login))
             .route("/auth/callback", get(auth::callback))
             .route("/auth/logout", post(auth::logout))
@@ -209,6 +227,9 @@ pub struct Problem {
     /// The limit that was exceeded (JMAP `limit` errors).
     #[serde(skip_serializing_if = "Option::is_none")]
     limit: Option<&'static str>,
+    /// For `Retry-After`.
+    #[serde(skip)]
+    wait: Option<std::time::Duration>,
 }
 
 impl Problem {
@@ -219,7 +240,18 @@ impl Problem {
             code,
             detail: detail.into(),
             limit: None,
+            wait: None,
         }
+    }
+
+    fn too_many(wait: std::time::Duration) -> Self {
+        let mut problem = Problem::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many requests; wait and try again",
+        );
+        problem.wait = Some(wait);
+        problem
     }
 
     fn bad_request(detail: impl Into<String>) -> Self {
@@ -259,6 +291,11 @@ impl IntoResponse for Problem {
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
+        if let Some(wait) = self.wait {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, crate::web::retry_after(wait));
+        }
         response
     }
 }

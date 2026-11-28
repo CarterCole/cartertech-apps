@@ -17,12 +17,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use common::{Db, Holder, Person, now, public};
-use kith_core::kel::Event;
-use openworkplace_mail::{BindingKey, Directory, DirectoryError, LogSource};
+use kith_core::kel::{Event, EventBody, new_inception, next_event};
+use kith_core::keys::{KeyType, LocalSigner};
+use kith_core::policy::SignerPolicy;
+use openworkplace_mail::{BindingKey, Directory, DirectoryError, LogSource, Marks};
 use openworkplace_store::{CrossTenant, Store};
 use openworkplace_types::AccountScope;
 use openworkplace_types::vault::ExchangeKey;
 use openworkplace_types::vault::rkey::ReceiveKey;
+use openworkplace_types::vault::share::{Access, DeviceScope};
 
 const DAY: i64 = 86_400;
 
@@ -401,6 +404,160 @@ async fn a_running_server_notices_a_rolled_back_database() {
     ))
     .await;
     assert_eq!(keys(&d, c.account).await.unwrap(), set(&[&spare]));
+    db.drop().await;
+}
+
+/// A server that keeps its key state in `dir`, as one started now would.
+fn restarted(db: &Db, dir: &std::path::Path) -> Directory {
+    directory(db).with_marks(Marks::open(dir).unwrap())
+}
+
+fn state_dir(db: &Db) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("ow-marks-{}", db.name))
+}
+
+#[tokio::test]
+async fn after_a_restart_a_rolled_back_database_does_not_revive_a_revoked_device() {
+    let Some(db) = Db::new().await else { return };
+    let dir = state_dir(&db);
+    let d = restarted(&db, &dir);
+    let mut b = bound(&db, &d).await;
+    let did = b.person.did();
+    let kit = ExchangeKey::generate();
+    b.person.kit("kit", &kit);
+    let before = json(&b.person.log);
+    d.update_log(b.account, Some(b.person.log.clone()))
+        .await
+        .unwrap();
+    b.person.revoke("phone");
+    d.update_log(b.account, Some(b.person.log.clone()))
+        .await
+        .unwrap();
+    assert_eq!(keys(&d, b.account).await.unwrap(), set(&[&kit]));
+    let roll_back = format!("UPDATE account_identity SET key_log = '{before}' WHERE did = '{did}'");
+    db.sql(&roll_back).await;
+    // Without the state kept outside the database, a new process believes it.
+    assert_eq!(
+        keys(&directory(&db), b.account).await.unwrap(),
+        set(&[&b.key, &kit])
+    );
+    let d = restarted(&db, &dir);
+    assert_eq!(keys(&d, b.account).await.unwrap(), set(&[&kit]));
+    // And the database is put right.
+    let stored = db.store.identity(b.account).await.unwrap().unwrap();
+    assert_eq!(stored.log, json(&b.person.log));
+    // A log that forks from the one seen is not taken either.
+    let mut fork = Person {
+        manage: b.person.manage.clone(),
+        log: serde_json::from_str(&before).unwrap(),
+    };
+    fork.link("mailto:a@example.com");
+    fork.link("mailto:b@example.com");
+    db.sql(&format!(
+        "UPDATE account_identity SET key_log = '{}' WHERE did = '{did}'",
+        json(&fork.log)
+    ))
+    .await;
+    let d = restarted(&db, &dir);
+    assert_eq!(keys(&d, b.account).await.unwrap_err(), "untrusted_keys");
+    std::fs::remove_dir_all(dir).unwrap();
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn after_a_restart_an_earlier_receive_key_or_scope_does_not_come_back() {
+    let Some(db) = Db::new().await else { return };
+    let dir = state_dir(&db);
+    let d = restarted(&db, &dir);
+    let b = bound(&db, &d).await;
+    let did = b.person.did();
+    let next_key = ExchangeKey::generate();
+    let second = b
+        .phone
+        .record(&did, Some(&b.record), &next_key, now() - 5, now() + DAY);
+    d.register(b.account, &[second]).await.unwrap();
+    // Deleted before any mail used it, and the server started again.
+    assert_eq!(db.sql("DELETE FROM receive_key WHERE n = 2").await, 1);
+    let d = restarted(&db, &dir);
+    assert_eq!(keys(&d, b.account).await.unwrap_err(), "untrusted_keys");
+    // Nor another second record in its place.
+    let other = b.phone.record(
+        &did,
+        Some(&b.record),
+        &ExchangeKey::generate(),
+        now() - 5,
+        now() + DAY,
+    );
+    let e = d.register(b.account, &[other]).await.unwrap_err();
+    assert!(matches!(e, DirectoryError::Refused(_)), "{e}");
+
+    // A device limited to no container stays limited when the record is deleted.
+    let c = bound(&db, &d).await;
+    let nothing = Access::Only(BTreeSet::new());
+    let scope = DeviceScope::new(&c.person.did(), "phone", 1, nothing, now() - 5)
+        .sign(&c.person.manage)
+        .unwrap();
+    d.set_device_scope(c.account, &scope).await.unwrap();
+    assert_eq!(keys(&d, c.account).await.unwrap_err(), "no_recipient_key");
+    assert_eq!(db.sql("DELETE FROM device_scope").await, 1);
+    let d = restarted(&db, &dir);
+    assert_eq!(keys(&d, c.account).await.unwrap_err(), "no_recipient_key");
+    std::fs::remove_dir_all(dir).unwrap();
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn damaged_key_state_gives_no_keys() {
+    let Some(db) = Db::new().await else { return };
+    let dir = state_dir(&db);
+    let d = restarted(&db, &dir);
+    let b = bound(&db, &d).await;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::write(path, b"{").unwrap();
+    }
+    let d = restarted(&db, &dir);
+    assert_eq!(keys(&d, b.account).await.unwrap_err(), "key_state");
+    std::fs::remove_dir_all(dir).unwrap();
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_rotation_that_revokes_every_device_is_acted_on() {
+    let Some(db) = Db::new().await else { return };
+    let d = directory(&db);
+    let a = account(&db).await;
+    // An identity whose rotation key is kept.
+    let manage = LocalSigner::generate(KeyType::Ed25519);
+    let rotation = LocalSigner::generate(KeyType::Ed25519);
+    let next = SignerPolicy::single(&rotation.id);
+    let mut inception = new_inception(SignerPolicy::single(&manage.id), &next, vec![]);
+    inception.sign(&manage).unwrap();
+    let mut person = Person {
+        manage,
+        log: vec![inception],
+    };
+    let phone = person.device("phone", None);
+    let key = ExchangeKey::generate();
+    let record = phone.record(&person.did(), None, &key, now() - 10, now() + DAY);
+    d.bind(a, &person.did(), Some(person.log.clone()))
+        .await
+        .unwrap();
+    d.register(a, &[record]).await.unwrap();
+    let mut rotate = next_event(
+        &person.state(),
+        EventBody::Rotate {
+            rotation: next,
+            manage: SignerPolicy::single(&person.manage.id),
+            next: SignerPolicy::single(LocalSigner::generate(KeyType::Ed25519).id).digest(),
+            revoke_devices: true,
+        },
+    );
+    rotate.sign(&rotation).unwrap();
+    person.log.push(rotate);
+    assert!(person.state().revoked.contains("phone"));
+    d.update_log(a, Some(person.log.clone())).await.unwrap();
+    assert_eq!(keys(&d, a).await.unwrap_err(), "no_recipient_key");
     db.drop().await;
 }
 

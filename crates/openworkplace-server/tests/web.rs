@@ -15,6 +15,7 @@
 #[path = "../../openworkplace-store/tests/support/mod.rs"]
 mod support;
 
+mod hardening;
 mod shared;
 
 use std::collections::BTreeMap;
@@ -76,54 +77,73 @@ impl Server {
 
     /// With or without the outbound key, which is what offers submission.
     async fn start_with(trial: bool, outbound: bool) -> Option<Server> {
+        // Open sign-up, so that a test can make people without invitations.
+        let open = [("OPENWORKPLACE_SIGNUP", "open")];
+        Server::start_env(trial, outbound, &open).await
+    }
+
+    /// With further settings; sign-up is as the server chooses unless they say.
+    async fn start_env(trial: bool, outbound: bool, settings: &[(&str, &str)]) -> Option<Server> {
         let db = Scratch::migrated("web").await?;
         let dir = std::env::temp_dir().join(format!("ow-web-{}", db.name));
         std::fs::create_dir_all(dir.join("web")).unwrap();
         std::fs::write(dir.join("web/index.html"), "<p>the client</p>").unwrap();
         std::fs::write(dir.join("database-url"), &db.app_url).unwrap();
         std::fs::write(dir.join("binding-key"), "ab".repeat(32)).unwrap();
-        // The issuer names the port, so it is chosen before the server starts.
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let origin = format!("http://localhost:{port}");
-        let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
         std::fs::write(dir.join("outbound-key"), "cd".repeat(32)).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_openworkplace"));
-        command
-            .arg("serve")
-            .env_clear()
-            .env("OPENWORKPLACE_DATABASE_URL_FILE", path("database-url"))
-            .env("OPENWORKPLACE_BINDING_KEY_FILE", path("binding-key"))
-            .env("OPENWORKPLACE_BLOB_DIR", path("blobs"))
-            .env("OPENWORKPLACE_SMTP_LISTEN", "127.0.0.1:0")
-            .env("OPENWORKPLACE_SMTP_AUTH", "none")
-            .env("OPENWORKPLACE_APP_LISTEN", format!("127.0.0.1:{port}"))
-            .env("OPENWORKPLACE_PUBLIC_URL", &origin)
-            .env("OPENWORKPLACE_WEB_DIR", path("web"))
-            .env("OPENWORKPLACE_HUB_DATA_DIR", path("hub"))
-            .env("OPENWORKPLACE_TRIAL", trial.to_string())
-            // A revocation is seen within half of this.
-            .env("OPENWORKPLACE_KEY_LOG_MAX_AGE_SECS", "2")
-            .env("RUST_LOG", "debug")
-            .stderr(Stdio::piped());
-        if outbound {
-            command.env("OPENWORKPLACE_OUTBOUND_KEY_FILE", path("outbound-key"));
-        }
-        let mut child = command.spawn().unwrap();
-        let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
-        let mut seen = Vec::new();
-        let smtp = loop {
-            let Some(line) = log.next() else {
-                panic!("the server stopped: {seen:#?}");
-            };
-            let line = line.unwrap();
-            if let Some((_, rest)) = line.split_once(" smtp=") {
-                break rest.split(' ').next().unwrap().parse().unwrap();
+        // The issuer names the port, so it is chosen before the server starts, and
+        // another process may take it in between: then another is chosen.
+        let mut tries = 0;
+        let (child, log, seen, origin, smtp) = loop {
+            tries += 1;
+            let port = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let origin = format!("http://localhost:{port}");
+            let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_openworkplace"));
+            command
+                .arg("serve")
+                .env_clear()
+                .env("OPENWORKPLACE_DATABASE_URL_FILE", path("database-url"))
+                .env("OPENWORKPLACE_BINDING_KEY_FILE", path("binding-key"))
+                .env("OPENWORKPLACE_BLOB_DIR", path("blobs"))
+                .env("OPENWORKPLACE_SMTP_LISTEN", "127.0.0.1:0")
+                .env("OPENWORKPLACE_SMTP_AUTH", "none")
+                .env("OPENWORKPLACE_APP_LISTEN", format!("127.0.0.1:{port}"))
+                .env("OPENWORKPLACE_PUBLIC_URL", &origin)
+                .env("OPENWORKPLACE_WEB_DIR", path("web"))
+                .env("OPENWORKPLACE_HUB_DATA_DIR", path("hub"))
+                .env("OPENWORKPLACE_TRIAL", trial.to_string())
+                // A revocation is seen within half of this.
+                .env("OPENWORKPLACE_KEY_LOG_MAX_AGE_SECS", "2")
+                .env("RUST_LOG", "debug")
+                .stderr(Stdio::piped());
+            if outbound {
+                command.env("OPENWORKPLACE_OUTBOUND_KEY_FILE", path("outbound-key"));
             }
-            seen.push(line);
+            command.envs(settings.iter().copied());
+            let mut child = command.spawn().unwrap();
+            let mut log = BufReader::new(child.stderr.take().unwrap()).lines();
+            let mut seen = Vec::new();
+            let smtp = loop {
+                let Some(line) = log.next() else {
+                    break None;
+                };
+                let line = line.unwrap();
+                if let Some((_, rest)) = line.split_once(" smtp=") {
+                    break Some(rest.split(' ').next().unwrap().parse().unwrap());
+                }
+                seen.push(line);
+            };
+            if let Some(smtp) = smtp {
+                break (child, log, seen, origin, smtp);
+            }
+            let _ = child.wait();
+            let taken = seen.iter().any(|l| l.contains("Address already in use"));
+            assert!(taken && tries < 5, "the server stopped: {seen:#?}");
         };
         // Keep reading, so the server never blocks on a full pipe.
         let kept = Arc::new(Mutex::new(seen));
@@ -379,7 +399,10 @@ fn assertion(passkey: &LocalSigner, origin: &str, message: &str) -> Value {
 
 impl Person {
     async fn sign_up(server: &Server) -> Person {
-        let mut browser = Browser::new(server);
+        Person::sign_up_with(server, Browser::new(server)).await
+    }
+
+    async fn sign_up_with(server: &Server, mut browser: Browser) -> Person {
         let passkey = LocalSigner::generate(KeyType::P256);
         let recovery = LocalSigner::generate(KeyType::P256);
         let begun = browser.post("/v1/signup", &json!({})).await.ok();
@@ -713,9 +736,10 @@ async fn a_new_person_signs_in_adds_the_browser_and_reads_sealed_mail() {
     let discovery = anyone.get("/.well-known/openid-configuration").await.ok();
     assert_eq!(discovery["issuer"], server.origin.as_str());
     // The hub's operator and registry routes are not served.
-    // The path falls to the client's files like any other the app does not know.
-    let admin = anyone.get("/v1/admin/stats").await;
-    assert_eq!(admin.text(), "<p>the client</p>");
+    anyone
+        .get("/v1/admin/stats")
+        .await
+        .refused(404, "not_found");
 
     // Sign up, sign in, and be given an account and an address.
     let mut ada = Person::sign_up(&server).await;

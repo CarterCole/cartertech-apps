@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use openworkplace_mail::smtp::RecipientCheck;
+use openworkplace_mail::smtp::{Rate, RecipientCheck};
 use openworkplace_mail::{Backend, Envelope, Reply, SmtpConfig, SmtpServer};
 use openworkplace_types::EmailAddress;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
@@ -460,6 +460,72 @@ async fn one_address_cannot_take_every_message_slot() {
     second.expect("MAIL FROM:<>", "250").await;
     second.expect("RCPT TO:<bob@example.com>", "250").await;
     second.expect("DATA", "354").await;
+}
+
+#[tokio::test]
+async fn one_network_cannot_take_every_message_slot() {
+    for (near, also, third, far) in [
+        // An IPv4 /24, and an IPv6 /48.
+        ("192.0.2.1", "192.0.2.2", "192.0.2.255", "192.0.3.1"),
+        (
+            "2001:db8:1:2::1",
+            "2001:db8:1:3::1",
+            "2001:db8:1:ffff::1",
+            "2001:db8:2::1",
+        ),
+    ] {
+        let mut c = config();
+        c.max_messages_in_memory = 4;
+        c.max_messages_per_network = 2;
+        let server = server(c);
+        let mut first = Peer::from(&server, near).await;
+        first.data().await;
+        let mut second = Peer::from(&server, also).await;
+        second.data().await;
+        let mut refused = Peer::from(&server, third).await;
+        refused.expect("EHLO c.example", "250").await;
+        refused.expect("MAIL FROM:<>", "250").await;
+        refused.expect("RCPT TO:<bob@example.com>", "250").await;
+        refused.expect("DATA", "451 4.7.0 ").await;
+        Peer::from(&server, far).await.data().await;
+        first.expect(".", "250").await;
+        refused.expect("MAIL FROM:<>", "250").await;
+        refused.expect("RCPT TO:<bob@example.com>", "250").await;
+        refused.expect("DATA", "354").await;
+    }
+}
+
+#[tokio::test]
+async fn connections_are_limited_per_network_and_by_rate() {
+    // Every connection here is from one address: first the network's count.
+    let mut c = config();
+    c.max_connections_per_network = 2;
+    let address = listening(c).await;
+    let held = (greeted(address).await, greeted(address).await);
+    assert!(held.0.1.starts_with("220 ") && held.1.1.starts_with("220 "));
+    let line = greeted(address).await.1;
+    assert!(line.starts_with("421 4.7.0 "), "{line}");
+    // And how fast they come, however soon they go.
+    for network in [false, true] {
+        let mut c = config();
+        let rate = Rate {
+            burst: 3,
+            per_minute: 1,
+        };
+        if network {
+            c.connection_rate_per_network = rate;
+        } else {
+            c.connection_rate_per_client = rate;
+        }
+        let address = listening(c).await;
+        for _ in 0..3 {
+            let line = greeted(address).await.1;
+            assert!(line.starts_with("220 "), "{line}");
+        }
+        let (mut stream, line) = greeted(address).await;
+        assert!(line.starts_with("421 4.7.0 "), "{network}: {line}");
+        assert_eq!(stream.read_line(&mut String::new()).await.unwrap(), 0);
+    }
 }
 
 /// A listening server, and what a new connection to it is greeted with.

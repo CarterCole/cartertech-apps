@@ -10,7 +10,7 @@ mod tls;
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -20,6 +20,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 pub use tls::{TlsCertificate, TlsError, TlsInfo};
@@ -91,6 +92,16 @@ pub trait Backend: Send + Sync + 'static {
     async fn deliver(&self, envelope: &Envelope, message: Zeroizing<Vec<u8>>) -> Reply;
 }
 
+/// How many connections may come at once, and how fast more may follow. A `burst` of 0
+/// is no limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rate {
+    /// As many as this may come at once.
+    pub burst: u32,
+    /// Then this many a minute, evenly.
+    pub per_minute: u32,
+}
+
 /// What the receiver offers, and its limits.
 #[derive(Debug, Clone)]
 pub struct SmtpConfig {
@@ -108,10 +119,18 @@ pub struct SmtpConfig {
     pub max_connections: usize,
     /// The most connections at once from one client: an IPv4 address or an IPv6 /64.
     pub max_connections_per_ip: usize,
+    /// The most connections at once from one network: an IPv4 /24 or an IPv6 /48.
+    pub max_connections_per_network: usize,
+    /// How fast one client's connections are taken.
+    pub connection_rate_per_client: Rate,
+    /// How fast one network's connections are taken.
+    pub connection_rate_per_network: Rate,
     /// The most messages held in memory at once.
     pub max_messages_in_memory: usize,
     /// The most of those that one client may hold.
     pub max_messages_per_ip: usize,
+    /// The most of those that one network may hold.
+    pub max_messages_per_network: usize,
     /// Refused commands before the connection is closed.
     pub max_errors: usize,
     /// Unknown recipients before the connection is closed.
@@ -148,8 +167,18 @@ impl SmtpConfig {
             max_session_recipients: 1000,
             max_connections: 100,
             max_connections_per_ip: 10,
+            max_connections_per_network: 30,
+            connection_rate_per_client: Rate {
+                burst: 60,
+                per_minute: 60,
+            },
+            connection_rate_per_network: Rate {
+                burst: 240,
+                per_minute: 240,
+            },
             max_messages_in_memory: 16,
             max_messages_per_ip: 4,
+            max_messages_per_network: 8,
             max_errors: 20,
             max_unknown_recipients: 5,
             max_commands: 100,
@@ -176,6 +205,53 @@ fn client(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The IPv4 /24 or IPv6 /48 an address is in: what one operator often holds many
+/// addresses of.
+fn network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => IpAddr::V4(Ipv4Addr::from_bits(ip.to_bits() & (u32::MAX << 8))),
+        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from_bits(ip.to_bits() & (u128::MAX << 80))),
+    }
+}
+
+/// The most clients or networks whose rate is remembered.
+const MAX_BUCKETS: usize = 20_000;
+
+/// For each client or network, when its burst will be whole again (the theoretical
+/// arrival time of the generic cell rate algorithm).
+#[derive(Clone, Default)]
+struct Buckets(Arc<Mutex<HashMap<IpAddr, Instant>>>);
+
+impl Buckets {
+    /// One more connection of `key`, if its rate has room. A refusal costs nothing.
+    fn take(&self, key: IpAddr, rate: Rate) -> bool {
+        if rate.burst == 0 {
+            return true;
+        }
+        let one = Duration::from_secs(60) / rate.per_minute.max(1);
+        let now = Instant::now();
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let next = held.get(&key).copied().unwrap_or(now).max(now) + one;
+        if next.duration_since(now) > one * rate.burst {
+            return false;
+        }
+        if held.len() >= MAX_BUCKETS && !held.contains_key(&key) {
+            held.retain(|_, whole| *whole > now);
+            if held.len() >= MAX_BUCKETS {
+                // Whoever has this many addresses is not held by a rate per address:
+                // forget some rather than refuse every newcomer.
+                let mut n = 0usize;
+                held.retain(|_, _| {
+                    n += 1;
+                    !n.is_multiple_of(8)
+                });
+            }
+        }
+        held.insert(key, next);
+        true
+    }
+}
+
 /// How many of something each client holds.
 #[derive(Clone, Default)]
 pub(crate) struct PerClient(Arc<Mutex<HashMap<IpAddr, usize>>>);
@@ -187,9 +263,9 @@ pub(crate) struct ClientSlot {
 }
 
 impl PerClient {
-    /// One more for the client of `ip`, unless it already holds `max`.
-    pub fn take(&self, ip: IpAddr, max: usize) -> Option<ClientSlot> {
-        let client = client(ip);
+    /// One more for `client`, a [`client`] or [`network`], unless it already holds
+    /// `max`.
+    pub fn take(&self, client: IpAddr, max: usize) -> Option<ClientSlot> {
         let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let held = map.get(&client).copied().unwrap_or(0);
         if held >= max {
@@ -220,6 +296,21 @@ pub(crate) struct Shared {
     pub backend: Arc<dyn Backend>,
     pub messages: Semaphore,
     pub messages_per_client: PerClient,
+    pub messages_per_network: PerClient,
+}
+
+impl Shared {
+    /// The places a message from `peer` takes while it is in memory, if its client and
+    /// network have them.
+    pub fn message_places(&self, peer: IpAddr) -> Option<(ClientSlot, ClientSlot)> {
+        let own = self
+            .messages_per_client
+            .take(client(peer), self.config.max_messages_per_ip)?;
+        let near = self
+            .messages_per_network
+            .take(network(peer), self.config.max_messages_per_network)?;
+        Some((own, near))
+    }
 }
 
 /// The receiver.
@@ -228,6 +319,9 @@ pub struct SmtpServer {
     shared: Arc<Shared>,
     connections: Arc<Semaphore>,
     connections_per_client: PerClient,
+    connections_per_network: PerClient,
+    client_rates: Buckets,
+    network_rates: Buckets,
 }
 
 impl SmtpServer {
@@ -238,12 +332,50 @@ impl SmtpServer {
             shared: Arc::new(Shared {
                 messages: Semaphore::new(config.max_messages_in_memory),
                 messages_per_client: PerClient::default(),
+                messages_per_network: PerClient::default(),
                 config,
                 backend,
             }),
             connections,
             connections_per_client: PerClient::default(),
+            connections_per_network: PerClient::default(),
+            client_rates: Buckets::default(),
+            network_rates: Buckets::default(),
         }
+    }
+
+    /// The places a new connection from `ip` takes while it lasts, or the reply that
+    /// refuses it.
+    fn admit(
+        &self,
+        ip: IpAddr,
+    ) -> Result<(tokio::sync::OwnedSemaphorePermit, ClientSlot, ClientSlot), Reply> {
+        let config = &self.shared.config;
+        let crowded = || Reply::new(421, "4.7.0", "Too many connections from your network");
+        // The client's rate first, so that one past it does not use up its neighbours'.
+        let in_time = self
+            .client_rates
+            .take(client(ip), config.connection_rate_per_client)
+            && self
+                .network_rates
+                .take(network(ip), config.connection_rate_per_network);
+        if !in_time {
+            return Err(crowded());
+        }
+        let all = self
+            .connections
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Reply::new(421, "4.3.2", "Service busy, try again later"))?;
+        let own = self
+            .connections_per_client
+            .take(client(ip), config.max_connections_per_ip)
+            .ok_or_else(crowded)?;
+        let near = self
+            .connections_per_network
+            .take(network(ip), config.max_connections_per_network)
+            .ok_or_else(crowded)?;
+        Ok((all, own, near))
     }
 
     /// Run one session over an open connection.
@@ -278,20 +410,7 @@ impl SmtpServer {
                 }
             };
             let ip = peer.ip().to_canonical();
-            let all = self.connections.clone().try_acquire_owned().ok();
-            let own = self
-                .connections_per_client
-                .take(ip, self.shared.config.max_connections_per_ip);
-            let slots = match (all, own) {
-                (Some(all), Some(own)) => Ok((all, own)),
-                (None, _) => Err(Reply::new(421, "4.3.2", "Service busy, try again later")),
-                (Some(_), None) => Err(Reply::new(
-                    421,
-                    "4.7.0",
-                    "Too many connections from your network",
-                )),
-            };
-            let slots = match slots {
+            let slots = match self.admit(ip) {
                 Ok(slots) => slots,
                 Err(busy) => {
                     // A short line always fits the socket buffer; never wait for the peer.
@@ -332,5 +451,41 @@ mod tests {
         drop(first);
         assert!(held.0.lock().unwrap().is_empty());
         assert!(held.take("192.0.2.9".parse().unwrap(), 0).is_none());
+    }
+
+    #[test]
+    fn a_network_is_an_ipv4_24_or_an_ipv6_48() {
+        let of = |ip: &str| network(ip.parse().unwrap()).to_string();
+        assert_eq!(of("192.0.2.9"), "192.0.2.0");
+        assert_eq!(of("::ffff:192.0.2.9"), "192.0.2.0");
+        assert_eq!(of("2001:db8:1:2:3:4:5:6"), "2001:db8:1::");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connections_refill_evenly_and_a_refusal_costs_nothing() {
+        let buckets = Buckets::default();
+        let rate = Rate {
+            burst: 2,
+            per_minute: 6,
+        };
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let one: IpAddr = "192.0.2.2".parse().unwrap();
+        assert!(buckets.take(ip, rate) && buckets.take(ip, rate));
+        for _ in 0..100 {
+            assert!(!buckets.take(ip, rate));
+        }
+        assert!(buckets.take(one, rate));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(buckets.take(ip, rate) && !buckets.take(ip, rate));
+        let off = Rate {
+            burst: 0,
+            per_minute: 0,
+        };
+        assert!((0..1000).all(|_| buckets.take(ip, off)));
+        // Memory stays bounded however many addresses come.
+        for n in 0..(2 * MAX_BUCKETS as u32) {
+            buckets.take(IpAddr::from(n.to_be_bytes()), rate);
+        }
+        assert!(buckets.0.lock().unwrap().len() <= MAX_BUCKETS);
     }
 }

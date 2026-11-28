@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 
 use super::session::{self, bound};
 use super::{App, Problem, same_origin};
+use crate::web::limits::Class;
 
 /// A domain nobody hosts and no resolver answers for.
 const SENDER: &str = "newsletter@sample.example";
@@ -62,6 +63,7 @@ pub async fn deliver(State(app): State<App>, headers: HeaderMap) -> Result<Json<
     if app.trial.is_none() {
         return Err(Problem::not_found("this server is not in trial mode"));
     }
+    app.count(Class::Sample, who.scope.account)?;
     if who.access != Access::All {
         return Err(Problem::forbidden(
             "device_scope",

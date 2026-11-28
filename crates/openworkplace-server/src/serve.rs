@@ -20,6 +20,7 @@ use tokio::sync::watch;
 
 use crate::config::{Env, SenderAuth, ServeConfig, is_loopback};
 use crate::error::Error;
+use crate::web::limits::Limiter;
 use crate::web::{self, Health, PROBE_TIMEOUT};
 use crate::{identity, outbound};
 
@@ -180,15 +181,13 @@ async fn bind(what: &'static str, address: SocketAddr) -> Result<TcpListener, Er
         .map_err(|source| Error::Server { what, source })
 }
 
-/// Serve `router` until asked to stop.
+/// Serve the health checks' own listener, on loopback, until asked to stop.
 async fn serve_http(
     listener: TcpListener,
     router: Router,
     stop: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    // The hub limits some requests per client address.
-    let service = router.into_make_service_with_connect_info::<SocketAddr>();
-    let http = axum::serve(listener, service)
+    let http = axum::serve(listener, router)
         .with_graceful_shutdown(stopped(stop.clone()))
         .into_future();
     // A client holding its connection open must not delay the exit.
@@ -222,10 +221,13 @@ pub async fn run(env: &Env) -> Result<(), Error> {
              log is imported (identity update)"
         );
     }
-    let directory = Directory::new(Arc::new(store.clone()), config.binding_key);
+    let directory = Directory::new(Arc::new(store.clone()), config.binding_key)
+        .with_marks(identity::marks(&config.key_state_dir)?);
     #[cfg(feature = "embedded-hub")]
     let hub = match &config.web.hub_data {
-        Some(data) => Some(web::app::EmbeddedHub::open(&config.web.public, data).await?),
+        Some(data) => Some(
+            web::app::EmbeddedHub::open(&config.web.public, data, config.web.behind_proxy).await?,
+        ),
         None => None,
     };
     #[cfg(feature = "embedded-hub")]
@@ -295,6 +297,7 @@ pub async fn run(env: &Env) -> Result<(), Error> {
     smtp_config.tls = config.tls.clone();
     let smtp = SmtpServer::new(Arc::new(service), smtp_config);
 
+    let limiter = Limiter::new(config.web.limits.clone());
     let health = Health::new(store.clone(), config.blob_dir.clone(), config.tls.is_some());
     #[cfg(feature = "embedded-hub")]
     let (app, hub_sweeping) = match hub.zip(grants.clone()) {
@@ -315,17 +318,18 @@ pub async fn run(env: &Env) -> Result<(), Error> {
                 web::app::SharedParts { grants, org_dir },
                 &config.hostname,
                 outbound.clone(),
+                limiter.clone(),
             )?;
             (Some(app), Some(sweeping))
         }
         None => (None, None),
     };
     #[cfg(feature = "embedded-hub")]
-    let web_router = web::router(&config.web, health.clone(), app);
+    let web_router = web::router(&config.web, health.clone(), limiter.clone(), app);
     #[cfg(not(feature = "embedded-hub"))]
     let web_router = {
         drop(directory);
-        web::router(&config.web, health.clone())
+        web::router(&config.web, health.clone(), limiter.clone())
     };
 
     let smtp_listener = bind("cannot listen for SMTP", config.smtp_listen).await?;
@@ -367,7 +371,13 @@ pub async fn run(env: &Env) -> Result<(), Error> {
     let sending = outbound.map(|outbound| tokio::spawn(outbound.run(stopped(stop.clone()))));
     #[cfg(feature = "embedded-hub")]
     let hub_sweeping = hub_sweeping.map(|hub| tokio::spawn(hub.sweeper(stopped(stop.clone()))));
-    let http = serve_http(web_listener, web_router, stop.clone());
+    let http = web::listen::serve(
+        web_listener,
+        web_router,
+        limiter.limits.clone(),
+        config.web.behind_proxy,
+        stop.clone(),
+    );
     let probes = async {
         match health_listener {
             Some(listener) => serve_http(listener, web::health_router(health), stop.clone()).await,

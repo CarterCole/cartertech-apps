@@ -19,6 +19,7 @@ use tower::ServiceExt;
 use super::hub::CLIENT_ID;
 use super::session::{self, cookie, set_cookie};
 use super::{App, Problem, random, same_origin, sha256};
+use crate::web::limits::Class;
 
 /// Holds the secret of one sign-in between leaving for the hub and coming back.
 const LOGIN_COOKIE: &str = "ow_login";
@@ -194,6 +195,8 @@ async fn signed_in(
         "invalid_id_token"
     })?;
     let scope = account(app, &did).await?;
+    app.count(Class::SignIn, scope.account)
+        .map_err(|_| "rate_limited")?;
     session::open(app, scope, &did)
         .await
         .map_err(|_| "server_error")

@@ -29,6 +29,10 @@ COPY --from=build /openworkplace /usr/local/bin/openworkplace
 COPY --from=build /web /usr/share/openworkplace/web
 COPY --from=build --chown=65532:65532 /var-lib/openworkplace /var/lib/openworkplace
 USER 65532:65532
+# `serve` answers it; there is no shell or HTTP client in the image. Containers of this
+# image that run another command and end, such as `migrate`, are not affected.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --start-interval=2s --retries=3 \
+  CMD ["/usr/local/bin/openworkplace", "healthcheck"]
 ENV OPENWORKPLACE_BLOB_DIR=/var/lib/openworkplace/blobs \
     OPENWORKPLACE_WEB_DIR=/usr/share/openworkplace/web
 VOLUME ["/var/lib/openworkplace"]

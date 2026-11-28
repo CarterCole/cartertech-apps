@@ -3467,6 +3467,8 @@ dependencies = [
  "clap",
  "data-encoding",
  "getrandom 0.2.17",
+ "hyper",
+ "hyper-util",
  "kith-core",
  "kith-hub",
  "mail-parser",

@@ -183,8 +183,6 @@ pub struct Grants {
     tenants: Mutex<BTreeMap<TenantId, Shared>>,
     /// One change to a tenant's sharing at a time.
     writes: Mutex<HashMap<TenantId, Arc<AsyncMutex<()>>>>,
-    /// The newest lineage and epoch sealed to, per shared mailbox: never gone back on.
-    sealed: Mutex<HashMap<openworkplace_types::AccountId, (u32, u64)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -208,7 +206,6 @@ impl Grants {
             engines: decide::Engines::new()?,
             tenants: Mutex::default(),
             writes: Mutex::default(),
-            sealed: Mutex::default(),
         })
     }
 

@@ -35,6 +35,10 @@ notes follow.
   members with a role and a choice of history, removal with a new key, keys for a new
   device, send-as and send-on-behalf. All signing and sealing happens in the browser. See
   [Shared mailboxes](#shared-mailboxes).
+- Hardening: the browser stores its keys only sealed; rate, connection and time limits on
+  the web app and SMTP; sign-up by invitation outside trial mode; only the hub routes the
+  app uses; a database put back cannot revive a revoked device, whose wraps are deleted; a
+  container health check.
 - A Docker image (about 46 MB) with the web client.
 
 Design: [docs/design.md](docs/design.md). Requirements and decisions:
@@ -56,6 +60,9 @@ docker compose exec openworkplace openworkplace --help
 Compose starts Postgres, creates the restricted database role the server runs as, migrates
 the schema as its owner (the `migrate` service), then starts the server, which is given no
 owner credential. A volume from an earlier version is upgraded in place by the same steps.
+
+The image checks its own health (`openworkplace healthcheck`, which asks `/readyz`), so
+`docker compose ps` shows whether the server is ready.
 
 The web app listens on `http://localhost:8080`; `OPENWORKPLACE_APP_PORT` publishes
 another port. See [Try it in a browser](#try-it-in-a-browser).
@@ -109,7 +116,9 @@ With Compose running, or [without Docker](#without-docker-for-the-server):
    sent, while addresses on this server receive it. A draft is kept only while the page is
    open. A Docker image built before this step existed needs `docker compose up --build -d`.
 
-The browser keeps its keys in its own storage. Clearing site data, or a private window,
+The browser keeps its keys in its own storage, sealed under a key that cannot be exported
+(what that does and does not protect: [docs/design.md](docs/design.md#keys-in-the-browser)).
+A browser set up with an earlier version is upgraded on its next visit. Clearing site data, or a private window,
 makes the next visit a new device, which cannot read earlier mail.
 
 ### Without Docker for the server
@@ -160,6 +169,12 @@ CREATE DATABASE openworkplace OWNER ow_owner;
 | `OPENWORKPLACE_DATABASE_OWNER_URL_FILE` | URL of the owner (`migrate` only), direct to the database, not through a transaction pooler. |
 | `OPENWORKPLACE_DATABASE_RUNTIME_ROLE` | The role `migrate` grants to. Unset: whoever the runtime URL connects as. |
 
+`OPENWORKPLACE_KEY_STATE_DIR` (default `key-state` in the blob directory) remembers outside
+the database how far each key log, receive-key chain and shared key has been seen, so that
+a database put back does not revive a revoked device. Do not restore it together with the
+database ([docs/design.md](docs/design.md#key-state)). Revoking a device also deletes the
+copies of message keys that were sealed to it.
+
 Run `openworkplace migrate` before the first `serve` and after every upgrade. `serve` and
 the other commands stop with `unsafe_database` if the schema is behind or the role could
 cross tenants, and `/readyz` answers `503` with `"isolation": false` if that changes while
@@ -180,8 +195,13 @@ Build with the hub: `cargo build -p openworkplace-server --features embedded-hub
 | `OPENWORKPLACE_TRIAL`, `OPENWORKPLACE_TRIAL_DOMAIN` | `true`: a first sign-in makes an account and an address on the domain (`openworkplace.test`). |
 | `OPENWORKPLACE_HTTP_LISTEN` | A further loopback listener for `/livez` and `/readyz` only (none). |
 
-Without trial mode an administrator binds an account to the identity (`identity bind`
-with its key log) before it can sign in.
+| `OPENWORKPLACE_SIGNUP` | Who may sign up on the hub: `open` or `invite` (`open` in trial mode, otherwise `invite`). |
+| `OPENWORKPLACE_APP_BEHIND_PROXY` | `true` behind one reverse proxy, which names the client last in `X-Forwarded-For`. |
+| `OPENWORKPLACE_APP_LIMITS` | Changes to the rate, connection and time limits ([defaults](docs/design.md#web-listener-limits)). |
+
+Without trial mode a person signs up with an invitation (`openworkplace invite create`,
+which prints a link that works once), and an administrator then binds an account to the
+identity (`identity bind` with its key log, from `GET /v1/kel/DID`) before it can sign in.
 
 ## Sending mail
 

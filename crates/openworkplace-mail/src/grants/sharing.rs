@@ -495,6 +495,10 @@ impl Grants {
         {
             self.shared.change_sharing(scope, &change).await?;
         }
+        // Remembered now, before anyone could delete the rows that say so.
+        let given = change.shares.iter().filter(|s| s.lineage == lineage);
+        let holders = given.map(|s| (s.did.clone(), s.device.clone())).collect();
+        self.note_holders(scope, lineage, holders)?;
         self.check_rekey_held(scope).await?;
         Ok(())
     }

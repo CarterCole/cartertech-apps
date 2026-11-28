@@ -52,8 +52,9 @@ pub struct PendingJoin {
     pub name: String,
 }
 
-/// What this browser keeps in IndexedDB for one account. The secrets are bytes, not
-/// non-extractable WebCrypto keys: a known limit (`docs/design.md`).
+/// What this browser keeps for one account. `js/glue.js` stores it sealed under a
+/// non-extractable WebCrypto key; in the page the secrets are plain bytes, because Kith
+/// signs and agrees on keys synchronously (`docs/design.md`, "Keys").
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Stored {
     v: u32,

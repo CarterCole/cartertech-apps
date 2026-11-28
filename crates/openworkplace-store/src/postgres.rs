@@ -1269,6 +1269,22 @@ impl Store for PgStore {
         Ok(())
     }
 
+    async fn trim_sessions(&self, scope: AccountScope, keep: u32) -> Result<()> {
+        let (mut tx, keys) = self.open(scope).await?;
+        sqlx::query(
+            "DELETE FROM web_session WHERE tenant_no = $1 AND token_hash IN (\
+               SELECT token_hash FROM web_session WHERE tenant_no = $1 AND account_no = $2 \
+               ORDER BY created_at DESC, token_hash OFFSET $3)",
+        )
+        .bind(keys.tenant)
+        .bind(keys.account)
+        .bind(i64::from(keep))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn delete_session(&self, tenant: TenantId, token_hash: &[u8; 32]) -> Result<()> {
         let mut tx = self.begin(tenant).await?;
         sqlx::query(
@@ -1280,6 +1296,23 @@ impl Store for PgStore {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn delete_wraps(&self, scope: AccountScope, ids: &[KeyId]) -> Result<u64> {
+        let (mut tx, keys) = self.open(scope).await?;
+        let ids: Vec<Vec<u8>> = ids.iter().map(|id| id.0.to_vec()).collect();
+        let deleted = sqlx::query(
+            "DELETE FROM object_wrap WHERE tenant_no = $1 AND account_no = $2 \
+             AND key_id = ANY ($3)",
+        )
+        .bind(keys.tenant)
+        .bind(keys.account)
+        .bind(ids)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(deleted)
     }
 
     async fn wraps(

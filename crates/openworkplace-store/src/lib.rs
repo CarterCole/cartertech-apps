@@ -26,6 +26,7 @@
 
 mod blob;
 mod error;
+mod invitations;
 mod isolation;
 mod outbox;
 mod postgres;
@@ -466,7 +467,11 @@ pub trait Store: CrossTenant {
 
     /// End a session, if it is there.
     async fn delete_session(&self, tenant: TenantId, token_hash: &[u8; 32]) -> Result<()>;
+    /// End the account's oldest sessions beyond the newest `keep`.
+    async fn trim_sessions(&self, scope: AccountScope, keep: u32) -> Result<()>;
 
+    /// Delete every wrap of the account for any of `keys`: how many there were.
+    async fn delete_wraps(&self, scope: AccountScope, keys: &[KeyId]) -> Result<u64>;
     /// The wraps of these objects, all of them or only those for one key.
     async fn wraps(
         &self,

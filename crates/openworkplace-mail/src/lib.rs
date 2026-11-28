@@ -31,6 +31,7 @@ pub mod grants;
 mod headers;
 #[cfg(feature = "mail-auth")]
 pub mod mailauth;
+mod marks;
 mod open;
 pub mod smtp;
 
@@ -41,5 +42,6 @@ pub use directory::{
     Recipients, Update, is_kith_did,
 };
 pub use headers::{Field, Refused, split as split_header};
+pub use marks::{MarkError, Marks};
 pub use open::{OpenError, OpenedMessage, open_message, open_summary};
 pub use smtp::{Backend, Envelope, Reply, SmtpConfig, SmtpServer, TlsCertificate};

@@ -12,29 +12,35 @@
 //!   a MAC made with a [`BindingKey`] that is not in the database;
 //! - the key log must hash to that identity and be signed throughout, and a record must
 //!   be signed by its device;
-//! - a running process remembers the longest log and the newest records it accepted,
-//!   and refuses to go back.
+//! - the longest log, the newest records and the newest device scopes accepted are
+//!   remembered, in the process and, with [`Directory::with_marks`], in files outside the
+//!   database, and nothing goes back behind them;
+//! - the wraps for a revoked device's keys are deleted.
 //!
 //! With a hub ([`Directory::with_hub`]) the log must also have been fetched from it
 //! within a bound, so a revocation takes effect within that bound.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use hmac::{Hmac, Mac};
-use kith_core::kel::{Device, Event, KeyState, extends, verify_log};
+use kith_core::kel::{Device, Event, EventBody, KeyState, extends, verify_log};
 use kith_core::keys::VerifyOptions;
 use openworkplace_store::{OrgRow, Route, Store, StoredReceiveKey};
 use openworkplace_types::meta::{Mailbox, RingEpoch};
+use openworkplace_types::vault::decode_xkey;
 use openworkplace_types::vault::rkey::{self, HighWater, ReceiveKey, Recipient};
 use openworkplace_types::vault::share::{Access, DeviceScope};
 use openworkplace_types::vault::wrap::{self, KeyId};
 use openworkplace_types::{AccountId, AccountScope, EmailAddress, TenantId};
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use tokio::time::Instant;
 use zeroize::Zeroizing;
+
+use crate::marks::{MarkError, Marks};
 
 /// The largest key log, as JSON.
 pub const MAX_LOG_BYTES: usize = 1 << 20;
@@ -112,6 +118,9 @@ pub enum DirectoryError {
     /// A shared mailbox waits for a steward to start a new key lineage.
     #[error("the shared mailbox needs a new key")]
     RekeyDue,
+    /// What is remembered outside the database cannot be used.
+    #[error(transparent)]
+    Marks(#[from] MarkError),
     /// Storage failed.
     #[error(transparent)]
     Store(#[from] openworkplace_store::Error),
@@ -127,6 +136,7 @@ impl DirectoryError {
             DirectoryError::NoRecipient => "no_recipient_key",
             DirectoryError::Refused(_) => "refused",
             DirectoryError::RekeyDue => "rekey_required",
+            DirectoryError::Marks(_) => "key_state",
             DirectoryError::Store(e) => e.code(),
         }
     }
@@ -171,6 +181,38 @@ struct Seen {
     high: HighWater,
     /// When the hub last confirmed the log: the start of that request.
     fetched: Option<Instant>,
+}
+
+/// The part of [`Seen`] that is kept outside the database.
+#[derive(Default, Serialize, Deserialize)]
+struct IdentityMark {
+    log: Vec<Event>,
+    high: HighWater,
+}
+
+fn identity_mark(account: AccountId) -> String {
+    format!("identity-{account}")
+}
+
+/// The highest scope record number accepted for an identity's device.
+fn scope_mark(did: &str, device: &str) -> String {
+    format!("scope {did} {device}")
+}
+
+/// Keep the higher record of each device.
+fn raise_records(held: &mut HighWater, new: HighWater) {
+    for (device, record) in new.0 {
+        if held.0.get(&device).is_none_or(|h| record.n > h.n) {
+            held.0.insert(device, record);
+        }
+    }
+}
+
+/// Take a log that goes further along the same history.
+fn raise_log(held: &mut Vec<Event>, new: &[Event]) {
+    if new.len() > held.len() && is_extension(held, new) {
+        *held = new.to_vec();
+    }
 }
 
 /// A verified key log, and the stored row it was checked against.
@@ -222,8 +264,10 @@ pub struct Directory {
     binding: BindingKey,
     hub: Option<Hub>,
     seen: Mutex<HashMap<AccountId, Seen>>,
-    /// The highest scope record number accepted for each identity's device.
-    scopes: Mutex<HashMap<(String, String), u32>>,
+    /// What is remembered whatever the database says.
+    marks: Marks,
+    /// The revoked devices whose wraps this process has deleted.
+    purged: Mutex<HashSet<(AccountId, String)>>,
 }
 
 /// Verify a log that claims to be `did`'s.
@@ -307,8 +351,20 @@ impl Directory {
             binding,
             hub: None,
             seen: Mutex::default(),
-            scopes: Mutex::default(),
+            marks: Marks::default(),
+            purged: Mutex::default(),
         }
+    }
+
+    /// Remember how far logs, records, scopes and key rings have been seen in `marks`,
+    /// so that a database that goes back is noticed after a restart too.
+    pub fn with_marks(mut self, marks: Marks) -> Self {
+        self.marks = marks;
+        self
+    }
+
+    pub(crate) fn marks(&self) -> &Marks {
+        &self.marks
     }
 
     /// Also fetch logs from a hub, and give no keys unless the log was fetched less
@@ -323,25 +379,108 @@ impl Directory {
         self.seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Remember a log, never going back.
-    fn remember(&self, account: AccountId, log: &[Event], fetched: Option<Instant>) {
+    /// What has been accepted for an account, by this process or one before it.
+    fn recall(&self, account: AccountId) -> Result<Seen, DirectoryError> {
+        let mark: IdentityMark = self.marks.get(&identity_mark(account))?;
         let mut all = self.seen();
         let entry = all.entry(account).or_default();
-        if log.len() > entry.log.len() && is_extension(&entry.log, log) {
-            entry.log = log.to_vec();
-        }
+        raise_log(&mut entry.log, &mark.log);
+        raise_records(&mut entry.high, mark.high);
+        Ok(entry.clone())
+    }
+
+    /// Remember a log, never going back.
+    fn remember(
+        &self,
+        account: AccountId,
+        log: &[Event],
+        fetched: Option<Instant>,
+    ) -> Result<(), DirectoryError> {
+        self.marks
+            .raise(&identity_mark(account), |mark: &mut IdentityMark| {
+                raise_log(&mut mark.log, log);
+            })?;
+        let mut all = self.seen();
+        let entry = all.entry(account).or_default();
+        raise_log(&mut entry.log, log);
         entry.fetched = entry.fetched.max(fetched);
+        Ok(())
     }
 
     /// Remember the newest records, never going back.
-    fn remember_records(&self, account: AccountId, high: HighWater) {
-        let mut all = self.seen();
-        let seen = &mut all.entry(account).or_default().high.0;
-        for (device, record) in high.0 {
-            if seen.get(&device).is_none_or(|held| record.n > held.n) {
-                seen.insert(device, record);
+    fn remember_records(&self, account: AccountId, high: HighWater) -> Result<(), DirectoryError> {
+        self.marks
+            .raise(&identity_mark(account), |mark: &mut IdentityMark| {
+                raise_records(&mut mark.high, high.clone());
+            })?;
+        raise_records(&mut self.seen().entry(account).or_default().high, high);
+        Ok(())
+    }
+
+    /// Delete the wraps for the keys of the identity's revoked devices: the key log says
+    /// who they are and which keys were theirs. A key an active device also holds stays.
+    async fn purge(
+        &self,
+        scope: AccountScope,
+        log: &[Event],
+        state: &KeyState,
+    ) -> Result<(), DirectoryError> {
+        let account = scope.account;
+        let due: Vec<&String> = {
+            let purged = self.purged.lock().unwrap_or_else(PoisonError::into_inner);
+            state
+                .revoked
+                .iter()
+                .filter(|id| !purged.contains(&(account, (*id).clone())))
+                .collect()
+        };
+        if due.is_empty() {
+            return Ok(());
+        }
+        let mut records = self.records(scope).await?;
+        records.extend(self.recall(account)?.high.0.into_values());
+        let xkey = |d: &Device| d.xkey.as_deref().and_then(|x| decode_xkey(x).ok());
+        let mut active: BTreeSet<[u8; 32]> = state.devices.values().filter_map(xkey).collect();
+        active.extend(
+            records
+                .iter()
+                .filter(|r| r.verify_signed(state).is_ok())
+                .filter_map(|r| r.key().ok()),
+        );
+        let mut gone = BTreeSet::new();
+        for id in &due {
+            // The identity as it last was with the device: just before the event that
+            // revoked it, which names it or is a rotation that revoked them all.
+            let before = log
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, e)| match &e.body {
+                    EventBody::RevokeDevice { device_id, .. } => device_id == *id,
+                    EventBody::Rotate { revoke_devices, .. } => *revoke_devices,
+                    _ => false,
+                })
+                .filter_map(|(at, _)| verify(log.get(..at)?, &state.did).ok())
+                .find(|before| before.device(id).is_some())
+                .ok_or(DirectoryError::Untrusted("key log"))?;
+            gone.extend(before.device(id).and_then(xkey));
+            gone.extend(
+                records
+                    .iter()
+                    .filter(|r| r.device == **id && r.verify_signed(&before).is_ok())
+                    .filter_map(|r| r.key().ok()),
+            );
+        }
+        let ids: Vec<KeyId> = gone.difference(&active).map(KeyId::of).collect();
+        if !ids.is_empty() {
+            let deleted = self.store.delete_wraps(scope, &ids).await?;
+            if deleted > 0 {
+                tracing::info!(%account, deleted, "wraps of a revoked device deleted");
             }
         }
+        let mut purged = self.purged.lock().unwrap_or_else(PoisonError::into_inner);
+        purged.extend(due.into_iter().map(|id| (account, id.clone())));
+        Ok(())
     }
 
     /// Bind an account to `did`, for good, with its key log or the hub's.
@@ -363,7 +502,7 @@ impl Directory {
         self.store
             .create_identity(scope, did, &encode(&log)?, &tag)
             .await?;
-        self.remember(scope.account, &log, None);
+        self.remember(scope.account, &log, None)?;
         Ok(state)
     }
 
@@ -479,9 +618,8 @@ impl Directory {
                 }
             }
         }
-        let key = (state.did.clone(), device.to_owned());
-        let mut high = self.scopes.lock().unwrap_or_else(PoisonError::into_inner);
-        let seen = high.get(&key).copied().unwrap_or(0);
+        let mark = scope_mark(&state.did, device);
+        let seen: u32 = self.marks.get(&mark)?;
         let Some(record) = newest else {
             return if seen == 0 {
                 Ok(Access::All)
@@ -493,7 +631,11 @@ impl Directory {
         if record.n < seen || record.device != device || record.by.is_some() {
             return nothing();
         }
-        high.insert(key, record.n);
+        // Remembered once it is shown to be the identity's, even if it has expired since.
+        if record.verify(state, record.iat, &Access::All).is_ok() {
+            self.marks
+                .raise(&mark, |held: &mut u32| *held = record.n.max(*held))?;
+        }
         record
             .access_at(state, unix_time()?, &Access::All)
             .or_else(|_| nothing())
@@ -515,6 +657,7 @@ impl Directory {
             .verify(&current.state, unix_time()?, &Access::All)
             .map_err(|e| refused(e.to_string()))?;
         let json = encode(record)?;
+        let mark = scope_mark(&current.did, &record.device);
         // Every account of the identity learns it, so that none seals to the device
         // what it may no longer read.
         for other in self.identity_scopes(&current.did).await? {
@@ -534,6 +677,8 @@ impl Directory {
                 .add_device_scope(other, &record.device, record.n, &json)
                 .await?;
         }
+        self.marks
+            .raise(&mark, |held: &mut u32| *held = record.n.max(*held))?;
         Ok(())
     }
 
@@ -646,7 +791,7 @@ impl Directory {
         }
         let database: Vec<Event> = serde_json::from_str(&stored.log).map_err(|_| untrusted())?;
         verify(&database, &stored.did).map_err(|_| untrusted())?;
-        let seen = self.seen().get(&account).cloned().unwrap_or_default();
+        let seen = self.recall(account)?;
         let mut fetched = seen.fetched;
         let mut log = if is_extension(&seen.log, &database) {
             database.clone()
@@ -675,7 +820,7 @@ impl Directory {
             fresh_until = fetched.and_then(|at| at.checked_add(hub.max_age));
         }
         let state = verify(&log, &stored.did).map_err(|_| untrusted())?;
-        self.remember(account, &log, fetched);
+        self.remember(account, &log, fetched)?;
         // Keep what is newer than the database's, whatever happens next.
         let grew = log.len() > database.len();
         let revision = if grew {
@@ -685,6 +830,8 @@ impl Directory {
         } else {
             stored.revision
         };
+        // A revocation is acted on even when the log is too old to seal with.
+        self.purge(scope, &log, &state).await?;
         if hub.is_some() && fresh_until.is_none_or(|until| Instant::now() >= until) {
             return Err(DirectoryError::Stale);
         }
@@ -725,7 +872,8 @@ impl Directory {
                 .replace_key_log(scope, current.revision, &encode(&log)?)
                 .await?;
         }
-        self.remember(scope.account, &log, None);
+        self.remember(scope.account, &log, None)?;
+        self.purge(scope, &log, &state).await?;
         Ok(Update {
             seq: state.seq,
             changed: changed || current.grew,
@@ -784,9 +932,13 @@ impl Directory {
                 return Err(refused(format!("the receive key of {device} has expired")));
             }
         }
-        // Kith checks the whole chains: no gap, no second record with a number.
+        // Kith checks the whole chains: no gap, no second record with a number. And
+        // nothing may differ from, or end before, what was accepted earlier.
         let all = [stored.as_slice(), records].concat();
         rkey::recipients(&current.state, &all, &mut HighWater::default(), now)
+            .map_err(|e| refused(e.to_string()))?;
+        let mut high = self.recall(scope.account)?.high;
+        rkey::recipients(&current.state, &all, &mut high, now)
             .map_err(|e| refused(e.to_string()))?;
         let mut new = BTreeMap::new();
         for r in records {
@@ -806,6 +958,7 @@ impl Directory {
                 .add_receive_keys(scope, current.revision, &new)
                 .await?;
         }
+        self.remember_records(scope.account, high)?;
         Ok(new.len())
     }
 
@@ -819,14 +972,10 @@ impl Directory {
             tracing::warn!(%account, "receive-key records refused: {e}");
             DirectoryError::Untrusted("receive-key records")
         };
-        // Nothing below what this process has accepted before.
-        let mut high = self
-            .seen()
-            .get(&account)
-            .map(|s| s.high.clone())
-            .unwrap_or_default();
+        // Nothing below what has been accepted before.
+        let mut high = self.recall(account)?.high;
         rkey::recipients(&current.state, &records, &mut high, now).map_err(untrusted)?;
-        self.remember_records(account, high);
+        self.remember_records(account, high)?;
         // And every chain whole from its first record.
         let listed = rkey::recipients(&current.state, &records, &mut HighWater::default(), now)
             .map_err(untrusted)?;

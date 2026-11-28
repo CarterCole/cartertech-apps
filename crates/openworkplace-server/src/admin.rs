@@ -3,9 +3,12 @@
 
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 
+use data_encoding::BASE64URL_NOPAD;
 use openworkplace_store::{CrossTenant, PgStore, Store};
 use openworkplace_types::{AccountId, AccountScope, EmailAddress, TenantId};
+use sha2::{Digest, Sha256};
 
 use crate::config::Env;
 use crate::error::Error;
@@ -46,6 +49,30 @@ pub async fn migrate(env: &Env, out: &mut impl Write) -> Result<(), Error> {
         out,
         "the schema is up to date; privileges granted to {role}"
     )?;
+    Ok(())
+}
+
+/// What an invitation's code is known by.
+pub fn invitation_hash(code: &str) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"openworkplace invitation v1\0");
+    hash.update(code.as_bytes());
+    hash.finalize().into()
+}
+
+/// Make an invitation to sign up that works once, for `days` days, and print its link.
+pub async fn create_invitation(env: &Env, days: u16, out: &mut impl Write) -> Result<(), Error> {
+    let public = env.public_url()?;
+    let mut code = [0; 32];
+    getrandom::getrandom(&mut code)
+        .map_err(|_| Error::Types(openworkplace_types::Error::Random))?;
+    let code = BASE64URL_NOPAD.encode(&code);
+    let lifetime = Duration::from_secs(u64::from(days) * 24 * 60 * 60);
+    store(env)
+        .await?
+        .add_invitation(&invitation_hash(&code), lifetime)
+        .await?;
+    writeln!(out, "{}/invite/{code}", public.origin())?;
     Ok(())
 }
 
