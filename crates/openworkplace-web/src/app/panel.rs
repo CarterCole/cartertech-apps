@@ -191,7 +191,15 @@ async fn read(state: State) -> Result<Model, Trouble> {
     }
     let listed = shared::pending().await?;
     let mut waiting = Vec::new();
-    for item in listed.pending.iter().filter(|p| !p.rekey_due) {
+    // Shared folders wait on the Files screen.
+    let of_mail =
+        |p: &&team::PendingItem| accounts.iter().any(|a| a.id == p.account_id && a.shared());
+    for item in listed
+        .pending
+        .iter()
+        .filter(|p| !p.rekey_due)
+        .filter(of_mail)
+    {
         let mailbox = accounts
             .iter()
             .find(|a| a.id == item.account_id)

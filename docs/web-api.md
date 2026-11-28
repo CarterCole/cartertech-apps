@@ -332,7 +332,9 @@ An RFC 8620 session object:
 - Where the server sends mail, also the capability
   `…/ns/jmap/sealed/submission` ([Sending mail](#sending-mail)), `isReadOnly: false`,
   `maxSizeUpload` (default 37748736), `maxConcurrentUpload` 4, `maxObjectsInSet` 10.
-  Otherwise `isReadOnly: true` and `maxSizeUpload` 0.
+  Otherwise `maxSizeUpload` 0.
+- The capability `…/ns/jmap/sealed/files` and the accounts that have files
+  ([Files](#files)). One's own account is then `isReadOnly: false`.
 - `primaryAccounts` (sealed), `username`, `state`.
 - `apiUrl`, `downloadUrl` (`…/jmap/download/{accountId}/{blobId}/{name}?type={type}`).
 - `uploadUrl` (`…/jmap/upload/{accountId}/`). `eventSourceUrl` is listed because JMAP
@@ -913,6 +915,106 @@ Reading or filing another person's mail is not offered.
 
 Not offered: restricting cross-tenant sharing (grants to people of other tenants are
 allowed), administrator-held org keys, hubs other than the embedded one, `Email/set`.
+
+## Files
+
+The design is [files.md](files.md). Capability `https://apps.cartercole.net/ns/jmap/sealed/files`:
+`{maxFileSize, maxPartSize, maxParts, maxSizeFileNodeName, maxNodes}`.
+
+### Accounts
+
+| Account | Under the capability | What it shows |
+|---|---|---|
+| one's own (`primaryAccounts`); none for a device limited to some containers | `{deviceId}` | all of one's files |
+| each folder shared **with** the identity | `{deviceId, node, org, root, ownerDid, keysStatus}` | the folder `root` and what is in it; `root` has `parentId` null |
+
+A folder one shares oneself is not a second account: it stays among one's own files.
+
+### `FileNode/get`
+
+`{accountId, ids?, properties?}`; `ids` null or left out gives every node (5,000 at most).
+`state` is the owner's file state.
+
+| Property | |
+|---|---|
+| `id`, `parentId` | `n…`; parent null at the top |
+| `nodeType` | `file` or `directory` |
+| `created`, `modified`, `trashed` | UTC dates; `trashed` null unless this node was put in the trash (what is under it is in the trash too) |
+| `version`, `size` | a file's current version and the sealed length of its content |
+| `sharedAs` | on one's own shared folder: `{accountId, active}` |
+| `sealedTo` | the container account whose ring covers the node, or null: where writes under it are wrapped to |
+| `myRights` | `{mayRead, mayWrite, mayShare, mayDestroy}` |
+| `sealed` | below |
+
+```json
+{"account": "a… (the owner; part of every sealing context)",
+ "name": {"objectId": "…", "data": "b64u"},
+ "info": {"objectId": "…", "data": "b64u"},
+ "content": {"objectId": "…", "parts": [4194304, 1203]},
+ "wraps": [{"objectId": "…", "wrap": "b64u",
+            "ring": {"account": "a…", "lineage": 0, "epoch": 0}}]}
+```
+
+`wraps` holds those to a ring (with `ring`) and, in one's own account, those to receive
+keys of the session's device. Opening is `openworkplace_types::files`.
+
+### `FileVersion/get`
+
+`{accountId, ids}` (node ids of files, at most 100): every version, oldest first, as
+`{nodeId, version, current, created, by: {did, device}, restoredFrom, size, sealed:
+{account, info, content, wraps}}`.
+
+### `FileNode/set`
+
+`{accountId, ifInState?, create?, update?, destroy?}`, at most 10 objects. Each is made on
+its own; `ifInState` answers `stateMismatch` for the method, or for an object if the files
+change between them. Folders are created before what goes into them.
+
+| Change | Members |
+|---|---|
+| create | `{id, parentId, nodeType, name: Record, version?: {info: Record, content}, wraps}`; `id` is a random `n…` the client chooses, since the sealed name carries it |
+| rename | `{name: Record, wraps}` |
+| move | `{parentId}`, with `wraps` for **every** name, info and content object of the subtree, all versions, when the ring covering it changes |
+| new version | `{version: {info: Record, content, base}, wraps}`; `base` is the version replaced |
+| restore | `{restore: {version, base}}` |
+| trash, restore from it | `{trashed: true}` or `{trashed: false}`, alone |
+| destroy | a node in the trash; owner only; removes the subtree and its blobs |
+
+`Record` is `{objectId, data}`, at most 4,096 octets. `wraps` are `{objectId, wrap}`: exactly
+one for each new or rewrapped object and each current recipient key. For one's own files
+those are the keys of `GET /api/files/keys` for devices of unlimited scope (and receive-only
+devices); under a shared folder the one inbound key of the ring's newest record. Content
+must have been uploaded, whole, by the session's identity.
+
+`SetError` types: `forbidden`, `notFound`, `invalidProperties`, `conflict` (another
+version is current), `recipientsChanged` (wrap again), `rekeyRequired`, `noRecipientKey`,
+`blobNotFound`, `stateMismatch`, `stillShared`, `overQuota`, `serverFail`.
+
+### Parts
+
+`PUT /jmap/files/{accountId}/{objectId}/{part}` (the CSRF header, raw octets) stores part
+`part` (from 0) of the sealed content `objectId`: `201` `{size}`. Part 0 begins with the
+object's header. A part is written once: `409` `part_exists` (upload again under a new
+object id). `413` `too_large` or `over_quota` (10 GiB of parts an account), `429`
+`too_many_uploads`, `403` `forbidden`. A content no version takes is removed after a day.
+
+`GET` the same path returns a part of content that a visible node's version uses, as an
+attachment. `404` otherwise.
+
+### Sharing a folder
+
+All `POST`, owner only, bound session with unlimited scope.
+
+| Route | Body | Answers |
+|---|---|---|
+| `/api/files/share` | `{nodeId}` | `{accountId, org, node, parent, active}`: the container account and its `Mailbox` node under the owner's `Account` container (made by the org on first use). `409` `no_org` (make one, `POST /api/org`), `nested_share` |
+| `/api/files/shared/{a}/ring` | `{ops, shares, inbound}`: `node.create` of `node` under `parent`, `node.rekeyed` (lineage 0), shares to one's own devices, the inbound record | the [state](#state) |
+| `/api/files/shared/{a}/wraps` | `{ifInState, wraps}`: every object under the folder to the ring's inbound key | `{active: true}`. `409` `state_changed`, `recipients_changed`, `rekey_required` |
+
+Then the routes of shared mailboxes work on the container: `state`, `members` (grant `viewer`
+or `editor` with the whole history), `rekey`, `/api/shares`, `/api/shares/pending` (which
+offers the owner's other devices with `grantVersion` null) and `/api/grants`.
+`GET /api/files/keys` returns one's own `{did, accountId, keyLog, receiveKeys, deviceScopes}`.
 
 ## Static files and headers
 

@@ -3,3 +3,4 @@ dist/
 .git/
 docs/research/
 .openworkplace-data/
+.claude/

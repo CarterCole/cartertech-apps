@@ -61,6 +61,55 @@ extern "C" {
     pub fn remove_element(id: &str);
     /// Say that the program stopped.
     pub fn fatal(message: &str);
+
+    /// The files chosen in the file field of that id, which is cleared.
+    #[wasm_bindgen(js_name = inputFiles)]
+    pub fn input_files(id: &str) -> Array;
+    /// The files of a drop event.
+    #[wasm_bindgen(js_name = droppedFiles)]
+    pub fn dropped_files(event: &JsValue) -> Array;
+    /// A file's name.
+    #[wasm_bindgen(js_name = fileName)]
+    pub fn file_name(file: &JsValue) -> String;
+    /// A file's length.
+    #[wasm_bindgen(js_name = fileSize)]
+    pub fn file_size(file: &JsValue) -> f64;
+    /// What the browser takes a file to be.
+    #[wasm_bindgen(js_name = fileType)]
+    pub fn file_type(file: &JsValue) -> String;
+    /// When a file last changed, in Unix seconds.
+    #[wasm_bindgen(js_name = fileModified)]
+    pub fn file_modified(file: &JsValue) -> f64;
+    #[wasm_bindgen(catch, js_name = readSlice)]
+    async fn js_read_slice(file: &JsValue, start: f64, end: f64) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = putBytes)]
+    async fn js_put_bytes(url: &str, bytes: &[u8]) -> Result<JsValue, JsValue>;
+    /// Where a download is gathered.
+    #[wasm_bindgen(js_name = newPieces)]
+    pub fn new_pieces() -> Array;
+    /// Add to a download.
+    #[wasm_bindgen(js_name = addPiece)]
+    pub fn add_piece(pieces: &Array, bytes: &[u8]);
+    /// Offer a download to be saved.
+    #[wasm_bindgen(js_name = saveFile)]
+    pub fn save_file(pieces: &Array, name: &str);
+}
+
+/// The octets of a file from `start` to `end`.
+pub async fn read_slice(file: &JsValue, start: u64, end: u64) -> Result<Vec<u8>, String> {
+    // Lengths of files are held exactly.
+    js_read_slice(file, start as f64, end as f64)
+        .await
+        .map(|v| Uint8Array::new(&v).to_vec())
+        .map_err(|e| message(&e))
+}
+
+/// A same-origin `PUT` of octets: the status and the body.
+pub async fn put_bytes(url: &str, bytes: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let answer = js_put_bytes(url, bytes).await.map_err(|e| message(&e))?;
+    let answer = Array::from(&answer);
+    let status = answer.get(0).as_f64().ok_or("no status")? as u16;
+    Ok((status, Uint8Array::new(&answer.get(1)).to_vec()))
 }
 
 fn message(error: &JsValue) -> String {

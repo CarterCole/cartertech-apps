@@ -1684,7 +1684,8 @@ async fn without_an_outbound_key_no_submission_is_offered() {
     let (mut ada, _, a, _) = member(&server).await;
     let session = ada.browser.get("/.well-known/jmap").await.ok();
     assert_eq!(session["capabilities"].get(SUBMISSION), None);
-    assert_eq!(session["accounts"][&a]["isReadOnly"], true);
+    // Its files can be written; its mail account offers no submission.
+    assert_eq!(session["accounts"][&a]["isReadOnly"], false);
     upload(&mut ada.browser, &a, "x")
         .await
         .refused(404, "not_found");

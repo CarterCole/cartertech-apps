@@ -9,7 +9,7 @@ use openworkplace_types::sharing::Keyring;
 use openworkplace_types::vault::ExchangeKey;
 
 use super::shared::{self, Trouble};
-use super::{Ui, compose, glue, http, panel, sign_out};
+use super::{Ui, compose, files, glue, http, panel, sign_out};
 use crate::api::{self, Account, Email, Failure, Identity, Mailbox, Sending, Submission};
 use crate::delivery;
 use crate::draft::Kind;
@@ -92,6 +92,8 @@ pub struct State {
     pub shortcuts: RwSignal<bool>,
     /// What the compose screen says.
     pub notes: compose::Notes,
+    /// The files screen.
+    pub files: files::Files,
 }
 
 impl State {
@@ -359,7 +361,15 @@ fn count_waiting(state: State) {
     spawn_local(async move {
         // Only a hint: the screen itself reports what goes wrong.
         if let Ok(listed) = shared::pending().await {
-            let _ = state.waiting.try_set(listed.pending.len());
+            // Shared folders wait on the Files screen.
+            let mine = state.accounts.try_with_untracked(|all| {
+                listed
+                    .pending
+                    .iter()
+                    .filter(|p| all.iter().any(|a| a.id == p.account_id && a.shared()))
+                    .count()
+            });
+            let _ = state.waiting.try_set(mine.unwrap_or(0));
         }
     });
 }
@@ -1012,6 +1022,10 @@ fn pressed(state: State, key: keys::Key<'_>) -> bool {
     let Some(shortcut) = keys::shortcut(key, enabled) else {
         return false;
     };
+    // The keys are the mail's.
+    if state.files.open.get_untracked() {
+        return false;
+    }
     let composing = state.pane.with_untracked(|p| matches!(p, Pane::Compose));
     let reading = state.pane.with_untracked(|p| matches!(p, Pane::Shown(_)));
     let can_send = !state.identities.with_untracked(Vec::is_empty);
@@ -1092,6 +1106,7 @@ pub fn Mail(ui: Ui, open: Arc<Open>) -> impl IntoView {
         polling: RwSignal::new(false),
         shortcuts: RwSignal::new(glue::preference(SHORTCUTS).as_deref() != Some("off")),
         notes: compose::Notes::new(),
+        files: files::Files::new(),
     };
     refresh(state, 0);
     let listening = StoredValue::new_local(Some(glue::listen_keys(
@@ -1111,8 +1126,12 @@ pub fn Mail(ui: Ui, open: Arc<Open>) -> impl IntoView {
         let _ = listening.try_update_value(Option::take);
     });
     let can_send = move || !state.identities.with(Vec::is_empty);
-    let resumable =
-        move || ui.draft.with(Option::is_some) && !state.pane.with(|p| matches!(p, Pane::Compose));
+    let filing = move || state.files.open.get();
+    let resumable = move || {
+        ui.draft.with(Option::is_some)
+            && !state.pane.with(|p| matches!(p, Pane::Compose))
+            && !state.files.open.get()
+    };
     view! {
         <div class="app">
             <header class="top">
@@ -1124,7 +1143,7 @@ pub fn Mail(ui: Ui, open: Arc<Open>) -> impl IntoView {
                     id="compose"
                     type="button"
                     class="primary"
-                    class:hidden=move || !can_send()
+                    class:hidden=move || !can_send() || filing()
                     aria-keyshortcuts=move || state.shortcuts.get().then_some("c")
                     on:click=move |_| compose::new_message(state)
                 >
@@ -1138,7 +1157,28 @@ pub fn Mail(ui: Ui, open: Arc<Open>) -> impl IntoView {
                 >
                     "Continue draft"
                 </button>
-                <button id="open-sharing" type="button" on:click=move |_| panel::show(state)>
+                <button
+                    id="open-files"
+                    type="button"
+                    class:hidden=filing
+                    on:click=move |_| files::show(state)
+                >
+                    "Files"
+                </button>
+                <button
+                    id="open-mail"
+                    type="button"
+                    class:hidden=move || !filing()
+                    on:click=move |_| files::hide(state)
+                >
+                    "Mail"
+                </button>
+                <button
+                    id="open-sharing"
+                    type="button"
+                    class:hidden=filing
+                    on:click=move |_| panel::show(state)
+                >
                     "Shared mailboxes"
                     {move || {
                         let n = state.waiting.get();
@@ -1146,11 +1186,21 @@ pub fn Mail(ui: Ui, open: Arc<Open>) -> impl IntoView {
                     }}
                 </button>
                 {trial.then(|| view! {
-                    <button id="sample" type="button" on:click=move |_| send_sample(state)>
+                    <button
+                        id="sample"
+                        type="button"
+                        class:hidden=filing
+                        on:click=move |_| send_sample(state)
+                    >
                         "Send me a sample message"
                     </button>
                 })}
-                <button id="refresh" type="button" on:click=move |_| refresh(state, 0)>
+                <button
+                    id="refresh"
+                    type="button"
+                    class:hidden=filing
+                    on:click=move |_| refresh(state, 0)
+                >
                     "Refresh"
                 </button>
                 {shortcut_help(state)}
@@ -1158,7 +1208,8 @@ pub fn Mail(ui: Ui, open: Arc<Open>) -> impl IntoView {
                     "Sign out"
                 </button>
             </header>
-            <div class="panes">
+            {move || filing().then(|| files::view(state))}
+            <div class="panes" class:hidden=filing>
                 <div class="side">
                     {account_list(state)}
                     {mailbox_list(state)}

@@ -44,6 +44,8 @@ pub enum Class {
     KeyLog,
     /// Uploading a message.
     Upload,
+    /// Uploading one part of a file.
+    FilePart,
     /// Sending a message.
     Send,
     /// The trial's sample message.
@@ -51,7 +53,7 @@ pub enum Class {
 }
 
 /// The names of the settings, each with its class and whether it counts an account.
-const NAMES: [(&str, Class, bool); 13] = [
+const NAMES: [(&str, Class, bool); 15] = [
     ("requests", Class::Request, false),
     ("signin", Class::SignIn, false),
     ("signup", Class::SignUp, false),
@@ -65,13 +67,16 @@ const NAMES: [(&str, Class, bool); 13] = [
     ("account-upload", Class::Upload, true),
     ("account-send", Class::Send, true),
     ("account-sample", Class::Sample, true),
+    // At 4 MiB a part, a 2 GiB file is 512 parts.
+    ("file-part", Class::FilePart, false),
+    ("account-file-part", Class::FilePart, true),
 ];
 
 /// Every limit of the web listener.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
     /// Per client address, in the order of [`NAMES`], then per account.
-    quotas: [Quota; 13],
+    quotas: [Quota; 15],
     /// The most sessions an account has at once; the oldest end. 0 is no limit.
     pub sessions_per_account: u32,
     /// The most connections at once.
@@ -105,6 +110,8 @@ impl Default for Limits {
                 per(200, 3600),
                 per(120, 3600),
                 per(20, 3600),
+                per(8192, 3600),
+                per(4096, 3600),
             ],
             sessions_per_account: 20,
             max_connections: 512,
@@ -216,6 +223,7 @@ pub fn class_of(method: &Method, path: &str) -> Option<Class> {
         "/api/trial/sample" if post => Some(Class::Sample),
         _ if path.starts_with("/invite/") => Some(Class::SignUp),
         _ if path.starts_with("/jmap/upload/") && post => Some(Class::Upload),
+        _ if path.starts_with("/jmap/files/") && method == Method::PUT => Some(Class::FilePart),
         _ if path.starts_with("/v1/kel/") && method == Method::PUT => Some(Class::KeyLog),
         _ => None,
     }
@@ -408,6 +416,8 @@ mod tests {
         assert_eq!(of(Method::GET, "/invite/abc"), Some(Class::SignUp));
         assert_eq!(of(Method::POST, "/api/session/nonce"), Some(Class::Session));
         assert_eq!(of(Method::POST, "/jmap/upload/a/"), Some(Class::Upload));
+        assert_eq!(of(Method::PUT, "/jmap/files/a/o/0"), Some(Class::FilePart));
+        assert_eq!(of(Method::GET, "/jmap/files/a/o/0"), None);
         assert_eq!(of(Method::PUT, "/v1/kel/did:kith:a"), Some(Class::KeyLog));
         assert_eq!(of(Method::GET, "/v1/kel/did:kith:a"), None);
         assert_eq!(of(Method::GET, "/index.html"), None);

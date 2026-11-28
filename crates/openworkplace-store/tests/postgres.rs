@@ -244,6 +244,27 @@ async fn delivery_listing_wraps_changes_and_key_removal() {
             .is_empty()
     );
 
+    // A revoked key's wraps go from mail and files alike, and from this account only.
+    let hex: String = key.0.iter().map(|b| format!("{b:02x}")).collect();
+    let insert = format!(
+        "INSERT INTO file_wrap (tenant_no, account_no, object_id, key_id, wrap) \
+         SELECT tenant_no, no, '\\x01', '\\x{hex}', decode(repeat('00', 95), 'hex') FROM account"
+    );
+    let rows = support::execute(&db.scratch.url, &insert).await.unwrap();
+    assert!(rows >= 2);
+    // Two messages of three objects each, and one file.
+    assert_eq!(s.delete_wraps(a.scope(), &[key]).await.unwrap(), 7);
+    assert!(
+        s.wraps(a.scope(), &objects, Some(key))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let left = support::execute(&db.scratch.url, "UPDATE file_wrap SET epoch = epoch")
+        .await
+        .unwrap();
+    assert_eq!(left, rows - 1);
+
     db.drop().await;
 }
 

@@ -227,7 +227,8 @@ async fn guard(State(guard): State<Guard>, mut request: Request, next: Next) -> 
             return too_many(wait);
         }
     }
-    let time = if path.starts_with("/jmap/upload/") {
+    // Uploads and file parts may be slow; everything else is short.
+    let time = if path.starts_with("/jmap/upload/") || path.starts_with("/jmap/files/") {
         guard.limiter.limits.upload_timeout
     } else {
         guard.limiter.limits.request_timeout

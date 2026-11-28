@@ -12,3 +12,4 @@ __pycache__/
 .kin-data/
 .env
 docs/research/rfc/
+.claude/

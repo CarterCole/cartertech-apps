@@ -22,14 +22,14 @@ mailboxes through Kith grants, outbound mail).
 
 | Crate | Job | Runs in the browser |
 |---|---|---|
-| `openworkplace-types` | ids, the sealed message record (summary and document), the readable metadata | yes |
+| `openworkplace-types` | ids, the sealed message record (summary and document), the readable metadata; sealed file records and parts | yes |
 | `openworkplace-sanitizer` | HTML mail to a safe render tree; lists remote content, loads none | yes |
 | `openworkplace-dns` | record generator, ownership proof, setup check against a resolver trait | no (resolver), records yes |
 | `openworkplace-store` | Postgres rows, blob store (directory or S3), change log | no |
 | `openworkplace-mail` | SMTP receive and STARTTLS, parse, authenticate, verify recipient keys, seal, store; follow grant logs and decide from them | no |
 | `openworkplace-outbound` | Submission checks, the queue's workers, SMTP client, MX, DKIM, bounces | no |
 | `openworkplace-server` | the `openworkplace` binary: HTTP API, SMTP listener, admin CLI | no |
-| `openworkplace-web` | The web client (Leptos): sign in, add the browser as a device, read and send mail | yes |
+| `openworkplace-web` | The web client (Leptos): sign in, add the browser as a device, read and send mail, files | yes |
 
 ## Decisions that shape the code
 
@@ -399,7 +399,8 @@ Known limits:
   them; the authentication results shown are the server's. The key log it checks comes
   from the same server.
 - No offline use (the manifest only makes the app installable), no translation, tested in
-  Chrome only. The module is about 2.8 MB (1.04 MB gzipped); the server does not compress.
+  Chrome only. The module is about 9.2 MB (3.0 MB gzipped; 2.8 and 1.04 before the PDF
+  renderer for file previews); the server does not compress.
 
 ## Web app and JMAP
 
@@ -446,6 +447,7 @@ address or an IPv6 /64.
 | Reading and binding the session | `session` 300/60 | `account-session` 120/60 |
 | Publishing a key log | `keylog` 60/3600 | |
 | Uploads | `upload` 600/3600 | `account-upload` 200/3600 |
+| File parts | `file-part` 8192/3600 | `account-file-part` 4096/3600 |
 | Messages sent (`EmailSubmission/set`), besides the [recipient limits](#envelope) | `send` 600/3600 | `account-send` 120/3600 |
 | Sample messages | `sample` 60/3600 | `account-sample` 20/3600 |
 
@@ -646,6 +648,24 @@ position.
 - Shared addresses outside trial mode: only on the domain of the administrator's own
   address; there is no domain verification.
 
+## Files
+
+Documents and folders (R5) with version history (R17). The design is
+[files.md](files.md); the API is in [web-api.md](web-api.md#files).
+
+| Where | What |
+|---|---|
+| `openworkplace-types::files` | sealed name and info records, sealing and opening content in parts (wasm32) |
+| migration `0008_files`, `openworkplace-store` | the tree, versions, parts, wraps and folder shares, under row-level security; a change commits only on the file state and keys it was made from |
+| `openworkplace-server` (`web/app/files`) | the JMAP capability, part upload and download, shared folders |
+| `openworkplace-web` (`files`, `preview`, `app/files`) | the screens |
+
+| Decision | Why |
+|---|---|
+| A shared folder is a container account with its own ring and a `Mailbox` node in the owner's person container | reuses the shared-mailbox grants, keys, shares and rekey as they are; Kith's hub knows no other family |
+| Files stay in the owner's account; sharing wraps content keys again | sealing contexts never change |
+| PDF previews are rasterised by `hayro` (Rust, in WASM), not PDF.js | no JavaScript dependency to vendor, nothing in a document runs; the cost is module size, no text selection, and a renderer that runs in the app's own module |
+
 ## Known gaps in the first slice
 
 - **Recipient keys** (see "Recipient keys"): an administrator imports records (devices
@@ -669,8 +689,9 @@ position.
 
 ## Status
 
-M1a, M1b and M1c are done. `scripts/smoke.sh` passes, and `scripts/web-smoke.mjs` passes
-against the server run from source and against the Compose stack's Docker image
+M1a, M1b, M1c and the first slice of Files are done. `scripts/smoke.sh` passes, and
+`scripts/web-smoke.mjs` passes against the server run from source, files included. Before
+Files it also passed against the Compose stack's Docker image
 (`WEB_SMOKE_URL=http://localhost:8080 WEB_SMOKE_SMTP=2525 node scripts/web-smoke.mjs`):
 sign-up with a passkey, the browser joined as a device, mail read, composed, replied and
 sent (sandbox mode), and shared mailboxes with members, history, removal, rekey and

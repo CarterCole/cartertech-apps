@@ -55,7 +55,8 @@ pub async fn all(app: &App, who: &Bound) -> Result<Vec<Seen>, Problem> {
         );
     }
     for scope in shared::readable(app, who).await? {
-        if scope.account != who.scope.account {
+        // Shared folders are accounts of files, not of mail.
+        if scope.account != who.scope.account && app.store.account(scope).await?.shared {
             found.insert(
                 scope.account,
                 Seen {

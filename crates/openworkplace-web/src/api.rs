@@ -322,6 +322,11 @@ pub struct Email {
     pub sealed: Sealed,
 }
 
+/// Encode a base64url field.
+pub fn base64url(bytes: &[u8]) -> String {
+    BASE64URL_NOPAD.encode(bytes)
+}
+
 /// Decode a base64url field.
 pub fn bytes(text: &str) -> Result<Vec<u8>, Failure> {
     BASE64URL_NOPAD

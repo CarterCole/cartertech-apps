@@ -26,6 +26,7 @@
 
 mod blob;
 mod error;
+mod files;
 mod invitations;
 mod isolation;
 mod outbox;
@@ -46,6 +47,10 @@ use serde::{Deserialize, Serialize};
 
 pub use blob::{BlobStore, DirBlobStore};
 pub use error::{Error, Result};
+pub use files::{
+    FileCommit, FileDone, FileNodeRow, FileOp, FilePartRow, FileStore, FileTree, FileVersionRow,
+    FileWrapRow, FolderShare, KeyGuard, NewPart,
+};
 pub use isolation::migrate;
 pub use outbox::{
     Actor, Batch, DelayNotices, DeliveryRecord, DeliveryState, MAX_CLAIM, NewDkimKey, NewRecipient,

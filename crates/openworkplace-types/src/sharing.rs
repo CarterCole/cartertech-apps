@@ -360,13 +360,25 @@ pub fn grants_on(replica: &Replica, node: &NodeRef, now: i64) -> Vec<Granted> {
     out
 }
 
-/// The stewards of a mailbox: who may share it, and so whose shares and keys count.
+/// The stewards of a mailbox or shared folder: who may share it, and so whose shares
+/// and keys count. They hold a grant on it, or own it or a node it lies in (a person's
+/// shared folder lies in their own container).
 pub fn stewards(replica: &Replica, node: &NodeRef, now: i64) -> Vec<String> {
-    grants_on(replica, node, now)
+    let mut out: Vec<String> = grants_on(replica, node, now)
         .into_iter()
-        .filter(|g| rights_of(replica, &g.did, node, now).contains(SHARE))
         .map(|g| g.did)
-        .collect()
+        .chain(
+            replica
+                .chain(node)
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n.owner.clone()),
+        )
+        .filter(|did| rights_of(replica, did, node, now).contains(SHARE))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The rights of a mailbox role, as Kith defines it.
@@ -679,6 +691,61 @@ impl Signing<'_> {
         Ok(change)
     }
 
+    /// A shared folder's first ring, which its owner makes (`docs/files.md`): the
+    /// folder's node under the owner's container, unless the log has it (`create`), its
+    /// first lineage, and the key shared to the owner's own devices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn folder_ring(
+        &self,
+        org: &str,
+        account: AccountId,
+        parent: NodeRef,
+        create: bool,
+        ring: &GroupKeyring,
+        own: &[Recipient],
+    ) -> Result<Change, SharingError> {
+        if own.is_empty() {
+            return Err(keys("no device of yours has a receive key"));
+        }
+        let key = ring.temporal_key();
+        let mut ops = Vec::new();
+        if create {
+            ops.push(self.operation(
+                org,
+                OpBody::NodeCreate {
+                    node: mailbox_node(account),
+                    parent,
+                    owner: None,
+                },
+            )?);
+        }
+        ops.push(self.rekeyed(org, account, 0, RekeyReason::Shared)?);
+        Ok(Change {
+            ops,
+            shares: self.join_shares(&key, own, None)?,
+            inbound: Some(self.inbound(org, &key)?),
+        })
+    }
+
+    /// [`Signing::rekey`] of a shared folder: the owner, who reads by no grant, keeps
+    /// the key on their `own` devices, whether or not anyone else remains.
+    #[allow(clippy::too_many_arguments)]
+    pub fn folder_rekey(
+        &self,
+        org: &str,
+        account: AccountId,
+        lineage: u32,
+        reason: RekeyReason,
+        revoke: Vec<SignedOp>,
+        readers: &[Reader],
+        own: &[Recipient],
+    ) -> Result<Change, SharingError> {
+        if own.is_empty() {
+            return Err(keys("no device of yours has a receive key"));
+        }
+        self.new_lineage(org, account, lineage, reason, revoke, readers, own)
+    }
+
     /// Start lineage `lineage` of a mailbox with a fresh ring that no earlier key
     /// reaches, shared to the readers who remain, with any removals (`revoke`).
     pub fn rekey(
@@ -689,6 +756,20 @@ impl Signing<'_> {
         reason: RekeyReason,
         revoke: Vec<SignedOp>,
         readers: &[Reader],
+    ) -> Result<Change, SharingError> {
+        self.new_lineage(org, account, lineage, reason, revoke, readers, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_lineage(
+        &self,
+        org: &str,
+        account: AccountId,
+        lineage: u32,
+        reason: RekeyReason,
+        revoke: Vec<SignedOp>,
+        readers: &[Reader],
+        own: &[Recipient],
     ) -> Result<Change, SharingError> {
         let mut ring = GroupKeyring::new(account.to_string());
         for _ in 0..lineage {
@@ -710,6 +791,7 @@ impl Signing<'_> {
                 Some(&reader.version),
             )?);
         }
+        change.shares.extend(self.join_shares(&key, own, None)?);
         if change.shares.is_empty() {
             return Err(keys(
                 "no remaining reader has a device that can be given keys",

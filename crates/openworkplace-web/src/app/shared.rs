@@ -256,7 +256,17 @@ struct Mailbox {
 
 async fn mailbox(state: State, account: AccountId) -> Done<Mailbox> {
     let now = mailbox_state(account).await?;
-    let org = account_of(state, account)?.org.unwrap_or(now.org.clone());
+    // A shared folder of one's own is no account of mail: the organisation its keys
+    // came from is remembered.
+    let org = account_of(state, account)
+        .ok()
+        .and_then(|a| a.org)
+        .or_else(|| {
+            state
+                .keyring
+                .with_value(|k| k.orgs.get(&account.to_string()).cloned())
+        })
+        .unwrap_or(now.org.clone());
     let replica = followed(state, &org).await?;
     if replica.node(&mailbox_node(account)).is_none() {
         return Err(here("The sharing log does not know this mailbox."));
@@ -520,11 +530,16 @@ pub async fn send_keys(
         .as_ref()
         .ok_or_else(|| here("The mailbox has no key yet."))?;
     let node = mailbox_node(account);
-    // Whether they read is the verified log's word, not the pending list's.
+    // Whether they read is the verified log's word, not the pending list's. The owner
+    // of a shared folder reads by no grant.
     let grant = team::readers(&now.replica, account, &[], glue::now())
         .into_iter()
-        .find(|g| g.did == did)
-        .ok_or_else(|| here("The sharing log gives them no access to this mailbox."))?;
+        .find(|g| g.did == did);
+    let owner =
+        own && sharing::stewards(&now.replica, &node, glue::now()).contains(&open.session.did);
+    if grant.is_none() && !owner {
+        return Err(here("The sharing log gives them no access to this."));
+    }
     let listed = pending().await?;
     let person = listed
         .identities
@@ -543,7 +558,7 @@ pub async fn send_keys(
             published: &now.state.inbound,
             fresh: None,
         };
-        let version = (!own).then_some(grant.version.as_str());
+        let version = grant.as_ref().filter(|_| !own).map(|g| g.version.as_str());
         let shares = me.key_shares(&held, &mailbox, past, &to, version)?;
         // To one's own device, a signed record of the history it was given.
         let history = own
@@ -557,4 +572,143 @@ pub async fn send_keys(
     })?;
     let body = json!({"accountId": account, "shares": shares, "historyGrant": history});
     post("/api/shares", &body).await.map(drop)
+}
+
+// ------------------------------------------------------------------ shared folders
+
+/// The one key that what is written into a shared folder is wrapped to, taken from the
+/// newest inbound record only if the verified sharing log bears it out.
+pub async fn ring_key(state: State, account: AccountId) -> Done<[u8; 32]> {
+    sync_keys(state).await?;
+    let now = mailbox(state, account).await?;
+    let ring = now
+        .state
+        .ring
+        .as_ref()
+        .ok_or_else(|| here("The folder has no key yet."))?;
+    if ring.rekey_due {
+        return Err(here(
+            "The shared folder needs a new key before anything is written there; its \
+             owner makes one under Sharing.",
+        ));
+    }
+    let record = &now
+        .state
+        .inbound
+        .iter()
+        .find(|p| p.record.lineage == ring.lineage && p.record.epoch == ring.epoch)
+        .ok_or_else(|| here("The folder's key is not published."))?
+        .record;
+    let node = mailbox_node(account);
+    let publisher = key_state(&record.by.did).await?;
+    let sound = record.org == now.replica.org
+        && record.node == node.id
+        && now.replica.node(&node).and_then(|n| n.lineage) == Some(u64::from(record.lineage))
+        && record.verify_signature(&publisher).is_ok()
+        && sharing::stewards(&now.replica, &node, glue::now()).contains(&record.by.did)
+        && !state.keyring.with_value(|k| k.contradicts(record));
+    if !sound {
+        return Err(here(
+            "The folder's published key does not match its sharing log. Nothing was \
+             written.",
+        ));
+    }
+    record
+        .public_key()
+        .map_err(|_| here("The folder's key cannot be read."))
+}
+
+/// This identity's own public keys.
+pub async fn own_keys() -> Done<Person> {
+    get("/api/files/keys", "your keys").await
+}
+
+/// A folder's first ring: its node under the owner's container, and the key on the
+/// owner's devices.
+pub async fn publish_folder_ring(
+    state: State,
+    account: AccountId,
+    org: &str,
+    parent: kith_core::grants::NodeRef,
+) -> Done<()> {
+    let did = session(state)?.session.did.clone();
+    let replica = followed(state, org).await?;
+    let node = mailbox_node(account);
+    let own = own_keys()
+        .await?
+        .recipients(&did, &replica, &node, glue::now())?;
+    let ring = GroupKeyring::new(account.to_string());
+    let create = replica.node(&node).is_none();
+    let change = signed(state, |me| {
+        me.folder_ring(org, account, parent, create, &ring, &own)
+    })?;
+    post(&format!("/api/files/shared/{account}/ring"), &change).await?;
+    sync_keys(state).await.map(drop)
+}
+
+/// Replace a shared folder's key, removing `remove` in the same change. Answers the
+/// readers who could not be given the new key.
+pub async fn folder_rekey(
+    state: State,
+    account: AccountId,
+    remove: Option<&str>,
+) -> Done<Vec<String>> {
+    sync_keys(state).await?;
+    let did = session(state)?.session.did.clone();
+    let now = mailbox(state, account).await?;
+    let node = mailbox_node(account);
+    let ring = now
+        .state
+        .ring
+        .as_ref()
+        .ok_or_else(|| here("The folder has no key yet."))?;
+    let logged = now.replica.node(&node).and_then(|n| n.lineage);
+    let lineage = u32::try_from(logged.unwrap_or(0))
+        .unwrap_or(u32::MAX)
+        .max(ring.lineage)
+        .checked_add(1)
+        .ok_or_else(|| here("The folder has no further lineage."))?;
+    let reason = match (remove, ring.reason.as_deref()) {
+        (Some(_), _) | (None, Some("revoked")) => RekeyReason::Revoked,
+        (None, _) => RekeyReason::Device,
+    };
+    let own = own_keys()
+        .await?
+        .recipients(&did, &now.replica, &node, glue::now())?;
+    let mut readers = Vec::new();
+    let mut left = Vec::new();
+    let without: Vec<&str> = remove.into_iter().collect();
+    for grant in team::readers(&now.replica, account, &without, glue::now()) {
+        let keys = by_did(&grant.did).await.and_then(|person| {
+            Ok(person.recipients(&grant.did, &now.replica, &node, glue::now())?)
+        });
+        match keys {
+            Ok(recipients) if !recipients.is_empty() => readers.push(Reader {
+                version: grant.version,
+                recipients,
+            }),
+            Err(Trouble::Server(e)) if e.status() != Some(404) => return Err(e.into()),
+            _ => left.push(grant.did),
+        }
+    }
+    let revoke = match remove {
+        Some(gone) => vec![signed(state, |me| {
+            me.revoke(&now.replica.org, node.clone(), gone)
+        })?],
+        None => Vec::new(),
+    };
+    let change = signed(state, |me| {
+        me.folder_rekey(
+            &now.replica.org,
+            account,
+            lineage,
+            reason,
+            revoke,
+            &readers,
+            &own,
+        )
+    })?;
+    post(&format!("/api/shared/{account}/rekey"), &change).await?;
+    sync_keys(state).await?;
+    Ok(left)
 }

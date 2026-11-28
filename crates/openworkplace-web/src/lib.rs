@@ -25,8 +25,10 @@ pub mod compose;
 pub mod delivery;
 pub mod device;
 pub mod draft;
+pub mod files;
 pub mod keys;
 pub mod mail;
+pub mod preview;
 pub mod team;
 
 #[cfg(target_arch = "wasm32")]

@@ -1,6 +1,7 @@
 //! The user interface: which screen is shown, and what moves between them.
 
 mod compose;
+mod files;
 mod glue;
 mod http;
 mod mailbox;

@@ -224,3 +224,61 @@ export function fatal(message) {
   box.textContent = "OpenWorkplace stopped working. Reload the page. " + message;
   document.body.prepend(box);
 }
+
+// Files. A file chosen or dropped stays a `File`: it is read one slice at a time.
+export function inputFiles(id) {
+  const input = document.getElementById(id);
+  const files = Array.from(input?.files ?? []);
+  // The same file can then be chosen again.
+  if (input) input.value = "";
+  return files;
+}
+
+export function droppedFiles(event) {
+  const items = Array.from(event.dataTransfer?.items ?? []).filter((i) => i.kind === "file");
+  // Folders are not taken.
+  return items
+    .filter((i) => !i.webkitGetAsEntry?.()?.isDirectory)
+    .map((i) => i.getAsFile())
+    .filter(Boolean);
+}
+
+// A file dropped beside the drop zone would otherwise replace the app with it.
+for (const type of ["dragover", "drop"]) {
+  addEventListener(type, (event) => {
+    if (event.dataTransfer?.types?.includes("Files")) event.preventDefault();
+  });
+}
+
+export const fileName = (file) => file.name;
+export const fileSize = (file) => file.size;
+export const fileType = (file) => file.type;
+export const fileModified = (file) => Math.floor(file.lastModified / 1000);
+export const readSlice = async (file, start, end) => new Uint8Array(await file.slice(start, end).arrayBuffer());
+
+// `bytes` is a view of the module's memory, so it is copied before anything is awaited.
+export async function putBytes(url, bytes) {
+  const response = await fetch(url, {
+    method: "PUT",
+    headers: { "X-OpenWorkplace-Request": "1", "Content-Type": "application/octet-stream" },
+    body: new Blob([bytes]),
+    credentials: "same-origin",
+    cache: "no-store",
+  });
+  return [response.status, new Uint8Array(await response.arrayBuffer())];
+}
+
+// A download is gathered as blobs, which the browser may keep on disk, and offered only
+// once every part has verified.
+export const newPieces = () => [];
+export const addPiece = (pieces, bytes) => void pieces.push(new Blob([bytes]));
+export function saveFile(pieces, name) {
+  const url = URL.createObjectURL(new Blob(pieces, { type: "application/octet-stream" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}

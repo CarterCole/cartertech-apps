@@ -23,7 +23,7 @@ use serde_json::{Map, Number, Value, json};
 use super::accounts::{self, Seen};
 use super::session::{self, Bound, bound};
 use super::{App, MAX_BODY, Problem, same_origin, sha256};
-use super::{shared, submission};
+use super::{files, shared, submission};
 use crate::web::Client;
 use crate::web::limits::{Class, Who};
 
@@ -124,7 +124,7 @@ async fn resource(app: &App, who: &Bound, seen: &[Seen]) -> Result<Value, Proble
                 "maxConcurrentRequests": 4,
                 "maxCallsInRequest": MAX_CALLS,
                 "maxObjectsInGet": MAX_GET,
-                "maxObjectsInSet": 0,
+                "maxObjectsInSet": files::MAX_SET,
                 "collationAlgorithms": [],
             },
             SEALED: {},
@@ -200,6 +200,7 @@ async fn resource(app: &App, who: &Bound, seen: &[Seen]) -> Result<Value, Proble
             );
         }
     }
+    files::advertise(app, who, &mut session).await?;
     let state = BASE64URL_NOPAD.encode(&sha256(&[session.to_string().as_bytes()]));
     if let Some(object) = session.as_object_mut() {
         object.insert("state".into(), state.get(..16).unwrap_or(&state).into());
@@ -375,8 +376,9 @@ pub async fn api(
             "the JSON is not a JMAP Request",
         )
     })?;
-    let known =
-        |u: &String| u == CORE || u == SEALED || (u == SUBMISSION && app.outbound.is_some());
+    let known = |u: &String| {
+        u == CORE || u == SEALED || u == files::FILES || (u == SUBMISSION && app.outbound.is_some())
+    };
     if !asked.using.iter().all(known) {
         return Err(refuse(
             "urn:ietf:params:jmap:error:unknownCapability",
@@ -674,6 +676,7 @@ async fn invoke(
         "Core/echo" => CORE,
         "Mailbox/get" | "Email/query" | "Email/get" => SEALED,
         "Identity/get" | "EmailSubmission/get" | "EmailSubmission/set" => SUBMISSION,
+        "FileNode/get" | "FileNode/set" | "FileVersion/get" => files::FILES,
         _ => return Err(MethodError::new("unknownMethod")),
     };
     if !using.contains(needs) {
@@ -683,6 +686,9 @@ async fn invoke(
         "Core/echo" => Ok(Value::Object(arguments)),
         "Mailbox/get" => mailbox_get(app, who, seen, &arguments).await,
         "Email/query" => email_query(app, who, seen, &arguments).await,
+        "FileNode/get" => files::get(app, who, &arguments).await,
+        "FileNode/set" => files::set(app, who, &arguments).await,
+        "FileVersion/get" => files::versions(app, who, &arguments).await,
         "Identity/get" => submission::identity_get(app, who, seen, &arguments).await,
         "EmailSubmission/get" => submission::get(app, who, seen, &arguments).await,
         "EmailSubmission/set" => submission::set(app, who, seen, &arguments).await,
