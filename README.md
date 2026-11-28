@@ -44,7 +44,7 @@ and notes follow.
   restore, previews of images, PDFs and text that load nothing, and folders shared with
   other people through Kith grants, with a new key when someone is removed. See
   [Files](#files).
-- A Docker image (about 46 MB before Files) with the web client.
+- A Docker image (about 58 MB) with the web client and a health check.
 
 Design: [docs/design.md](docs/design.md). Requirements and decisions:
 [docs/requirements.md](docs/requirements.md).

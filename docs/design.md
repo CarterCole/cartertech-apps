@@ -689,13 +689,14 @@ Documents and folders (R5) with version history (R17). The design is
 
 ## Status
 
-M1a, M1b, M1c and the first slice of Files are done. `scripts/smoke.sh` passes, and
-`scripts/web-smoke.mjs` passes against the server run from source, files included. Before
-Files it also passed against the Compose stack's Docker image
+M1a, M1b, M1c, the first slice of Files and the first hardening pass are done and merged.
+`scripts/smoke.sh` passes, and `scripts/web-smoke.mjs` passes against the server run from
+source and against the Compose stack's Docker image
 (`WEB_SMOKE_URL=http://localhost:8080 WEB_SMOKE_SMTP=2525 node scripts/web-smoke.mjs`):
 sign-up with a passkey, the browser joined as a device, mail read, composed, replied and
-sent (sandbox mode), and shared mailboxes with members, history, removal, rekey and
-send-as, with two accounts and three browsers.
+sent (sandbox mode), shared mailboxes with members, history, removal, rekey and send-as,
+and files with upload, versions, previews and folder sharing, with two accounts and three
+browsers.
 
 Outbound mail is tested against a fake SMTP server on loopback only; it has not delivered
 to a real one.
