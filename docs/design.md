@@ -690,15 +690,17 @@ Documents and folders (R5) with version history (R17). The design is
 
 ## Status
 
-M1a, M1b, M1c, the first slice of Files and the first hardening pass are done and merged.
-`scripts/smoke.sh` passes, and `scripts/web-smoke.mjs` passes against the server run from
-source and against the Compose stack's Docker image
+M1a, M1b, M1c, the first slice of Files and the first hardening pass are done and merged;
+attachments and drafts ([drafts.md](drafts.md)) are done. `scripts/smoke.sh` passes, and
+`scripts/web-smoke.mjs` passes against the server run from source and, with attachments and
+drafts, against a fresh Compose stack's Docker image
 (`WEB_SMOKE_URL=http://localhost:8080 WEB_SMOKE_SMTP=2525 node scripts/web-smoke.mjs`):
 sign-up with a passkey, the browser joined as a device, mail read, composed, replied and
-sent (sandbox mode), shared mailboxes with members, history, removal, rekey and send-as,
-and files with upload, versions, previews and folder sharing, with two accounts and three
-browsers. The Docker image has not been rebuilt since PDF previews moved to PDF.js; that
-change passes `scripts/web-smoke.mjs` against the server run from source.
+sent (sandbox mode), drafts saved and attachments sent and downloaded, shared mailboxes
+with members, history, removal, rekey and send-as, and files with upload, versions,
+previews (PDF.js included) and folder sharing, with two accounts and three browsers.
+Against a running stack it does not look inside the database and blobs, and upgrading a
+volume from an earlier version to this one has not been tried.
 
 Outbound mail is tested against a fake SMTP server on loopback only; it has not delivered
 to a real one.
