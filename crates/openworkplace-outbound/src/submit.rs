@@ -68,6 +68,9 @@ pub struct SubmitRequest {
     pub mail_from: Option<String>,
     /// The envelope recipients; otherwise every address of `To`, `Cc` and `Bcc`.
     pub rcpt_to: Option<Vec<String>>,
+    /// The sender's draft and its revision, removed with the submission if the account
+    /// sends as itself and the draft is unchanged.
+    pub draft: Option<(ObjectId, u32)>,
 }
 
 /// An accepted submission.
@@ -512,6 +515,8 @@ impl Outbound {
             headers: seal("headers", checked.headers())?,
             expires_in: self.config.expiry,
             recipients,
+            // A delegate's drafts are in the delegate's account, not this one.
+            draft: request.draft.filter(|_| actor.is_none()),
             actor,
         };
         let filing = Filing {

@@ -1302,11 +1302,13 @@ impl Store for PgStore {
         let (mut tx, keys) = self.open(scope).await?;
         let ids: Vec<Vec<u8>> = ids.iter().map(|id| id.0.to_vec()).collect();
         let mut deleted = 0;
-        // Mail and files keep their wraps apart; a revoked key leaves both.
+        // Mail, files and drafts keep their wraps apart; a revoked key leaves them all.
         for statement in [
             "DELETE FROM object_wrap WHERE tenant_no = $1 AND account_no = $2 \
              AND key_id = ANY ($3)",
             "DELETE FROM file_wrap WHERE tenant_no = $1 AND account_no = $2 \
+             AND key_id = ANY ($3)",
+            "DELETE FROM draft_wrap WHERE tenant_no = $1 AND account_no = $2 \
              AND key_id = ANY ($3)",
         ] {
             deleted += sqlx::query(statement)

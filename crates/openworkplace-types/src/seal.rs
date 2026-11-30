@@ -5,7 +5,7 @@
 //! The application context, used both to seal the object and (after
 //! `object_id ‖ u32(key_generation)`) to wrap its key, is
 //! `"openworkplace mail v1" ‖ 0x00 ‖ account id (16 bytes) ‖ 0x00 ‖ part`, where part is
-//! `raw`, `doc` or `sum`. So an object moved to another account, or served as another
+//! `raw`, `doc` or `sum`, and for what is being written `draft` or `att`. So an object moved to another account, or served as another
 //! part, does not open.
 //!
 //! Sealing proves nothing about who wrote an object: anyone who knows the public keys
@@ -33,6 +33,10 @@ pub enum PartKind {
     Document,
     /// The [`crate::mail::Summary`].
     Summary,
+    /// A [`crate::drafts::DraftRecord`].
+    Draft,
+    /// A file attached to a draft.
+    Attachment,
 }
 
 impl PartKind {
@@ -41,6 +45,8 @@ impl PartKind {
             PartKind::Raw => b"raw",
             PartKind::Document => b"doc",
             PartKind::Summary => b"sum",
+            PartKind::Draft => b"draft",
+            PartKind::Attachment => b"att",
         }
     }
 }

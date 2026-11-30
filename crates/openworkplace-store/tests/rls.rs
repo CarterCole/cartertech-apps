@@ -31,7 +31,10 @@ use support::{APP, OWNER, Scratch, connect, execute, role};
 use uuid::Uuid;
 
 /// Every table of tenant data, in an order in which their rows may be deleted.
-const TABLES: [&str; 31] = [
+const TABLES: [&str; 34] = [
+    "draft_wrap",
+    "draft_attachment",
+    "draft",
     "folder_share",
     "file_wrap",
     "file_part",
@@ -240,6 +243,28 @@ async fn tenant(db: &Scratch, store: &PgStore, name: &str) -> Tenant {
             "INSERT INTO file_wrap (tenant_no, account_no, object_id, key_id, wrap) \
              SELECT {no}, no, decode(repeat('09', 16), 'hex'), decode(repeat('0c', 8), 'hex'), \
              decode(repeat('0d', 95), 'hex') FROM account WHERE tenant_no = {no}"
+        ),
+        format!(
+            "INSERT INTO draft (tenant_no, account_no, id, revision, object_id, record, \
+             saved_at) SELECT {no}, no, decode(repeat('0e', 16), 'hex'), 1, \
+             decode(repeat('0f', 16), 'hex'), 'x', 0 FROM account WHERE tenant_no = {no}"
+        ),
+        format!(
+            "INSERT INTO object (tenant_no, object_id, account_no, state, size) SELECT {no}, \
+             decode(repeat('{no:02x}', 15) || 'ff', 'hex'), no, 'live', 1 FROM account \
+             WHERE tenant_no = {no}"
+        ),
+        format!(
+            "INSERT INTO draft_attachment (tenant_no, account_no, content, object_id, size, \
+             draft_id) SELECT {no}, no, decode(repeat('10', 16), 'hex'), \
+             decode(repeat('{no:02x}', 15) || 'ff', 'hex'), 1, decode(repeat('0e', 16), 'hex') \
+             FROM account WHERE tenant_no = {no}"
+        ),
+        format!(
+            "INSERT INTO draft_wrap (tenant_no, account_no, draft_id, object_id, key_id, wrap) \
+             SELECT {no}, no, decode(repeat('0e', 16), 'hex'), decode(repeat('0f', 16), 'hex'), \
+             decode(repeat('0c', 8), 'hex'), decode(repeat('0d', 95), 'hex') FROM account \
+             WHERE tenant_no = {no}"
         ),
         format!(
             "INSERT INTO folder_share (tenant_no, account_no, owner_no, node_id, owner_did) \

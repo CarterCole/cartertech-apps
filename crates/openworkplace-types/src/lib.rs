@@ -20,6 +20,7 @@ pub mod address;
 pub mod binding;
 pub mod blob;
 pub mod codec;
+pub mod drafts;
 pub mod error;
 pub mod files;
 pub mod ids;

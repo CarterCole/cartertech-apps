@@ -179,6 +179,7 @@ impl Stack {
             upload,
             mail_from: None,
             rcpt_to: rcpt_to.map(|r| r.into_iter().map(str::to_owned).collect()),
+            draft: None,
         };
         outbound.submit(self.ada.scope, &request).await
     }
@@ -1328,6 +1329,7 @@ async fn the_server_owns_the_envelope() {
         upload,
         mail_from: Some("other@example.com".into()),
         rcpt_to: None,
+        draft: None,
     };
     let e = outbound.submit(stack.ada.scope, &request).await;
     assert!(matches!(e, Err(SubmitError::ForbiddenMailFrom)), "{e:?}");
@@ -1415,6 +1417,7 @@ async fn without_a_receive_key_nothing_is_sent_and_a_cancelled_message_is_delete
         upload,
         mail_from: None,
         rcpt_to: None,
+        draft: None,
     };
     let e = outbound.submit(carol.scope, &request).await;
     assert!(matches!(e, Err(SubmitError::ForbiddenToSend(_))), "{e:?}");

@@ -1,5 +1,5 @@
 //! A message being written: what a reply or a forward starts from, the text quoted from
-//! an original, and the checks before it is built. A draft lives in memory only.
+//! an original, the checks before it is built, and its saved record.
 //!
 //! The quotation is taken from the sanitizer's render tree, never from the original's
 //! HTML, and is plain text: it holds no element, attribute or reference that a reader of
@@ -7,9 +7,11 @@
 
 use openworkplace_sanitizer::message::Person;
 use openworkplace_sanitizer::{Attr, DeclValue, Document, Element, Node, NodeId, Tag};
+use openworkplace_types::ObjectId;
+use openworkplace_types::drafts::{AttachedFile, DraftRecord, MAX_ATTACHMENTS};
 
 use crate::api::Identity;
-use crate::compose::{self, Recipient};
+use crate::compose::{self, Attached, Recipient, Stored};
 
 /// The most characters quoted from an original.
 const MAX_QUOTE: usize = 100_000;
@@ -34,8 +36,8 @@ pub struct Original {
     pub message_id: Option<String>,
     /// The identifiers before it.
     pub references: Vec<String>,
-    /// How many attachments it has.
-    pub attachments: usize,
+    /// Its attachments.
+    pub attachments: Vec<Attached>,
     /// Its sanitized text.
     pub quote: String,
 }
@@ -54,6 +56,23 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// The name a saved record uses.
+    fn name(self) -> &'static str {
+        match self {
+            Kind::New => "new",
+            Kind::Reply => "reply",
+            Kind::ReplyAll => "replyAll",
+            Kind::Forward => "forward",
+        }
+    }
+
+    fn named(name: &str) -> Kind {
+        [Kind::Reply, Kind::ReplyAll, Kind::Forward]
+            .into_iter()
+            .find(|k| k.name() == name)
+            .unwrap_or(Kind::New)
+    }
+
     /// The heading of the compose screen.
     pub fn title(self) -> &'static str {
         match self {
@@ -86,8 +105,8 @@ pub struct Draft {
     pub in_reply_to: Option<String>,
     /// The thread.
     pub references: Vec<String>,
-    /// Attachments of a forwarded original, which are not sent along.
-    pub attachments_left: usize,
+    /// The files to send along.
+    pub attachments: Vec<Attached>,
 }
 
 /// A part of the compose screen.
@@ -101,6 +120,8 @@ pub enum Field {
     Cc,
     /// `Bcc`.
     Bcc,
+    /// The attached files.
+    Attachments,
     /// The message as a whole.
     Message,
 }
@@ -197,7 +218,7 @@ impl Draft {
             body: String::new(),
             in_reply_to: None,
             references: Vec::new(),
-            attachments_left: 0,
+            attachments: Vec::new(),
         }
     }
 
@@ -264,7 +285,7 @@ impl Draft {
         }
     }
 
-    /// `original` passed on: its main header fields and its text.
+    /// `original` passed on: its main header fields, its text and its attachments.
     pub fn forward(
         original: &Original,
         identities: &[Identity],
@@ -291,8 +312,67 @@ impl Draft {
             subject: prefixed("Fwd:", &["fwd:", "fw:"], &original.subject),
             body: format!("\n\n{}\n\n{}", head.join("\n"), original.quote),
             references,
-            attachments_left: original.attachments,
+            attachments: original.attachments.clone(),
             ..Draft::new(identities)
+        }
+    }
+
+    /// What is saved of draft `id`: its fields and the files that have a saved copy.
+    pub fn record(&self, id: ObjectId) -> DraftRecord {
+        DraftRecord {
+            v: 1,
+            draft: id,
+            kind: self.kind.name().to_owned(),
+            identity: self.identity.clone(),
+            to: self.to.clone(),
+            cc: self.cc.clone(),
+            bcc: self.bcc.clone(),
+            subject: self.subject.clone(),
+            body: self.body.clone(),
+            in_reply_to: self.in_reply_to.clone(),
+            references: self.references.clone(),
+            attachments: self
+                .attachments
+                .iter()
+                .filter_map(|a| {
+                    Some(AttachedFile {
+                        content: a.stored.as_ref()?.object,
+                        name: a.name.clone(),
+                        media_type: a.media_type.clone(),
+                        size: a.size,
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// The draft a saved record holds, its files' bytes still to be fetched.
+    pub fn saved(record: DraftRecord) -> Draft {
+        Draft {
+            kind: Kind::named(&record.kind),
+            identity: record.identity,
+            to: record.to,
+            cc: record.cc,
+            bcc: record.bcc,
+            subject: record.subject,
+            body: record.body,
+            in_reply_to: record.in_reply_to,
+            references: record.references,
+            attachments: record
+                .attachments
+                .into_iter()
+                .take(MAX_ATTACHMENTS)
+                .map(|a| {
+                    let mut file = Attached::new(&a.name, &a.media_type, Vec::new());
+                    file.size = a.size;
+                    file.data = None;
+                    file.stored = Some(Stored {
+                        object: a.content,
+                        wraps: Vec::new(),
+                    });
+                    file
+                })
+                .collect(),
         }
     }
 
@@ -353,6 +433,36 @@ impl Draft {
                 why: format!("A message may have at most {max_recipients} recipients."),
             });
         }
+        if self.attachments.len() > MAX_ATTACHMENTS {
+            wrong.push(Invalid {
+                field: Field::Attachments,
+                why: format!("A message may have at most {MAX_ATTACHMENTS} attachments."),
+            });
+        } else if let Some(file) = self.attachments.iter().find(|a| a.data.is_none()) {
+            wrong.push(Invalid {
+                field: Field::Attachments,
+                why: format!(
+                    "{} cannot be opened in this browser. Remove it, or send from the browser \
+                     that attached it.",
+                    file.name
+                ),
+            });
+        }
+        // Refused before a message of that length is made: encoded, files only grow.
+        let files = self
+            .attachments
+            .iter()
+            .fold(0u64, |n, a| n.saturating_add(a.size));
+        let too_large = || Invalid {
+            field: Field::Message,
+            why: format!(
+                "The message, attachments included, is over the server's limit of {max_size} \
+                 octets."
+            ),
+        };
+        if files > max_size as u64 {
+            wrong.push(too_large());
+        }
         let Some(from) = from.filter(|_| wrong.is_empty()) else {
             return Err(wrong);
         };
@@ -371,12 +481,10 @@ impl Draft {
             in_reply_to: self.in_reply_to.as_deref(),
             references: &self.references,
             body: &self.body,
+            attachments: &self.attachments,
         });
         if message.len() > max_size {
-            return Err(vec![Invalid {
-                field: Field::Message,
-                why: format!("The message is over the server's limit of {max_size} octets."),
-            }]);
+            return Err(vec![too_large()]);
         }
         Ok(message)
     }
@@ -576,7 +684,7 @@ mod tests {
             subject: "Plans".into(),
             message_id: Some("3@sender.example".into()),
             references: vec!["1@sender.example".into()],
-            attachments: 2,
+            attachments: vec![Attached::new("a.txt", "text/plain", b"a".to_vec())],
             quote: "one\n\n> older".into(),
             ..Original::default()
         }
@@ -627,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn a_forward_names_the_original_and_says_what_is_left_out() {
+    fn a_forward_names_the_original_and_takes_its_attachments() {
         let d = Draft::forward(&original(), &identities(), "me@example.com", "today");
         assert_eq!(d.subject, "Fwd: Plans");
         assert_eq!((d.to.as_str(), d.in_reply_to), ("", None));
@@ -636,7 +744,35 @@ mod tests {
                 .contains("From: \"Ann, A.\" <ann@sender.example>\nDate: today\n")
         );
         assert!(d.body.ends_with("\n\none\n\n> older"));
-        assert_eq!(d.attachments_left, 2);
+        assert_eq!(d.attachments, original().attachments);
+    }
+
+    #[test]
+    fn a_saved_draft_comes_back_and_waits_for_its_files() {
+        let ids = identities();
+        let mut d = Draft::forward(&original(), &ids, "me@example.com", "today");
+        d.to = "a@x.example".into();
+        // A file with no saved copy is not in the record.
+        assert!(d.record(ObjectId([1; 16])).attachments.is_empty());
+        d.attachments[0].stored = Some(Stored {
+            object: ObjectId([2; 16]),
+            wraps: Vec::new(),
+        });
+        let back = Draft::saved(d.record(ObjectId([1; 16])));
+        let mut expected = d.clone();
+        expected.attachments[0].data = None;
+        assert_eq!(back, expected);
+        let wrong = back.message(&ids, 10, 10_000).unwrap_err();
+        assert_eq!(wrong[0].field, Field::Attachments);
+        assert!(
+            d.message(&ids, 10, 10_000)
+                .unwrap()
+                .contains("multipart/mixed")
+        );
+        assert_eq!(
+            d.message(&ids, 10, 200).unwrap_err()[0].field,
+            Field::Message
+        );
     }
 
     #[test]

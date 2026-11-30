@@ -68,6 +68,9 @@ extern "C" {
     /// The files of a drop event.
     #[wasm_bindgen(js_name = droppedFiles)]
     pub fn dropped_files(event: &JsValue) -> Array;
+    /// A time in Unix seconds as the browser writes it.
+    #[wasm_bindgen(js_name = localTimeOf)]
+    pub fn js_local_time_of(seconds: f64) -> String;
     /// A file's name.
     #[wasm_bindgen(js_name = fileName)]
     pub fn file_name(file: &JsValue) -> String;
@@ -100,6 +103,12 @@ extern "C" {
     /// Show a PDF, in its sandboxed frame, in the element of that id once it is there.
     #[wasm_bindgen(js_name = showPdf)]
     pub fn show_pdf(id: &str, bytes: &[u8]);
+}
+
+/// A time in Unix seconds as the browser writes it.
+pub fn local_time_of(seconds: i64) -> String {
+    // Times are held exactly.
+    js_local_time_of(seconds as f64)
 }
 
 /// The octets of a file from `start` to `end`.

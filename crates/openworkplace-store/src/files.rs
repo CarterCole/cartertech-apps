@@ -345,7 +345,7 @@ async fn lock_state(tx: &mut PgConnection, keys: Keys) -> Result<i64> {
     .await?)
 }
 
-async fn check_guard(tx: &mut PgConnection, guard: KeyGuard) -> Result<()> {
+pub(crate) async fn check_guard(tx: &mut PgConnection, guard: KeyGuard) -> Result<()> {
     let (sql, account, revision) = match guard {
         KeyGuard::Identity { account, revision } => (
             "SELECT i.revision FROM account_identity i \

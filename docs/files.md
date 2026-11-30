@@ -196,8 +196,8 @@ All six are built. Tests: `openworkplace-types::files`, the server's
 PDF frame's headers and types), and the Files part of `scripts/web-smoke.mjs`: a PDF is
 drawn (pixels and text), a PDF with scripts and links does nothing, a corrupt and an
 endless one only show an error, the frame is refused everything but its files, and no
-request leaves the app's origin. The PDF preview has not been run against the Docker image,
-and only in Chrome.
+request leaves the app's origin. The PDF preview has been tested
+only in Chrome.
 
 ## 9. Left out
 

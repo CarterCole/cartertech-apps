@@ -536,7 +536,8 @@ three times `maxSizeUpload`; the oldest go first.
 
 | Property of `create` | Rule |
 |---|---|
-| `identityId`, `blobId` | Required. No other property but `envelope`; `emailId` is refused. |
+| `identityId`, `blobId` | Required. No other property but `envelope` and `sealedDraft`; `emailId` is refused. |
+| `sealedDraft` | Null or left out, or `{"id", "revision"}`: the [draft](#drafts) the message was written as, removed when it is accepted. |
 | `envelope` | Null or left out: sender is `From`, recipients every address of `To`, `Cc` and `Bcc`, once each. Otherwise `{"mailFrom": {"email"}, "rcptTo": [{"email"}, …]}`; `mailFrom` must be the `From` address; no `parameters`. |
 
 `created.c1` is the whole object below. `emailId` is the **Sent copy**, which the server
@@ -1015,6 +1016,37 @@ Then the routes of shared mailboxes work on the container: `state`, `members` (g
 or `editor` with the whole history), `rekey`, `/api/shares`, `/api/shares/pending` (which
 offers the owner's other devices with `grantVersion` null) and `/api/grants`.
 `GET /api/files/keys` returns one's own `{did, accountId, keyLog, receiveKeys, deviceScopes}`.
+
+## Drafts
+
+The design is [drafts.md](drafts.md). Every route needs a bound session whose device has
+unlimited scope (`403` `device_scope` otherwise); `PUT` and `DELETE` carry the headers of
+every `POST`. Objects are sealed as parts `draft` and `att` of the account
+(`openworkplace_types::{drafts, seal}`).
+
+| Route | Body | Answers |
+|---|---|---|
+| `GET /api/drafts` | | `{drafts: [{id, revision, saved, record: {objectId, data}, attachments: [{objectId, size}], wraps: [{objectId, wrap}]}]}`, newest first; `saved` in Unix seconds, `size` the sealed length, `wraps` those to keys of the session's device |
+| `PUT /api/drafts/{id}` | `{base, record: {objectId, data}, attachments: [objectId], wraps}` | `{revision}`. `id` is 32 hex digits the client chooses; `base` is the revision replaced, null to make the draft |
+| `DELETE /api/drafts/{id}?revision=n` | | `{}`, also when there is no such draft |
+| `PUT /api/drafts/attachments/{objectId}` | one whole sealed object, raw | `201` `{size}` |
+| `GET /api/drafts/attachments/{objectId}` | | the sealed object of a file a draft has |
+
+`wraps` of a save are exactly one for each current recipient key (those of
+`GET /api/files/keys` for devices of unlimited scope, and receive-only devices) of the new
+record and of each attachment the draft did not have. `record.data` is base64url, at most
+512 KiB decoded.
+
+Errors: `409` `conflict` (saved or removed elsewhere), `recipients_changed` (wrap again),
+`no_recipient_key`, `attachment_gone` (not uploaded, another draft's, or removed),
+`attachment_exists` (upload under a new object id), `too_many_drafts` (50); `413`
+`too_large` (32 MiB sealed for an attachment), `over_quota` (200 MiB of attachments);
+`429` `too_many_uploads`.
+
+To send, build the message with the attachments in it, upload it, and name the draft in
+the creation: `"sealedDraft": {"id", "revision"}`. It is removed in the transaction that
+queues the message (when sending from another account, just after), if it still has that
+revision.
 
 ## Static files and headers
 

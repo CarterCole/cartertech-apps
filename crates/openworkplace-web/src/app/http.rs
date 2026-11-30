@@ -52,7 +52,17 @@ pub async fn upload_message(url: &str, message: &str) -> Result<String, Failure>
         .ok_or(Failure::Answer("an upload without a blobId"))
 }
 
-/// Upload one part of a sealed file.
+/// A `PUT` of JSON, answered by JSON.
+pub async fn put(url: &str, body: &Value) -> Result<Value, Failure> {
+    json(&send("PUT", url, Some(body.to_string()), JSON).await?)
+}
+
+/// A `DELETE`.
+pub async fn delete(url: &str) -> Result<(), Failure> {
+    send("DELETE", url, None, JSON).await.map(|_| ())
+}
+
+/// Upload one part of a sealed file, or an attachment of a draft.
 pub async fn put_part(url: &str, bytes: &[u8]) -> Result<(), Failure> {
     let (status, body) = glue::put_bytes(url, bytes)
         .await

@@ -19,11 +19,11 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 data-encoding = "2"
+serde_bytes = "0.11"
 # MIT OR Apache-2.0. A domain in other letters to its A-labels, for recipient addresses.
 idna = "1"
 
 [dev-dependencies]
-serde_bytes = "0.11"
 # Apache-2.0 OR MIT. Reads back the messages the client writes.
 mail-parser = { version = "1", features = ["full_encoding"] }
 # MIT OR Apache-2.0.

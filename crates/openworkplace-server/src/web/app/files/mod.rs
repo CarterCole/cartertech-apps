@@ -21,6 +21,7 @@ use super::session::{self, Bound};
 use super::{App, Problem};
 
 pub use methods::{MAX_SET, get, set, versions};
+pub(super) use methods::{Wrapped, recipients, wraps};
 pub use parts::{MAX_CONCURRENT_PARTS, download, upload};
 pub use sharing::{MAX_REWRAP, activate, keys, ring, share};
 
