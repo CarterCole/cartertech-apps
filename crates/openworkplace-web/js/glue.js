@@ -3,7 +3,7 @@
 
 export async function request(method, url, body, type) {
   const headers = {};
-  if (method === "POST") headers["X-OpenWorkplace-Request"] = "1";
+  if (method !== "GET") headers["X-OpenWorkplace-Request"] = "1";
   if (body !== undefined) headers["Content-Type"] = type;
   const response = await fetch(url, { method, headers, body, credentials: "same-origin", cache: "no-store" });
   return [response.status, new Uint8Array(await response.arrayBuffer())];
@@ -157,6 +157,8 @@ export function localTime(text) {
   const date = new Date(text);
   return Number.isNaN(date.getTime()) ? text : date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
+
+export const localTimeOf = (seconds) => localTime(seconds * 1000);
 
 // After the next render, so that the element is there.
 export function focusLater(id) {

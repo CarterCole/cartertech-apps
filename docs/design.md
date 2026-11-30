@@ -331,13 +331,14 @@ overwritten without that.
 
 | Part | How |
 |---|---|
-| Screens | Compose, and Reply, Reply all and Forward on an open message, in the reading pane. From is one of the server's identities (`Identity/get`); To, Cc, Bcc, subject and a plain text body. Sandbox mode is said on the screen. |
+| Screens | Compose, and Reply, Reply all and Forward on an open message, in the reading pane. From is one of the server's identities (`Identity/get`); To, Cc, Bcc, subject, a plain text body and attached files. Sandbox mode is said on the screen. |
 | The message | Built in the browser (`compose`, tested natively with property tests). An address exists only once checked (ASCII dot-atom local part; a domain in other letters becomes A-labels), names and the subject lose controls and bidirectional overrides and are atoms, a quoted string or RFC 2047 words, identifiers that are not plain are dropped, and the body is 7bit or quoted-printable. `Date` and `Message-ID` are the server's. |
 | Replying | `Reply-To`, else `From`; one's own message goes to its recipients again. Reply all copies in To and Cc without the account's own addresses. `In-Reply-To`, and `References` as the original's (or its one `In-Reply-To`) plus its id, at most 20. |
 | Quoting (R4) | Plain text walked out of the sanitizer's render tree, never the original's HTML: no element, attribute, link destination or image reference goes along. Elements hidden by their own `display:none` are left out. Text that is itself an address stays text. The person sees all of it before sending. |
-| Sending | Upload, then `EmailSubmission/set`. The upload is remembered with the draft, so sending an unchanged draft again after an unknown outcome sends once. |
+| Sending | Upload, then `EmailSubmission/set`. The upload is remembered with the draft, so sending an unchanged draft again after an unknown outcome sends once. The saved draft is removed with it. |
+| Attachments | `multipart/mixed` built in the browser: base64 parts under RFC 2231 names, the text quoted-printable so that no line of it is a boundary. A received message's files are listed and saved to disk, never shown in the page; a forward takes them along. |
 | Delivery | There is no push: while a recipient is on its way (or a bounce is due) the client asks again, from 1 s to 30 s apart. Sent rows and the open message show queued, retrying, captured, relayed (and cleartext), delivered, failed, expired; bounces are labelled in the Inbox and opened from the sent message. |
-| Drafts | One, in memory only, kept across screens of the same page and shown only to its account. The browser asks before the page is left; sign-out is refused while it is unsent; discarding takes two steps. Nothing writes it to any storage; form fields ask for no autofill. |
+| Drafts | Saved a moment after each change, sealed to the account's devices, with their attachments ([drafts.md](drafts.md)); the Drafts mailbox lists them. One is open at a time. What is not saved yet is in memory only: the browser asks before the page is left, and discarding takes two steps. Nothing writes a draft to browser storage; form fields ask for no autofill. |
 | Keyboard | `c`, `r`, `a`, `f`, and Ctrl or ⌘ + Enter to send. Single keys never act in a field, and all can be turned off (WCAG 2.1.4; kept in `localStorage`). Enter in a field sends nothing. |
 
 The server is trusted to serve this program: a compromised server can serve another one
@@ -384,18 +385,17 @@ Known limits:
   until revoked; nothing in the app revokes or lists devices.
 - **Receive keys** are renewed only when the app is opened (or reloaded). After 30 days
   away, mail is deferred until the next visit if no other device has a key.
-- **Reading.** No inline (`cid:`) images, attachments, remote-image loading, search,
+- **Reading.** No inline (`cid:`) images (they are listed as files), attachment
+  previews, remote-image loading, search,
   marking as read, threads or paging beyond "Show older messages"; new mail is listed only
   on request. A message's links cannot be clicked inside the frame.
-- **Writing.** Plain text only (the editor islands come later). No attachments: the API
-  would take any MIME, but the client composes none, and a forward leaves the original's
-  behind and says so. No quoted HTML or "forward as attachment", saved drafts,
-  signatures, display name for the sender, address completion, undo or cancel of a send,
-  or marking as answered. A reload or closed tab
-  loses the draft after the browser's warning (some browsers show none on mobile). The
-  browser's own spelling service may see what is typed. A delivery report is found only
-  among the newest 250 messages of the Inbox, and states only for the newest 100
-  submissions of the last 30 days.
+- **Writing.** Plain text only (the editor islands come later). No quoted HTML or
+  "forward as attachment", inline images, signatures, display name for the sender,
+  address completion, undo or cancel of a send, or marking as answered. A save that
+  fails is tried again only after the next change. What drafts do not do yet is in
+  [drafts.md](drafts.md#left-out). The browser's own spelling service may see what is
+  typed. A delivery report is found only among the newest 250 messages of the Inbox, and
+  states only for the newest 100 submissions of the last 30 days.
 - **Verification.** The browser checks that sealed parts belong together, not who made
   them; the authentication results shown are the server's. The key log it checks comes
   from the same server.

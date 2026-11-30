@@ -25,6 +25,7 @@
 )]
 
 mod blob;
+mod drafts;
 mod error;
 mod files;
 mod invitations;
@@ -46,6 +47,7 @@ use openworkplace_types::{
 use serde::{Deserialize, Serialize};
 
 pub use blob::{BlobStore, DirBlobStore};
+pub use drafts::{DraftRow, DraftSave, DraftStore, DraftWrapRow};
 pub use error::{Error, Result};
 pub use files::{
     FileCommit, FileDone, FileNodeRow, FileOp, FilePartRow, FileStore, FileTree, FileVersionRow,

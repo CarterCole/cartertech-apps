@@ -8,6 +8,7 @@ use openworkplace_types::open::{self, Parts};
 use openworkplace_types::vault::ExchangeKey;
 
 use crate::api::{self, Email};
+use crate::compose::Attached;
 use crate::draft::{self, Original};
 
 /// Why a message is not shown.
@@ -92,6 +93,8 @@ pub struct Reading {
     pub links: Vec<Link>,
     /// Why parts are missing.
     pub notes: Vec<String>,
+    /// The files it carries, to be saved.
+    pub attachments: Vec<Attached>,
     /// What a reply or a forward starts from.
     pub original: Original,
 }
@@ -231,6 +234,11 @@ pub fn read(
     };
     let message = message::read(&opened.raw, &options)
         .ok_or_else(|| Unreadable::Damaged("it is not a message".to_owned()))?;
+    let attachments: Vec<Attached> = message
+        .attachments
+        .into_iter()
+        .map(|a| Attached::new(&a.name, &a.media_type, a.data))
+        .collect();
     let mut reading = Reading {
         from: people(&message.from),
         to: people(&message.to),
@@ -241,6 +249,7 @@ pub fn read(
         omitted: 0,
         links: Vec::new(),
         notes: message.notes,
+        attachments: attachments.clone(),
         original: Original {
             quote: draft::quote_text(&message.bodies),
             from: message.from,
@@ -250,7 +259,7 @@ pub fn read(
             subject: message.subject,
             message_id: message.message_id,
             references: message.references,
-            attachments: message.attachments,
+            attachments,
         },
     };
     let mut fragments = String::new();

@@ -1,29 +1,44 @@
-//! Writing and sending: the compose screen, the one draft, and what happens to a message
-//! once it is sent.
+//! Writing and sending: the compose screen, the draft being written and its saved copy,
+//! its attachments, and what happens to a message once it is sent.
+
+use std::sync::Arc;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use openworkplace_types::AccountId;
+use openworkplace_types::drafts::MAX_ATTACHMENTS;
+use openworkplace_types::{AccountId, ObjectId};
 
 use super::mailbox::{Pane, State};
+use super::shared::{self, Trouble};
 use super::{glue, http};
 use crate::api::{self, Failure};
+use crate::compose::Attached;
 use crate::draft::{Draft, Field, Invalid, Kind};
-use crate::team;
+use crate::drafts::{self, Listed};
+use crate::{files, team};
 
 /// How long an upload is sent again rather than made anew: the server keeps it an hour.
 const UPLOAD_KEPT: i64 = 55 * 60;
 
-/// The draft being written, in memory only. It outlives the mail screen, so that signing
-/// in again within the page does not lose it, and is only ever shown to its account.
+/// How long after a change the draft is saved, in milliseconds.
+const SAVE_AFTER: u32 = 1500;
+
+/// The draft being written. It outlives the mail screen, so that signing in again within
+/// the page does not lose what is not saved yet, and is only ever shown to its account.
 #[derive(Clone)]
 pub struct Writing {
     /// Whose it is.
     pub account: AccountId,
     /// The fields.
     pub draft: Draft,
-    /// As it began.
-    start: Draft,
+    /// The id it is saved under.
+    id: ObjectId,
+    /// The revision the server holds, once it holds one.
+    revision: Option<u32>,
+    /// Counts the changes made here.
+    edits: u64,
+    /// The count the server's copy was made at.
+    saved: u64,
     /// An upload of it whose submission may or may not have happened.
     upload: Option<Upload>,
 }
@@ -39,7 +54,24 @@ struct Upload {
 impl Writing {
     /// Whether leaving it would lose something.
     pub fn unsaved(&self) -> bool {
-        self.draft != self.start || self.upload.is_some()
+        self.edits != self.saved || (self.upload.is_some() && self.revision.is_none())
+    }
+
+    /// Whether there is anything of it to throw away.
+    fn kept(&self) -> bool {
+        self.edits > 0 || self.revision.is_some()
+    }
+
+    fn new(account: AccountId, draft: Draft) -> Option<Writing> {
+        Some(Writing {
+            account,
+            draft,
+            id: ObjectId::random().ok()?,
+            revision: None,
+            edits: 0,
+            saved: 0,
+            upload: None,
+        })
     }
 }
 
@@ -54,6 +86,12 @@ pub struct Notes {
     busy: RwSignal<bool>,
     /// "Discard" was chosen once.
     discarding: RwSignal<bool>,
+    /// A save is under way.
+    saving: RwSignal<bool>,
+    /// Why the last save did not happen.
+    unsaved: RwSignal<Option<String>>,
+    /// This device keeps no drafts on the server.
+    local: RwSignal<bool>,
 }
 
 impl Notes {
@@ -63,6 +101,9 @@ impl Notes {
             problem: RwSignal::new(None),
             busy: RwSignal::new(false),
             discarding: RwSignal::new(false),
+            saving: RwSignal::new(false),
+            unsaved: RwSignal::new(None),
+            local: RwSignal::new(false),
         }
     }
 
@@ -70,6 +111,7 @@ impl Notes {
         self.wrong.set(Vec::new());
         self.problem.set(None);
         self.discarding.set(false);
+        self.unsaved.set(None);
     }
 }
 
@@ -79,6 +121,7 @@ fn id_of(field: Field) -> &'static str {
         Field::To => "compose-to",
         Field::Cc => "compose-cc",
         Field::Bcc => "compose-bcc",
+        Field::Attachments => "compose-files",
         Field::Message => "compose-body",
     }
 }
@@ -102,47 +145,479 @@ pub fn resume(state: State) {
     }
 }
 
-/// Start the draft `make` gives, unless one with something in it is open: that one is
-/// shown instead.
-pub fn begin(state: State, make: impl FnOnce(&[api::Identity]) -> Draft) {
+/// Start the draft `make` gives, from the mail of `current`. One with changes that are
+/// not saved is saved first; if it cannot be, it is shown instead.
+fn begin(state: State, current: AccountId, make: impl FnOnce(&[api::Identity]) -> Draft) {
     let identities = state.identities.get_untracked();
     if identities.is_empty() {
         return;
     }
-    let busy = state.notes.busy.get_untracked();
-    let held = state
-        .ui
-        .draft
-        .with_untracked(|w| w.as_ref().is_some_and(Writing::unsaved));
-    if busy || held {
-        resume(state);
-        state.notes.problem.set(Some(
-            "You have an unsent draft. Send or discard it first.".to_owned(),
-        ));
-        return;
+    if state.notes.busy.get_untracked() {
+        return resume(state);
     }
     let draft = make(&identities);
-    state.notes.clear();
-    state.ui.draft.set(Some(Writing {
-        account: state.account(),
-        start: draft.clone(),
-        draft,
-        upload: None,
-    }));
-    resume(state);
+    let open = move |state: State| {
+        let Some(writing) = Writing::new(state.account(), draft) else {
+            return;
+        };
+        state.notes.clear();
+        state.ui.draft.set(Some(writing));
+        resume(state);
+        explain_from(state, current);
+    };
+    if !unsaved(state) {
+        return open(state);
+    }
+    spawn_local(async move {
+        if flush(state).await {
+            open(state);
+        } else {
+            resume(state);
+            state.notes.problem.set(Some(
+                "You have an unsent draft that is not saved. Send or discard it first.".to_owned(),
+            ));
+        }
+    });
+}
+
+fn unsaved(state: State) -> bool {
+    state
+        .ui
+        .draft
+        .with_untracked(|w| w.as_ref().is_some_and(Writing::unsaved))
+}
+
+// ------------------------------------------------------------------ saving
+
+/// The keys a draft is sealed to: the account's own.
+async fn own_keys(state: State) -> Result<Vec<[u8; 32]>, Trouble> {
+    let person = shared::own_keys().await?;
+    let did = state
+        .open
+        .try_get_value()
+        .map(|o| o.session.did.clone())
+        .unwrap_or_default();
+    files::own_recipients(&person, &did, glue::now()).map_err(Trouble::Here)
+}
+
+/// Change the draft with id `id`, if it is still the one being written.
+fn with_writing<T>(state: State, id: ObjectId, f: impl FnOnce(&mut Writing) -> T) -> Option<T> {
+    state
+        .ui
+        .draft
+        .try_update(|w| w.as_mut().filter(|w| w.id == id).map(f))
+        .flatten()
+}
+
+/// Upload the files that have no saved copy yet.
+async fn upload_files(state: State, id: ObjectId, keys: &[[u8; 32]]) -> Result<(), Trouble> {
+    loop {
+        let next = with_writing(state, id, |w| {
+            let file = w
+                .draft
+                .attachments
+                .iter()
+                .find(|a| a.stored.is_none() && a.data.is_some());
+            file.cloned().map(|f| (w.account, f))
+        });
+        let Some(Some((account, file))) = next else {
+            return Ok(());
+        };
+        state.notes.unsaved.set(None);
+        let (stored, bytes) =
+            drafts::seal_attachment(account, &file, keys).map_err(Trouble::Here)?;
+        http::put_part(&drafts::attachment_url(stored.object), &bytes).await?;
+        with_writing(state, id, |w| {
+            let same = |a: &&mut Attached| {
+                a.stored.is_none()
+                    && a.data
+                        .as_ref()
+                        .zip(file.data.as_ref())
+                        .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            };
+            if let Some(a) = w.draft.attachments.iter_mut().find(same) {
+                a.stored = Some(stored);
+            }
+        });
+    }
+}
+
+/// One save of the draft as it is now.
+async fn save_once(state: State, id: ObjectId) -> Result<(), Trouble> {
+    let keys = own_keys(state).await?;
+    upload_files(state, id, &keys).await?;
+    let Some(now) = with_writing(state, id, |w| w.clone()) else {
+        return Ok(());
+    };
+    let body = drafts::save_body(now.account, id, now.revision, &now.draft, &keys)
+        .map_err(Trouble::Here)?;
+    let answer = http::put(&format!("{}/{id}", drafts::URL), &body).await?;
+    let revision = answer
+        .get("revision")
+        .and_then(|r| r.as_u64())
+        .and_then(|r| u32::try_from(r).ok())
+        .ok_or(Failure::Answer("a save without a revision"))?;
+    with_writing(state, id, |w| {
+        w.revision = Some(revision);
+        w.saved = now.edits;
+        // Their wraps are held now.
+        for stored in w
+            .draft
+            .attachments
+            .iter_mut()
+            .filter_map(|a| a.stored.as_mut())
+        {
+            let sent = now
+                .draft
+                .attachments
+                .iter()
+                .filter_map(|a| a.stored.as_ref())
+                .any(|s| s.object == stored.object);
+            if sent {
+                stored.wraps.clear();
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Upload the files again at the next save: those not yet part of the saved draft, or
+/// with `all` every one whose bytes are here.
+fn upload_again(w: &mut Writing, all: bool) {
+    for file in &mut w.draft.attachments {
+        let pending = file.stored.as_ref().is_some_and(|s| !s.wraps.is_empty());
+        if file.data.is_some() && (all || pending) {
+            file.stored = None;
+        }
+    }
+}
+
+/// Save the draft, once more if the first try says what to change.
+async fn save_draft(state: State) -> Result<(), String> {
+    let Some(mut id) = state.ui.draft.with_untracked(|w| w.as_ref().map(|w| w.id)) else {
+        return Ok(());
+    };
+    for again in [false, true] {
+        let trouble = match save_once(state, id).await {
+            Ok(()) => return Ok(()),
+            Err(trouble) => trouble,
+        };
+        let failure = match trouble {
+            Trouble::Here(why) => return Err(why),
+            Trouble::Server(e) => e,
+        };
+        match failure.code() {
+            Some("device_scope") => {
+                state.notes.local.set(true);
+                return Err(String::new());
+            }
+            Some("recipients_changed") if !again => {
+                with_writing(state, id, |w| upload_again(w, false));
+            }
+            Some("attachment_gone") if !again => {
+                with_writing(state, id, |w| upload_again(w, true));
+            }
+            // Another browser saved or removed it: what is here becomes its own draft.
+            Some("conflict") if !again => {
+                let fresh = ObjectId::random().map_err(|e| e.to_string())?;
+                with_writing(state, id, |w| {
+                    w.id = fresh;
+                    w.revision = None;
+                    upload_again(w, true);
+                    w.draft.attachments.retain(|a| a.data.is_some());
+                });
+                id = fresh;
+                state.notes.problem.set(Some(
+                    "This draft was changed or removed elsewhere. What you wrote here is \
+                     kept as another draft."
+                        .to_owned(),
+                ));
+            }
+            _ => {
+                if session_trouble(&failure) {
+                    state.ui.failed("The draft was not saved", &failure);
+                }
+                return Err(failure.to_string());
+            }
+        }
+    }
+    Err("it keeps changing".to_owned())
+}
+
+/// Wait for a save under way to end.
+async fn settled(state: State) {
+    while state.notes.saving.try_get_untracked() == Some(true) {
+        glue::sleep(100).await;
+    }
+}
+
+/// Save what is not saved, and say whether nothing is left unsaved.
+pub async fn flush(state: State) -> bool {
+    loop {
+        settled(state).await;
+        if !unsaved(state) {
+            return true;
+        }
+        if state.notes.local.try_get_untracked() != Some(false) {
+            return false;
+        }
+        let before = state
+            .ui
+            .draft
+            .with_untracked(|w| w.as_ref().map(|w| (w.id, w.saved)));
+        if state.notes.saving.try_set(true).is_some() {
+            return false;
+        }
+        let done = save_draft(state).await;
+        let _ = state.notes.saving.try_set(false);
+        match done {
+            Ok(()) => {
+                let _ = state.notes.unsaved.try_set(None);
+                super::mailbox::drafts_changed(state);
+                let after = state
+                    .ui
+                    .draft
+                    .with_untracked(|w| w.as_ref().map(|w| (w.id, w.saved)));
+                // Only an upload of unknown outcome is left, which a save cannot help.
+                if before == after {
+                    return !unsaved(state);
+                }
+            }
+            Err(why) => {
+                let why = (!why.is_empty()).then_some(why);
+                let _ = state.notes.unsaved.try_set(why);
+                return false;
+            }
+        }
+    }
+}
+
+/// Save a while after a change, unless another follows it.
+fn save_later(state: State) {
+    let Some(at) = state
+        .ui
+        .draft
+        .with_untracked(|w| w.as_ref().map(|w| (w.id, w.edits)))
+    else {
+        return;
+    };
+    spawn_local(async move {
+        glue::sleep(SAVE_AFTER).await;
+        let now = state
+            .ui
+            .draft
+            .try_with_untracked(|w| w.as_ref().map(|w| (w.id, w.edits)))
+            .flatten();
+        // While it is being sent, a save would only race with its removal.
+        if now == Some(at) && state.notes.busy.try_get_untracked() == Some(false) {
+            flush(state).await;
+        }
+    });
+}
+
+/// Take up a saved draft, with the files this browser can open.
+pub fn open_saved(state: State, listed: Listed) {
+    if state.notes.busy.get_untracked() {
+        return resume(state);
+    }
+    let held = state.ui.draft.with_untracked(|w| {
+        w.as_ref().is_some_and(|w| {
+            w.id == listed.id && (w.unsaved() || w.revision >= Some(listed.revision))
+        })
+    });
+    if held {
+        return resume(state);
+    }
+    let Some(open) = state.open.try_get_value() else {
+        return;
+    };
+    let account = open.session.account_id;
+    let record = match listed.open(account, &open.keys) {
+        Ok(record) => record,
+        Err(why) => return state.ui.alert.set(Some(why.to_owned())),
+    };
+    state.ui.status.set("Opening the draft…".to_owned());
+    spawn_local(async move {
+        if unsaved(state) && !flush(state).await {
+            state.ui.status.set(String::new());
+            resume(state);
+            state.notes.problem.set(Some(
+                "You have an unsent draft that is not saved. Send or discard it first.".to_owned(),
+            ));
+            return;
+        }
+        let mut draft = Draft::saved(record);
+        let wraps = listed.wraps();
+        for file in &mut draft.attachments {
+            let Some(object) = file.stored.as_ref().map(|s| s.object) else {
+                continue;
+            };
+            match http::download(&drafts::attachment_url(object)).await {
+                Ok(sealed) => {
+                    file.data =
+                        drafts::open_attachment(account, &open.keys, object, &sealed, &wraps)
+                            .map(Arc::new);
+                }
+                Err(e) => state.ui.failed("An attachment could not be downloaded", &e),
+            }
+        }
+        state.ui.status.set(String::new());
+        let Some(mut writing) = Writing::new(account, draft) else {
+            return;
+        };
+        writing.id = listed.id;
+        writing.revision = Some(listed.revision);
+        state.notes.clear();
+        state.ui.draft.set(Some(writing));
+        resume(state);
+    });
+}
+
+/// Remove a saved draft this browser cannot open.
+pub fn remove_saved(state: State, id: ObjectId, revision: u32) {
+    spawn_local(async move {
+        let url = format!("{}/{id}?revision={revision}", drafts::URL);
+        if let Err(e) = http::delete(&url).await {
+            state.ui.failed("The draft was not removed", &e);
+        }
+        super::mailbox::drafts_changed(state);
+    });
+}
+
+// ------------------------------------------------------------------ attachments
+
+/// Attach the chosen files.
+fn attach(state: State, chosen: js_sys::Array) {
+    if chosen.length() == 0 || state.notes.busy.get_untracked() {
+        return;
+    }
+    let Some(id) = state.ui.draft.with_untracked(|w| w.as_ref().map(|w| w.id)) else {
+        return;
+    };
+    // No message over the largest the server takes can be sent.
+    let most = state.accounts.with_untracked(|all| {
+        all.iter()
+            .filter_map(|a| a.sending.as_ref().map(|s| s.max_size as u64))
+            .max()
+            .unwrap_or(0)
+    });
+    state.notes.wrong.update(|wrong| {
+        wrong.retain(|e| e.field != Field::Attachments && e.field != Field::Message);
+    });
+    spawn_local(async move {
+        for file in chosen.iter() {
+            let name = glue::file_name(&file);
+            // Lengths of files are whole numbers, held exactly.
+            let size = glue::file_size(&file) as u64;
+            let Some((count, held)) = with_writing(state, id, |w| {
+                let files = &w.draft.attachments;
+                (files.len(), files.iter().map(|a| a.size).sum::<u64>())
+            }) else {
+                return;
+            };
+            let refused = if count >= MAX_ATTACHMENTS {
+                Some(format!(
+                    "A message may have at most {MAX_ATTACHMENTS} attachments."
+                ))
+            } else if held.saturating_add(size) > most / 4 * 3 {
+                Some(format!(
+                    "{name} was not attached: with it the message would be over the server's \
+                     limit. Attachments may hold about {} together.",
+                    files::size(most / 4 * 3)
+                ))
+            } else {
+                None
+            };
+            let read = match refused {
+                Some(why) => Err(why),
+                None => glue::read_slice(&file, 0, size)
+                    .await
+                    .map_err(|e| format!("{name} could not be read: {e}.")),
+            };
+            match read {
+                Ok(data) => {
+                    let attached = Attached::new(&name, &glue::file_type(&file), data);
+                    // Another draft may be open by now.
+                    if with_writing(state, id, |_| ()).is_some() {
+                        edit(state, None, |d| d.attachments.push(attached));
+                    }
+                }
+                Err(why) => {
+                    state.notes.wrong.update(|wrong| {
+                        wrong.push(Invalid {
+                            field: Field::Attachments,
+                            why,
+                        });
+                    });
+                }
+            }
+        }
+    });
+}
+
+fn attachments_view(state: State) -> impl IntoView {
+    let rows = move || {
+        let files = state.ui.draft.with(|w| {
+            w.as_ref()
+                .map(|w| w.draft.attachments.clone())
+                .unwrap_or_default()
+        });
+        files
+            .into_iter()
+            .enumerate()
+            .map(|(i, file)| {
+                let missing = file.data.is_none();
+                let label = format!("Remove {}", file.name);
+                view! {
+                    <li>
+                        <span class="url" dir="auto">{file.name}</span>
+                        <span class="why">{files::size(file.size)}</span>
+                        {missing.then(|| view! {
+                            <span class="label pixel">"Cannot be opened here"</span>
+                        })}
+                        <button
+                            type="button"
+                            class="quiet remove-attachment"
+                            aria-label=label
+                            on:click=move |_| {
+                                edit(state, Some(Field::Attachments), |d| {
+                                    if i < d.attachments.len() {
+                                        d.attachments.remove(i);
+                                    }
+                                });
+                            }
+                        >
+                            "Remove"
+                        </button>
+                    </li>
+                }
+            })
+            .collect_view()
+    };
+    view! {
+        <label for="compose-files">"Attach files (or drop them here)"</label>
+        <input
+            id="compose-files"
+            type="file"
+            multiple
+            aria-describedby="compose-files-error"
+            on:change=move |_| attach(state, glue::input_files("compose-files"))
+        />
+        <ul id="compose-attachments" class="attachments">{rows}</ul>
+        {field_error(state.notes, Field::Attachments)}
+    }
 }
 
 /// A new, empty message, from the mailbox being read if one may send as it.
 pub fn new_message(state: State) {
     let current = state.current.get_untracked();
-    begin(state, |identities| {
+    begin(state, current, |identities| {
         let mut draft = Draft::new(identities);
         if let Some(mine) = identities.iter().find(|i| i.account == Some(current)) {
             draft.identity = mine.id.clone();
         }
         draft
     });
-    explain_from(state, current);
 }
 
 /// When writing from a shared mailbox's mail but not as it, say so.
@@ -174,7 +649,7 @@ pub fn answer(state: State, kind: Kind) {
     let when = glue::local_time(&email.received_at);
     let to = email.delivered_to;
     let (own, current) = (state.account(), state.current.get_untracked());
-    begin(state, |identities| {
+    begin(state, current, |identities| {
         let identities = team::answering_as(identities, own, current);
         let identities = &identities;
         match kind {
@@ -184,22 +659,53 @@ pub fn answer(state: State, kind: Kind) {
             Kind::Forward => Draft::forward(&original, identities, &to, &when),
         }
     });
-    explain_from(state, current);
 }
 
 fn discard(state: State) {
-    let unsaved = state
+    if state.notes.busy.get_untracked() {
+        return;
+    }
+    let kept = state
         .ui
         .draft
-        .with_untracked(|w| w.as_ref().is_some_and(Writing::unsaved));
-    if unsaved && !state.notes.discarding.get_untracked() {
+        .with_untracked(|w| w.as_ref().is_some_and(Writing::kept));
+    if kept && !state.notes.discarding.get_untracked() {
         state.notes.discarding.set(true);
         return;
     }
-    state.ui.draft.set(None);
-    state.notes.clear();
-    state.pane.set(Pane::Empty);
-    glue::focus_later("compose");
+    state.notes.busy.set(true);
+    spawn_local(async move {
+        // A save under way would bring it back.
+        settled(state).await;
+        let saved = state
+            .ui
+            .draft
+            .with_untracked(|w| w.as_ref().and_then(|w| Some((w.id, w.revision?))));
+        if let Some((id, revision)) = saved {
+            let url = format!("{}/{id}?revision={revision}", drafts::URL);
+            if let Err(e) = http::delete(&url).await {
+                let _ = state.notes.busy.try_set(false);
+                if session_trouble(&e) {
+                    state.ui.failed("The draft was not removed", &e);
+                    return;
+                }
+                let _ = state.notes.discarding.try_set(false);
+                let _ = state
+                    .notes
+                    .problem
+                    .try_set(Some(format!("The draft was not removed: {e}.")));
+                return;
+            }
+        }
+        state.ui.draft.set(None);
+        if state.notes.busy.try_set(false).is_some() {
+            return;
+        }
+        state.notes.clear();
+        state.pane.set(Pane::Empty);
+        super::mailbox::drafts_changed(state);
+        glue::focus_later("compose");
+    });
 }
 
 /// How an attempt to send ended.
@@ -264,7 +770,11 @@ async fn attempt(state: State, from: api::Identity, account: AccountId, message:
             w.upload = Some(upload);
         }
     });
-    let call = api::submit_call(account, &from.jmap_id, &blob);
+    let draft = state
+        .ui
+        .draft
+        .with_untracked(|w| w.as_ref().and_then(|w| Some((w.id, w.revision?))));
+    let call = api::submit_call(account, &from.jmap_id, &blob, draft);
     let request = api::submission_request(vec![call].into());
     let answer = http::post(&open.jmap.api_url, Some(&request)).await;
     match answer.and_then(|a| api::submitted(&a)) {
@@ -353,6 +863,9 @@ pub fn send(state: State) {
     notes.busy.set(true);
     state.ui.status.set("Sending…".to_owned());
     spawn_local(async move {
+        // The saved copy is brought up to date, so that sending removes it. If it
+        // cannot be, the message goes all the same.
+        flush(state).await;
         let sent = attempt(state, from, account, message).await;
         // The mail screen may be gone; the draft is not.
         let here = notes.busy.try_set(false).is_none();
@@ -367,6 +880,7 @@ pub fn send(state: State) {
                     state.pane.set(Pane::Empty);
                     glue::focus_later("compose");
                 }
+                super::mailbox::drafts_changed(state);
                 super::mailbox::sent(state);
                 let news = if sending.mail_mode == "sandbox" {
                     "Message accepted. Sandbox mode: mail for other servers is captured, \
@@ -404,8 +918,10 @@ fn edit(state: State, field: Option<Field>, change: impl FnOnce(&mut Draft)) {
     state.ui.draft.update(|w| {
         if let Some(w) = w {
             change(&mut w.draft);
+            w.edits = w.edits.wrapping_add(1);
         }
     });
+    save_later(state);
 }
 
 fn error_of(notes: Notes, field: Field) -> Option<String> {
@@ -497,16 +1013,28 @@ pub fn view(state: State) -> impl IntoView {
             .collect_view();
         view! { {gone} {rows} }
     };
-    let left = (draft.attachments_left > 0).then(|| {
-        view! {
-            <p id="attachments-left" class="notice">
-                "Attachments are not sent along: this app cannot attach files yet. The \
-                 original has "
-                {draft.attachments_left}
-                "."
-            </p>
+    let over = RwSignal::new(false);
+    let saving = move || {
+        if notes.local.get() {
+            return "The draft is kept only while this page is open: this device has no drafts \
+                    on the server."
+                .to_owned();
         }
-    });
+        if let Some(why) = notes.unsaved.get() {
+            return format!("The draft is not saved: {why}");
+        }
+        let state_of = state.ui.draft.with(|w| {
+            w.as_ref()
+                .map(|w| (w.edits != w.saved, w.revision.is_some()))
+        });
+        match state_of {
+            Some((true, _)) if notes.saving.get() => "Saving…",
+            Some((true, _)) => "Not saved yet.",
+            Some((false, true)) => "Saved, sealed for your devices.",
+            _ => "Drafts are saved as you write, sealed for your devices.",
+        }
+        .to_owned()
+    };
     view! {
         <form
             class="compose"
@@ -514,6 +1042,21 @@ pub fn view(state: State) -> impl IntoView {
             novalidate
             // Enter in a field sends nothing: only the button and its shortcut do.
             on:submit=|e| e.prevent_default()
+            class:over=move || over.get()
+            on:dragover=move |e| {
+                e.prevent_default();
+                over.set(true);
+            }
+            on:dragleave=move |_| over.set(false)
+            on:drop=move |e| {
+                over.set(false);
+                let files = glue::dropped_files(e.as_ref());
+                // Text dragged into a field is the field's.
+                if files.length() > 0 {
+                    e.prevent_default();
+                    attach(state, files);
+                }
+            }
         >
             <h2 id="compose-title" tabindex="-1">{draft.kind.title()}</h2>
             {sandbox.then(|| view! {
@@ -522,7 +1065,6 @@ pub fn view(state: State) -> impl IntoView {
                      Sent shows that. Addresses on this server receive it."
                 </p>
             })}
-            {left}
             <fieldset disabled=move || notes.busy.get()>
                 <label for="compose-from">"From"</label>
                 <select
@@ -562,6 +1104,7 @@ pub fn view(state: State) -> impl IntoView {
                     }
                 ></textarea>
                 {field_error(notes, Field::Message)}
+                {attachments_view(state)}
                 <p
                     id="compose-problem"
                     class="notice"
@@ -591,7 +1134,7 @@ pub fn view(state: State) -> impl IntoView {
                             }
                         }}
                     </button>
-                    <span class="small">"The draft is kept only while this page is open."</span>
+                    <span id="draft-saved" class="small" role="status">{saving}</span>
                 </div>
             </fieldset>
         </form>

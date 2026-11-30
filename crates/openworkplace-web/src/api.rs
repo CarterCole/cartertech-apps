@@ -492,10 +492,23 @@ pub fn list<T: DeserializeOwned>(
 }
 
 /// `EmailSubmission/set` creating one submission of an upload, as call `s`.
-pub fn submit_call(account: AccountId, identity: &str, blob: &str) -> Value {
+pub fn submit_call(
+    account: AccountId,
+    identity: &str,
+    blob: &str,
+    draft: Option<(ObjectId, u32)>,
+) -> Value {
+    let mut create = json!({"identityId": identity, "blobId": blob});
+    // The saved draft goes with the message.
+    if let (Some((id, revision)), Some(create)) = (draft, create.as_object_mut()) {
+        create.insert(
+            "sealedDraft".into(),
+            json!({"id": id, "revision": revision}),
+        );
+    }
     json!(["EmailSubmission/set", {
         "accountId": account,
-        "create": {"c": {"identityId": identity, "blobId": blob}},
+        "create": {"c": create},
     }, "s"])
 }
 

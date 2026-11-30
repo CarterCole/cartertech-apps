@@ -10,7 +10,7 @@ use crate::{Error, PgStore, Result};
 static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// Every table of tenant data, and the privileges of the runtime role on it.
-const TABLES: [(&str, &str); 31] = [
+const TABLES: [(&str, &str); 34] = [
     ("tenant", "SELECT, INSERT (id)"),
     (
         "account",
@@ -66,6 +66,15 @@ const TABLES: [(&str, &str); 31] = [
     ("file_part", "SELECT, INSERT, UPDATE (written), DELETE"),
     ("file_wrap", "SELECT, INSERT, DELETE"),
     ("folder_share", "SELECT, INSERT, UPDATE (active), DELETE"),
+    (
+        "draft",
+        "SELECT, INSERT, UPDATE (revision, object_id, record, saved_at), DELETE",
+    ),
+    (
+        "draft_attachment",
+        "SELECT, INSERT, UPDATE (written, draft_id), DELETE",
+    ),
+    ("draft_wrap", "SELECT, INSERT, DELETE"),
 ];
 
 /// Tables of the server itself, which hold nothing of any tenant, and the runtime role's

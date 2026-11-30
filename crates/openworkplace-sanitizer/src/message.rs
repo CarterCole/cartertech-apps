@@ -14,6 +14,17 @@ pub struct Person {
     pub address: String,
 }
 
+/// A file a message carries. All of it is whatever the sender wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    /// Its name, empty if there is none.
+    pub name: String,
+    /// `type/subtype`, empty if there is none.
+    pub media_type: String,
+    /// Its bytes, decoded.
+    pub data: Vec<u8>,
+}
+
 /// What can be shown of a message.
 #[derive(Debug)]
 pub struct Message {
@@ -30,8 +41,8 @@ pub struct Message {
     /// The identifiers of `References`, or of `In-Reply-To` when there is none, as a
     /// reply carries them on (RFC 5322 section 3.6.4). Whatever the sender wrote.
     pub references: Vec<String>,
-    /// How many attachments the message has.
-    pub attachments: usize,
+    /// The files the message carries, inline images among them.
+    pub attachments: Vec<Attachment>,
     /// The subject, empty if there is none.
     pub subject: String,
     /// The safe tree of every body part that could be shown, in order.
@@ -74,7 +85,20 @@ pub fn read(raw: &[u8], options: &Options) -> Option<Message> {
         reply_to: people(message.reply_to()),
         message_id: message.message_id().map(str::to_owned),
         references,
-        attachments: message.attachments().len(),
+        attachments: message
+            .attachments()
+            .map(|part| Attachment {
+                name: part.attachment_name().unwrap_or_default().to_owned(),
+                media_type: part
+                    .content_type()
+                    .map(|t| match t.subtype() {
+                        Some(subtype) => format!("{}/{subtype}", t.ctype()),
+                        None => t.ctype().to_owned(),
+                    })
+                    .unwrap_or_default(),
+                data: part.decoded().into_owned(),
+            })
+            .collect(),
         subject: message.subject().unwrap_or_default().to_owned(),
         bodies: Vec::new(),
         notes: Vec::new(),
@@ -139,6 +163,26 @@ mod tests {
         assert_eq!(m.to[1].address, "cat@example.com");
         assert!(m.bodies[0].text().contains("html version"));
         assert!(m.bodies[0].remote_refs()[0].tracking_pixel);
+    }
+
+    #[test]
+    fn attachments_are_read_with_their_bytes() {
+        let raw = "From: a@example.com\r\nMIME-Version: 1.0\r\n\
+            Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+            --b\r\nContent-Type: text/plain\r\n\r\nsee attached\r\n\
+            --b\r\nContent-Type: Application/PDF\r\n\
+            Content-Disposition: attachment; filename*=utf-8''na%C3%AFve.pdf\r\n\
+            Content-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--b--\r\n";
+        let m = read(raw.as_bytes(), &Options::default()).unwrap();
+        assert_eq!(m.attachments.len(), 1);
+        assert_eq!(m.attachments[0].name, "na\u{ef}ve.pdf");
+        assert!(
+            m.attachments[0]
+                .media_type
+                .eq_ignore_ascii_case("application/pdf")
+        );
+        assert_eq!(m.attachments[0].data, b"hello");
+        assert!(m.bodies[0].text().contains("see attached"));
     }
 
     #[test]

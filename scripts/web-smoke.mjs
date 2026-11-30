@@ -3,8 +3,9 @@
 // an account, approve this browser as a device, receive mail (the sample button and SMTP),
 // read it in the page and see the tracking pixel listed as blocked. Then, with a second
 // account in a second browser profile: compose, reply, reply all and forward, by keyboard
-// and by button; send in sandbox mode, see the delivery states and a bounce, check that
-// what was sent is stored only sealed and that a draft is stored nowhere. Over the DevTools
+// and by button; send in sandbox mode, see the delivery states and a bounce; save a draft
+// with an attachment, take it up after a reload, send it, download and forward what arrived;
+// check that what was written is stored only sealed. Over the DevTools
 // Network domain it checks that no browser asked any host but the app's own for
 // anything. The two accounts also share a mailbox: the first creates it and adds the
 // second with its history and the right to send; both read it; the second sends as it and
@@ -844,29 +845,89 @@ async function sending({ first, second, app, address, canary, shot }) {
     "the bounce to be marked in the Inbox",
   );
 
-  step("a draft is only in memory: leaving warns, and discarding takes two steps");
+  step("a draft is saved sealed, with its attachment, and survives a reload");
   const unsent = `unsent-${randomBytes(8).toString("hex")}`;
+  const folder = mkdtempSync(join(tmpdir(), "openworkplace-attach."));
+  const name = "Anhang ünïcode report.txt";
+  const attached = Buffer.from(`attached ${unsent}\r\n\u0000ÿ`.repeat(2000));
+  writeFileSync(join(folder, name), attached);
   await page.click("#compose");
   await page.wait(composing("New message"));
   assert.equal(await leaveAsks(page), false);
   await page.fill("#compose-body", unsent);
   await page.fill("#compose-subject", unsent);
-  assert.equal(await leaveAsks(page), true);
+  assert.equal(await leaveAsks(page), true, "until it is saved");
+  await pickFiles(page, "#compose-files", [join(folder, name)]);
+  await page.wait(`document.querySelector("#compose-attachments").textContent.includes(${JSON.stringify(name)})`);
+  const saved = `document.querySelector("#draft-saved").textContent.startsWith("Saved")`;
+  await page.wait(saved, "the draft to be saved");
+  assert.equal(await leaveAsks(page), false);
+  assert.equal(await stored(page, unsent), false, "no browser storage holds the draft");
+  assert.ok(await stored(page, "did:kith:"), "the check sees what is stored");
+  const listing = await page.eval(`(async () => (await fetch("/api/drafts")).text())()`);
+  assert.ok(listing.includes('"revision"') && !listing.includes(unsent) && !listing.includes("report"), listing);
+
+  // Another message may be written meanwhile.
   await open(page, `Re: ${subject}`);
   await page.press("r");
-  await page.wait(composing("New message"), "the unsent draft instead of a reply");
-  assert.match(await page.text("#compose-problem"), /unsent draft/);
-  await page.click("#sign-out");
-  await page.wait(`document.querySelector(".alert").textContent.includes("unsent draft")`);
+  await page.wait(composing("Reply"));
+  await page.reload();
+  await page.shown("#compose");
+  await chooseMailbox(page, "Drafts");
+  const draft = `[...document.querySelectorAll("#drafts .draft")]
+    .find((r) => r.querySelector(".subject").textContent === ${JSON.stringify(unsent)})`;
+  await page.wait(`!!${draft}`, "the saved draft");
+  assert.equal(await page.eval(`document.querySelectorAll("#drafts li").length`), 1, "an untouched reply is not saved");
+  await page.eval(`${draft}.click()`);
+  await page.wait(composing("New message"));
   assert.equal(await page.value("#compose-body"), unsent);
-  assert.equal(await stored(page, unsent), false, "no storage holds the draft");
-  assert.ok(await stored(page, "did:kith:"), "the check sees what is stored");
+  await page.wait(`document.querySelector("#compose-attachments").textContent.includes(${JSON.stringify(name)})`);
+  await page.screenshot(shot("draft"));
+
+  step("sending it removes the draft; the attachment arrives as it was");
+  await page.fill("#compose-to", friend);
+  await page.click("#send");
+  await page.wait(composeClosed, "the draft to be sent");
+  await page.wait(`!document.querySelector("#drafts li")`, "the draft to be gone");
+  await chooseMailbox(other, "Inbox");
+  await refreshUntil(other, `!!${row(unsent)}`, "the message with the attachment");
+  await open(other, unsent);
+  await other.wait(`document.querySelector("#attachments")?.textContent.includes(${JSON.stringify(name)})`);
+  const downloads = join(folder, "downloads");
+  mkdirSync(downloads);
+  await second.cdp.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: downloads });
+  await other.click(".save-attachment");
+  let got;
+  for (let i = 0; i < 200 && !got?.equals(attached); i++) {
+    await sleep(100);
+    if (existsSync(join(downloads, name))) got = readFileSync(join(downloads, name));
+  }
+  assert.ok(got?.equals(attached), "the download is the file that was attached");
+  await other.press("f");
+  await other.wait(composing("Forward"));
+  await other.wait(`document.querySelector("#compose-attachments").textContent.includes(${JSON.stringify(name)})`,
+    "the forward to take the attachment");
+  await other.click("#compose-attachments .remove-attachment");
+  await other.wait(`!document.querySelector("#compose-attachments li")`);
+  await other.wait(saved, "the forward to be saved");
+  await other.click("#discard");
+  await other.click("#discard");
+  await other.wait(composeClosed);
+  rmSync(folder, { recursive: true, force: true });
+
+  step("discarding takes two steps and removes the saved draft");
+  await page.click("#compose");
+  await page.wait(composing("New message"));
+  await page.fill("#compose-subject", "to be discarded");
+  await page.wait(saved, "the draft to be saved");
+  await page.wait(`!!document.querySelector("#drafts li")`, "the list to show it");
   await page.click("#discard");
   assert.match(await page.text("#discard"), /for good/);
   await page.click("#discard");
   await page.wait(composeClosed);
+  await page.wait(`!document.querySelector("#drafts li")`);
   assert.equal(await leaveAsks(page), false);
-  await page.eval(`document.querySelector(".alert button").click()`);
+  await chooseMailbox(page, "Inbox");
 
   step("shortcuts can be turned off, and stay off after a reload");
   await page.eval(`document.querySelector(".shortcuts").open = true`);
@@ -906,7 +967,7 @@ async function sending({ first, second, app, address, canary, shot }) {
       ["Email/get", { accountId: account, "#ids": { resultOf: "q", name: "Email/query", path: "/ids" } }, "g"]]);
     return emails.list;
   })()`);
-  assert.equal(copies.length, 2);
+  assert.equal(copies.length, 3);
   for (const copy of copies) {
     assert.equal(copy.sealed.wraps.length, 3, "wrapped to this device");
     assert.ok(!("subject" in copy) && !("from" in copy));

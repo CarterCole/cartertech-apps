@@ -5,6 +5,7 @@
 
 mod accounts;
 mod auth;
+mod drafts;
 mod files;
 mod front;
 mod hub;
@@ -194,6 +195,17 @@ impl App {
             .route(
                 "/jmap/files/{account}/{object}/{part}",
                 get(files::download).put(files::upload),
+            )
+            .route("/api/drafts", get(drafts::list))
+            .route(
+                "/api/drafts/{id}",
+                put(drafts::save)
+                    .delete(drafts::delete)
+                    .layer(DefaultBodyLimit::max(drafts::MAX_SAVE)),
+            )
+            .route(
+                "/api/drafts/attachments/{object}",
+                get(drafts::download).put(drafts::upload),
             )
             .route("/api/{*rest}", any(unknown))
             .route("/auth/{*rest}", any(unknown))

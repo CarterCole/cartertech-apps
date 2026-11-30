@@ -303,7 +303,7 @@ pub async fn versions(
 
 /// Why one object of a `/set` was not changed (RFC 8620 section 5.3).
 #[derive(Debug)]
-pub(super) struct SetError {
+pub(in crate::web::app) struct SetError {
     pub kind: &'static str,
     pub description: String,
 }
@@ -366,7 +366,7 @@ struct Record {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Wrapped {
+pub(in crate::web::app) struct Wrapped {
     object_id: ObjectId,
     wrap: String,
 }
@@ -441,7 +441,7 @@ fn record(r: &Record) -> Result<Vec<u8>, SetError> {
 }
 
 /// The keys that something must be wrapped to now.
-pub(super) struct Recipients {
+pub(in crate::web::app) struct Recipients {
     keys: BTreeSet<[u8; 8]>,
     ring: Option<(u32, u64)>,
     pub guard: KeyGuard,
@@ -449,7 +449,7 @@ pub(super) struct Recipients {
 
 /// The keys for what lies in `owner`'s files: the identity's own, or a shared folder's
 /// ring.
-pub(super) async fn recipients(
+pub(in crate::web::app) async fn recipients(
     app: &App,
     owner: AccountScope,
     container: Option<AccountId>,
@@ -497,7 +497,7 @@ pub(super) async fn recipients(
 
 /// The wraps sent, which must be exactly one for each recipient key of each of
 /// `objects`, and nothing else.
-pub(super) fn wraps(
+pub(in crate::web::app) fn wraps(
     sent: &[Wrapped],
     objects: &BTreeSet<ObjectId>,
     to: &Recipients,

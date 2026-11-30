@@ -85,6 +85,9 @@ pub struct NewSubmission {
     pub recipients: Vec<NewRecipient>,
     /// Who submitted it, if not the account itself.
     pub actor: Option<Actor>,
+    /// A draft it was written as and its revision, in the account that holds it:
+    /// removed with the submission if it is the same account's and unchanged.
+    pub draft: Option<(ObjectId, u32)>,
 }
 
 /// How many recipients an account may send to.
@@ -743,6 +746,10 @@ impl Outbox for PgStore {
             .await?;
         }
         log(&mut tx, keys, modseq, "submission", s.id.0, "created").await?;
+        if let Some((id, revision)) = s.draft {
+            // Saved again meanwhile, it stays.
+            crate::drafts::remove(&mut tx, keys, id, revision).await?;
+        }
         tx.commit().await?;
         Ok(email)
     }

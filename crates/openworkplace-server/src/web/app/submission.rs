@@ -12,7 +12,8 @@ use mail_parser::DateTime;
 use openworkplace_outbound::{
     MAX_RECIPIENTS, Outbound, SubmissionStatus, SubmitError, SubmitRequest,
 };
-use openworkplace_store::DeliveryState;
+use openworkplace_store::{DeliveryState, DraftStore};
+use openworkplace_types::vault::share::Access;
 use openworkplace_types::{AccountId, IdentityId, ObjectId, SubmissionId};
 use serde_json::{Map, Value, json};
 
@@ -433,7 +434,7 @@ fn request(object: &Value) -> Result<SubmitRequest, Value> {
     }
     if let Some(unknown) = object
         .keys()
-        .find(|k| !["identityId", "blobId", "envelope"].contains(&k.as_str()))
+        .find(|k| !["identityId", "blobId", "envelope", "sealedDraft"].contains(&k.as_str()))
     {
         return Err(invalid(&[unknown], "not a property a client may set"));
     }
@@ -449,7 +450,19 @@ fn request(object: &Value) -> Result<SubmitRequest, Value> {
         upload,
         mail_from: None,
         rcpt_to: None,
+        draft: None,
     };
+    if let Some(draft) = object.get("sealedDraft").filter(|d| !d.is_null()) {
+        let named = || {
+            let draft = draft.as_object().filter(|d| d.len() == 2)?;
+            let id = draft.get("id")?.as_str()?.parse().ok()?;
+            let revision = u32::try_from(draft.get("revision")?.as_u64()?).ok()?;
+            Some((id, revision))
+        };
+        request.draft = Some(
+            named().ok_or_else(|| invalid(&["sealedDraft"], "a draft is its id and revision"))?,
+        );
+    }
     if let Some(envelope) = object.get("envelope").filter(|e| !e.is_null()) {
         let bad = || {
             invalid(
@@ -579,12 +592,27 @@ pub async fn set(
             not_created.insert(key, error);
             continue;
         }
-        let sent = match request(&value) {
+        // Only a device that holds the account's drafts removes one by sending.
+        let parsed = request(&value).map(|mut r| {
+            r.draft = r.draft.filter(|_| who.access == Access::All);
+            r
+        });
+        let sent = match parsed {
             Ok(request) if one.own => outbound.submit(one.scope, &request).await.map_err(refusal),
-            Ok(request) => outbound
-                .submit_as(one.scope, &request, &accounts::delegate(who))
-                .await
-                .map_err(refusal),
+            Ok(request) => {
+                let sent = outbound
+                    .submit_as(one.scope, &request, &accounts::delegate(who))
+                    .await
+                    .map_err(refusal);
+                // The draft is the writer's, apart from the account sent from.
+                if sent.is_ok()
+                    && let Some((id, revision)) = request.draft
+                    && let Err(e) = app.store.delete_draft(who.scope, id, revision).await
+                {
+                    tracing::warn!(code = e.code(), "a sent draft was not removed");
+                }
+                sent
+            }
             Err(e) => Err(e),
         };
         match sent {

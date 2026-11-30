@@ -19,6 +19,7 @@ use openworkplace_types::vault::share::{
 
 use super::*;
 
+mod drafts;
 mod files;
 
 const READ: &str = "Mailbox.mayReadItems";

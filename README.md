@@ -26,7 +26,8 @@ and notes follow.
   API is in [docs/web-api.md](docs/web-api.md).
 - Writing in the web app: compose, reply, reply all and forward in plain text, quoting only
   the sanitized text; delivery states and bounces; keyboard shortcuts that can be turned
-  off. No attachments and no saved drafts yet.
+  off. Attachments, sent and downloaded, and drafts saved sealed, which another of your
+  browsers can take up ([docs/drafts.md](docs/drafts.md)).
 - Sending, on the server side: JMAP upload and `EmailSubmission`, a Postgres queue with
   retries and bounces, DKIM (RSA and Ed25519), a sealed Sent copy, and three
   [mail modes](#sending-mail). The default, `sandbox`, sends nothing off the machine.
@@ -116,10 +117,12 @@ With Compose running, or [without Docker](#without-docker-for-the-server):
    listed as blocked; nothing is loaded. To send mail of your own, use SMTP on
    `127.0.0.1:2525` to the address shown at the top, then choose **Refresh**.
 5. Choose **Compose** (or press `c`), or **Reply** on an open message. Ctrl or ⌘ + Enter
-   sends; **Shortcuts** lists the keys and turns them off. **Sent** shows what became of
+   sends; **Shortcuts** lists the keys and turns them off. Attach files with the button or
+   by dropping them on the message. What you write is saved as you go, and the **Drafts**
+   mailbox lists it. **Sent** shows what became of
    each recipient: with the default sandbox mode, mail for other servers is captured, not
-   sent, while addresses on this server receive it. A draft is kept only while the page is
-   open. A Docker image built before this step existed needs `docker compose up --build -d`.
+   sent, while addresses on this server receive it. A Docker image built before this step
+   existed needs `docker compose up --build -d`.
 
 The browser keeps its keys in its own storage, sealed under a key that cannot be exported
 (what that does and does not protect: [docs/design.md](docs/design.md#keys-in-the-browser)).

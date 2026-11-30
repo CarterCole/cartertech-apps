@@ -5,14 +5,17 @@ use std::sync::Arc;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use openworkplace_types::AccountId;
+use openworkplace_types::drafts::DraftRecord;
 use openworkplace_types::sharing::Keyring;
 use openworkplace_types::vault::ExchangeKey;
 
 use super::shared::{self, Trouble};
 use super::{Ui, compose, files, glue, http, panel, sign_out};
 use crate::api::{self, Account, Email, Failure, Identity, Mailbox, Sending, Submission};
+use crate::compose::Attached;
 use crate::delivery;
 use crate::draft::Kind;
+use crate::drafts::{self, Listed};
 use crate::keys::{self, Shortcut};
 use crate::mail::{self, Reading, RowText, Unreadable};
 use crate::team::{self, MailboxState};
@@ -43,6 +46,9 @@ struct Item {
     text: Result<RowText, Unreadable>,
 }
 
+/// A row of the saved drafts.
+type SavedDraft = (Listed, Result<DraftRecord, &'static str>);
+
 /// What the reading pane holds.
 #[derive(Clone)]
 pub enum Pane {
@@ -63,6 +69,8 @@ pub struct State {
     mailbox: RwSignal<Option<String>>,
     items: RwSignal<Vec<Item>>,
     total: RwSignal<usize>,
+    /// The saved drafts, while the Drafts mailbox is listed.
+    drafts: RwSignal<Vec<SavedDraft>>,
     loading: RwSignal<bool>,
     pub selected: RwSignal<Option<String>>,
     pub pane: RwSignal<Pane>,
@@ -283,6 +291,7 @@ async fn load(state: State, position: usize) -> Result<(), Failure> {
         return Ok(());
     };
     let _ = state.mailbox.try_set(Some(selected.clone()));
+    load_drafts(state).await?;
 
     let calls = api::list_calls(account, &selected, position);
     let answer = call(&open, calls.into()).await?;
@@ -316,6 +325,59 @@ async fn load(state: State, position: usize) -> Result<(), Failure> {
         .total
         .try_set(usize::try_from(total).unwrap_or(usize::MAX));
     Ok(())
+}
+
+/// Whether the list shown is the account's own Drafts.
+fn listing_drafts(state: State) -> bool {
+    let Some(open) = state.open.try_get_value() else {
+        return false;
+    };
+    let selected = state.mailbox.try_get_untracked().flatten();
+    state.current.try_get_untracked() == Some(open.session.account_id)
+        && state
+            .mailboxes
+            .try_with_untracked(|all| {
+                all.iter().any(|(m, _)| {
+                    Some(&m.id) == selected.as_ref() && m.role.as_deref() == Some("drafts")
+                })
+            })
+            .unwrap_or(false)
+}
+
+/// The saved drafts, if their mailbox is the one listed.
+async fn load_drafts(state: State) -> Result<(), Failure> {
+    if !listing_drafts(state) {
+        return Ok(());
+    }
+    let Some(open) = state.open.try_get_value() else {
+        return Ok(());
+    };
+    let found = match http::get(drafts::URL).await {
+        Ok(answer) => drafts::listed(answer)?,
+        // A device limited to some mailboxes keeps none.
+        Err(e) if e.code() == Some("device_scope") => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let rows = found
+        .into_iter()
+        .map(|d| {
+            let record = d.open(open.session.account_id, &open.keys);
+            (d, record)
+        })
+        .collect();
+    if listing_drafts(state) {
+        let _ = state.drafts.try_set(rows);
+    }
+    Ok(())
+}
+
+/// A draft was saved or removed: show that, if drafts are listed.
+pub fn drafts_changed(state: State) {
+    spawn_local(async move {
+        if let Err(e) = load_drafts(state).await {
+            state.ui.failed("The drafts could not be listed", &e);
+        }
+    });
 }
 
 fn panel_trouble(state: State, trouble: Trouble) {
@@ -535,6 +597,7 @@ fn choose(state: State, mailbox: String) {
 fn clear_list(state: State) {
     state.items.set(Vec::new());
     state.total.set(0);
+    state.drafts.set(Vec::new());
     state.selected.set(None);
     if !state.pane.with_untracked(|p| matches!(p, Pane::Compose)) {
         state.pane.set(Pane::Empty);
@@ -665,6 +728,18 @@ fn mailbox_list(state: State) -> impl IntoView {
                                     .then_some("true")
                             };
                             let id = m.id.clone();
+                            // One's own drafts are no `Email`s the server counts: their
+                            // number is known while they are listed.
+                            let drafts = m.role.as_deref() == Some("drafts")
+                                && state.current.get_untracked() == state.account();
+                            let listed = m.id.clone();
+                            let count = move || {
+                                if !drafts {
+                                    return Some(m.total_emails.to_string());
+                                }
+                                (state.mailbox.get().as_deref() == Some(listed.as_str()))
+                                    .then(|| state.drafts.with(Vec::len).to_string())
+                            };
                             view! {
                                 <li class:inner=inner>
                                     <button
@@ -673,7 +748,7 @@ fn mailbox_list(state: State) -> impl IntoView {
                                         on:click=move |_| choose(state, id.clone())
                                     >
                                         <span class="name">{m.name}</span>
-                                        <span class="count">{m.total_emails}</span>
+                                        <span class="count">{count}</span>
                                     </button>
                                 </li>
                             }
@@ -755,9 +830,71 @@ fn message_row(state: State, item: Item) -> impl IntoView {
     }
 }
 
+fn draft_row(state: State, (listed, record): SavedDraft) -> impl IntoView {
+    let when = glue::local_time_of(listed.saved);
+    match record {
+        Ok(record) => {
+            let to = if record.to.is_empty() {
+                "(no recipient yet)".to_owned()
+            } else {
+                mail::line(&record.to)
+            };
+            let subject = if record.subject.is_empty() {
+                "(no subject)".to_owned()
+            } else {
+                mail::line(&record.subject)
+            };
+            let preview = mail::line(
+                record
+                    .body
+                    .trim_start()
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+                    .as_str(),
+            );
+            let files = record.attachments.len();
+            view! {
+                <li>
+                    <button
+                        type="button"
+                        class="row draft"
+                        on:click=move |_| compose::open_saved(state, listed.clone())
+                    >
+                        <span class="from" dir="auto">{to}</span>
+                        <span class="when">{when}</span>
+                        <span class="subject" dir="auto">{subject}</span>
+                        <span class="preview" dir="auto">{preview}</span>
+                        {(files > 0).then(|| view! {
+                            <span class="label">"Attachments: " {files}</span>
+                        })}
+                    </button>
+                </li>
+            }
+            .into_any()
+        }
+        Err(why) => {
+            let (id, revision) = (listed.id, listed.revision);
+            view! {
+                <li class="sealed-draft">
+                    <p class="notice">{why} " Saved " {when} "."</p>
+                    <button
+                        type="button"
+                        class="quiet"
+                        on:click=move |_| compose::remove_saved(state, id, revision)
+                    >
+                        "Delete this draft"
+                    </button>
+                </li>
+            }
+            .into_any()
+        }
+    }
+}
+
 fn message_list(state: State) -> impl IntoView {
     let empty = move || {
-        state.items.with(Vec::is_empty).then(|| {
+        (state.items.with(Vec::is_empty) && state.drafts.with(Vec::is_empty)).then(|| {
             if state.loading.get() {
                 "Loading…"
             } else {
@@ -774,6 +911,11 @@ fn message_list(state: State) -> impl IntoView {
                 })
             }}
             <p class="empty">{empty}</p>
+            <ul id="drafts">
+                {move || {
+                    state.drafts.get().into_iter().map(|d| draft_row(state, d)).collect_view()
+                }}
+            </ul>
             <ul id="messages">
                 {move || {
                     state.items.get().into_iter().map(|i| message_row(state, i)).collect_view()
@@ -873,6 +1015,45 @@ fn actions(state: State) -> impl IntoView {
             }
         })
     }
+}
+
+/// The files a message carries, each to be saved.
+fn attachment_list(files: Vec<Attached>) -> impl IntoView {
+    (!files.is_empty()).then(|| {
+        let rows = files
+            .into_iter()
+            .map(|file| {
+                let size = crate::files::size(file.size);
+                let name = file.name.clone();
+                view! {
+                    <li>
+                        <span class="url" dir="auto">{name}</span>
+                        <span class="why">{size}</span>
+                        <button
+                            type="button"
+                            class="save-attachment"
+                            aria-label=format!("Download {}", file.name)
+                            on:click=move |_| {
+                                if let Some(data) = &file.data {
+                                    let pieces = glue::new_pieces();
+                                    glue::add_piece(&pieces, data);
+                                    glue::save_file(&pieces, &file.name);
+                                }
+                            }
+                        >
+                            "Download"
+                        </button>
+                    </li>
+                }
+            })
+            .collect_view();
+        view! {
+            <section class="remote" id="attachments" aria-label="Attachments">
+                <p>"Attachments (check who sent a file before opening it)"</p>
+                <ul class="attachments">{rows}</ul>
+            </section>
+        }
+    })
 }
 
 fn shown(state: State, email: Email, reading: Reading) -> impl IntoView {
@@ -984,6 +1165,7 @@ fn shown(state: State, email: Email, reading: Reading) -> impl IntoView {
             <ul id="blocked" class:hidden={count == 0}>{blocked} {omitted}</ul>
         </section>
         {notes}
+        {attachment_list(reading.attachments)}
         // `sandbox` is empty: no scripts, forms, popups, navigation or origin. It
         // stands before `srcdoc`, so that it is set when the content loads.
         <iframe
@@ -1000,18 +1182,19 @@ fn shown(state: State, email: Email, reading: Reading) -> impl IntoView {
 /// Sign out, unless that would lose a draft.
 fn leave(state: State) {
     let ui = state.ui;
-    if ui
-        .draft
-        .with_untracked(|w| w.as_ref().is_some_and(compose::Writing::unsaved))
-    {
-        compose::resume(state);
-        ui.alert.set(Some(
-            "You have an unsent draft. Send or discard it before signing out.".to_owned(),
-        ));
-        return;
-    }
-    ui.draft.set(None);
-    sign_out(ui);
+    spawn_local(async move {
+        if !compose::flush(state).await {
+            compose::resume(state);
+            ui.alert.set(Some(
+                "You have an unsent draft that is not saved. Send or discard it before \
+                 signing out."
+                    .to_owned(),
+            ));
+            return;
+        }
+        ui.draft.set(None);
+        sign_out(ui);
+    });
 }
 
 /// Do what a key asks, and say whether it did.
@@ -1090,6 +1273,7 @@ pub fn Mail(ui: Ui, open: Arc<Open>) -> impl IntoView {
         mailbox: RwSignal::new(None),
         items: RwSignal::new(Vec::new()),
         total: RwSignal::new(0),
+        drafts: RwSignal::new(Vec::new()),
         loading: RwSignal::new(false),
         selected: RwSignal::new(None),
         pane: RwSignal::new(Pane::Empty),

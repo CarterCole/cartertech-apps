@@ -224,6 +224,9 @@ pub fn class_of(method: &Method, path: &str) -> Option<Class> {
         _ if path.starts_with("/invite/") => Some(Class::SignUp),
         _ if path.starts_with("/jmap/upload/") && post => Some(Class::Upload),
         _ if path.starts_with("/jmap/files/") && method == Method::PUT => Some(Class::FilePart),
+        _ if path.starts_with("/api/drafts/attachments/") && method == Method::PUT => {
+            Some(Class::Upload)
+        }
         _ if path.starts_with("/v1/kel/") && method == Method::PUT => Some(Class::KeyLog),
         _ => None,
     }
@@ -418,6 +421,10 @@ mod tests {
         assert_eq!(of(Method::POST, "/jmap/upload/a/"), Some(Class::Upload));
         assert_eq!(of(Method::PUT, "/jmap/files/a/o/0"), Some(Class::FilePart));
         assert_eq!(of(Method::GET, "/jmap/files/a/o/0"), None);
+        assert_eq!(
+            of(Method::PUT, "/api/drafts/attachments/o"),
+            Some(Class::Upload)
+        );
         assert_eq!(of(Method::PUT, "/v1/kel/did:kith:a"), Some(Class::KeyLog));
         assert_eq!(of(Method::GET, "/v1/kel/did:kith:a"), None);
         assert_eq!(of(Method::GET, "/index.html"), None);

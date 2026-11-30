@@ -6,8 +6,12 @@
 //! a quoted string or RFC 2047 encoded words; message identifiers that are not plain are
 //! left out; and the body is after the blank line, in 7bit or quoted-printable.
 
+use std::sync::Arc;
+
 use data_encoding::BASE64;
-use openworkplace_types::EmailAddress;
+use openworkplace_types::files::shown_name;
+use openworkplace_types::meta::ObjectWrap;
+use openworkplace_types::{EmailAddress, ObjectId};
 
 /// The longest line this module writes in a header section, where it can fold.
 const FOLD: usize = 76;
@@ -18,6 +22,11 @@ const WORD: usize = 39;
 const PLAIN_WORD: usize = 64;
 /// The most identifiers `References` carries: the first and the newest.
 const MAX_REFERENCES: usize = 20;
+/// What parts of a message with attachments are apart at. `=_` appears in no
+/// quoted-printable or base64 line, so no part can hold it.
+const BOUNDARY: &str = "=_openworkplace_part";
+/// The most characters of a file's name in one line of a header.
+const NAME_PIECE: usize = 52;
 
 /// A checked mailbox: a display name without controls, and an address the server takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,6 +180,121 @@ pub fn parse_list(text: &str) -> Result<Vec<Recipient>, String> {
         .collect()
 }
 
+/// Where the sealed copy of a draft's attachment is on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stored {
+    /// The sealed object.
+    pub object: ObjectId,
+    /// The wraps of its key, until a save of the draft has carried them.
+    pub wraps: Vec<ObjectWrap>,
+}
+
+/// A file a message carries: one received, or one being attached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attached {
+    /// Its name, safe to show and to save as.
+    pub name: String,
+    /// `type/subtype`.
+    pub media_type: String,
+    /// Its exact length.
+    pub size: u64,
+    /// Its bytes; none if this browser cannot open the saved copy.
+    pub data: Option<Arc<Vec<u8>>>,
+    /// Its saved copy, once it has one.
+    pub stored: Option<Stored>,
+}
+
+/// A media type that may be written in a header as it is. A part that holds parts or a
+/// message may not be encoded (RFC 2046 section 5), so those go as plain bytes.
+fn media_type(text: &str) -> String {
+    let token = |t: &str| {
+        !t.is_empty()
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
+    };
+    let lower = text.to_ascii_lowercase();
+    match lower.split_once('/') {
+        Some((main, sub))
+            if lower.len() <= 127
+                && token(main)
+                && token(sub)
+                && main != "multipart"
+                && main != "message" =>
+        {
+            lower
+        }
+        _ => "application/octet-stream".to_owned(),
+    }
+}
+
+impl Attached {
+    /// A file with its bytes, under a name and type cleaned of what neither may hold.
+    pub fn new(name: &str, kind: &str, data: Vec<u8>) -> Attached {
+        let name = if name.trim().is_empty() {
+            "attachment"
+        } else {
+            name
+        };
+        Attached {
+            name: shown_name(name),
+            media_type: media_type(kind),
+            size: data.len() as u64,
+            data: Some(Arc::new(data)),
+            stored: None,
+        }
+    }
+}
+
+/// `Content-Disposition` for a file called `name`: a quoted string if that says it,
+/// otherwise RFC 2231's encoding, in pieces that fit a line.
+fn disposition(name: &str, out: &mut String) {
+    out.push_str("Content-Disposition: attachment;\r\n");
+    let quoted = name.len() <= NAME_PIECE
+        && !name.contains("=?")
+        && name
+            .bytes()
+            .all(|b| (b.is_ascii_graphic() && b != b'"' && b != b'\\') || b == b' ');
+    if quoted {
+        out.push_str(&format!(" filename=\"{name}\"\r\n"));
+        return;
+    }
+    let mut pieces = vec![String::new()];
+    for b in name.bytes() {
+        let encoded = if b.is_ascii_alphanumeric() || b"-._".contains(&b) {
+            char::from(b).to_string()
+        } else {
+            format!("%{b:02X}")
+        };
+        match pieces.last_mut() {
+            Some(piece) if piece.len() + encoded.len() <= NAME_PIECE => piece.push_str(&encoded),
+            _ => pieces.push(encoded),
+        }
+    }
+    let count = pieces.len();
+    for (i, piece) in pieces.into_iter().enumerate() {
+        let charset = if i == 0 { "utf-8''" } else { "" };
+        let end = if i + 1 < count { ";" } else { "" };
+        out.push_str(&format!(" filename*{i}*={charset}{piece}{end}\r\n"));
+    }
+}
+
+/// One attached file as a part, after its boundary.
+fn part(file: &Attached, data: &[u8], out: &mut String) {
+    out.push_str(&format!(
+        "\r\n--{BOUNDARY}\r\nContent-Type: {}\r\n",
+        media_type(&file.media_type)
+    ));
+    disposition(&shown_name(&file.name), out);
+    out.push_str("Content-Transfer-Encoding: base64\r\n\r\n");
+    // 57 octets make a line of 76.
+    for (i, line) in data.chunks(57).enumerate() {
+        if i > 0 {
+            out.push_str("\r\n");
+        }
+        BASE64.encode_append(line, out);
+    }
+}
+
 /// What a message says.
 #[derive(Debug, Clone)]
 pub struct Message<'a> {
@@ -192,6 +316,8 @@ pub struct Message<'a> {
     pub references: &'a [String],
     /// Plain text, any line endings.
     pub body: &'a str,
+    /// The files it carries; one without its bytes is left out.
+    pub attachments: &'a [Attached],
 }
 
 /// Whether `id` can stand between angle brackets in a header field.
@@ -401,12 +527,21 @@ pub fn build(m: &Message<'_>) -> String {
         field.end(&mut out);
     }
     let lines = body_lines(m.body);
-    // Short ASCII lines go as they are; anything else is quoted-printable.
-    let seven = lines
-        .iter()
-        .all(|l| l.is_ascii() && l.len() <= FOLD && !l.ends_with([' ', '\t']));
+    let mixed = !m.attachments.is_empty();
+    // Short ASCII lines go as they are; anything else is quoted-printable, as is the
+    // text beside attachments, so that no line of it can be a boundary.
+    let seven = !mixed
+        && lines
+            .iter()
+            .all(|l| l.is_ascii() && l.len() <= FOLD && !l.ends_with([' ', '\t']));
     let ascii = lines.iter().all(|l| l.is_ascii());
     out.push_str("MIME-Version: 1.0\r\n");
+    if mixed {
+        out.push_str(&format!(
+            "Content-Type: multipart/mixed;\r\n boundary=\"{BOUNDARY}\"\r\n\r\n\
+             --{BOUNDARY}\r\n"
+        ));
+    }
     out.push_str(if ascii {
         "Content-Type: text/plain; charset=us-ascii\r\n"
     } else {
@@ -424,6 +559,14 @@ pub fn build(m: &Message<'_>) -> String {
         } else {
             quoted_printable(line, &mut out);
         }
+    }
+    if mixed {
+        for file in m.attachments {
+            if let Some(data) = &file.data {
+                part(file, data, &mut out);
+            }
+        }
+        out.push_str(&format!("\r\n--{BOUNDARY}--\r\n"));
     }
     out
 }
@@ -450,7 +593,40 @@ mod tests {
             in_reply_to: None,
             references: &[],
             body: "hi",
+            attachments: &[],
         }
+    }
+
+    #[test]
+    fn attached_files_arrive_as_they_were() {
+        let from = who("", "a@example.com");
+        let to = [who("", "b@example.com")];
+        let long = format!("{}\u{e9} \"q\".bin", "long name ".repeat(12));
+        let files = [
+            Attached::new("notes.txt", "text/plain", b"a\r\nb\n".to_vec()),
+            Attached::new(&long, "bad type\r\nBcc: x@y.example", (0..=255).collect()),
+            Attached::new("inner.eml", "message/rfc822", Vec::new()),
+        ];
+        let mut m = simple(&from, &to);
+        // Text that looks like a boundary stays text.
+        m.body = "hi\n--=_openworkplace_part--\nbye";
+        m.attachments = &files;
+        let built = build(&m);
+        well_formed(&built);
+        let read = MessageParser::new().parse(built.as_bytes()).unwrap();
+        assert!(read.bcc().is_none());
+        assert_eq!(
+            read.body_text(0).unwrap().replace("\r\n", "\n").trim_end(),
+            m.body
+        );
+        let parts: Vec<_> = read.attachments().collect();
+        assert_eq!(parts.len(), files.len());
+        for (part, file) in parts.iter().zip(&files) {
+            assert_eq!(part.attachment_name(), Some(file.name.as_str()));
+            assert_eq!(&*part.decoded(), file.data.as_ref().unwrap().as_slice());
+        }
+        assert_eq!(files[1].media_type, "application/octet-stream");
+        assert_eq!(files[2].media_type, "application/octet-stream");
     }
 
     /// CRLF only, ASCII, short lines, no control but the tab.

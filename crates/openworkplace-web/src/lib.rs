@@ -7,7 +7,7 @@
 //! What decides something is in modules that need no browser, so it is tested natively:
 //! [`api`] (what the server says), [`device`] (this browser's keys and what they sign),
 //! [`mail`] (opening and showing a message), [`compose`] (writing an RFC 5322 message),
-//! [`draft`] (replies, forwards and their quotations), [`delivery`] (what became of a
+//! [`draft`] (replies, forwards and their quotations), [`drafts`] (saved drafts), [`delivery`] (what became of a
 //! sent message), [`team`] (shared mailboxes and sending for others) and [`keys`]
 //! (keyboard shortcuts). The user interface exists only on `wasm32`.
 
@@ -26,6 +26,7 @@ pub mod compose;
 pub mod delivery;
 pub mod device;
 pub mod draft;
+pub mod drafts;
 pub mod files;
 pub mod keys;
 pub mod mail;
