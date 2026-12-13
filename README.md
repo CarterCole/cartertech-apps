@@ -1,3 +1,5 @@
+![OpenWorkplace](.github/banner.png)
+
 # OpenWorkplace
 
 An open-source, sealed-by-default alternative to Google Workspace, built on
